@@ -153,6 +153,19 @@ int main(int argc, char** argv) {
             if (!st || !st->app || st->app->GetUi().WantCaptureMouse()) return;
             st->app->GetCamera().Zoom(static_cast<float>(yoff));
         });
+        glfwSetKeyCallback(window, [](GLFWwindow* w, int key, int /*scancode*/, int action, int /*mods*/) {
+            if (action != GLFW_PRESS) return;
+            auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
+            if (!st || !st->app || st->app->GetUi().WantCaptureKeyboard()) return;
+            if (key == GLFW_KEY_V) {
+                auto& dv = st->app->GetSettings().debugView;
+                dv = (dv == mnr::DebugViewMode::SplitCompare)
+                         ? mnr::DebugViewMode::FinalComposite
+                         : mnr::DebugViewMode::SplitCompare;
+            } else if (key == GLFW_KEY_H) {
+                st->app->GetSettings().showImGui = !st->app->GetSettings().showImGui;
+            }
+        });
 
         int fbW = 0, fbH = 0;
         glfwGetFramebufferSize(window, &fbW, &fbH);

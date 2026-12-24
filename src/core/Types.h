@@ -39,7 +39,7 @@ struct RenderSettings {
     float renderScale = 0.5f;  // Internal render scale (0.5x = 540p -> 1080p)
     bool enableJitter = true;
     NeuralMode neuralMode = NeuralMode::TemporalUpscale;
-    DebugViewMode debugView = DebugViewMode::SplitCompare;
+    DebugViewMode debugView = DebugViewMode::FinalComposite;
     float splitPosition = 0.5f;
     float neuralStrength = 1.0f;
     float temporalBlend = 0.88f;

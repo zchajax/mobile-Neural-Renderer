@@ -1,5 +1,6 @@
 #include "passes/CompositePass.h"
 #include "rhi/VulkanPipeline.h"
+#include "scene/Camera.h"
 
 namespace mnr {
 
@@ -213,6 +214,12 @@ void CompositePass::Execute(FrameContext& fc) {
         fc.settings->splitPosition,
         fc.settings->exposure,
         neuralActive ? 1.0f : 0.0f
+    };
+    pc.jitterAndScreen = {
+        fc.camera ? fc.camera->GetJitterUv().x : 0.0f,
+        fc.camera ? fc.camera->GetJitterUv().y : 0.0f,
+        static_cast<float>(targets.displayExtent.width),
+        static_cast<float>(targets.displayExtent.height)
     };
     vkCmdPushConstants(fc.cmd, mPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
 

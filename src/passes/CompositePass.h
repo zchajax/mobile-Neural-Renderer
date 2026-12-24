@@ -21,7 +21,8 @@ public:
 
 private:
     struct PushConstants {
-        glm::vec4 params; // x=debugView, y=splitPos, z=exposure, w=neuralActive
+        glm::vec4 params;          // x=debugView, y=splitPos, z=exposure, w=neuralActive
+        glm::vec4 jitterAndScreen; // xy=jitterUv, z=displayWidth, w=displayHeight
     };
 
     void CreateRenderPass(VulkanContext& ctx, VkFormat outputFormat, bool headless);

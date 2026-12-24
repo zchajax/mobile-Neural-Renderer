@@ -288,8 +288,41 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
             ImGui::Separator();
             ImGui::TextWrapped("%s", t.statusBanner.c_str());
         }
+        ImGui::Separator();
+        ImGui::TextDisabled("LMB: Orbit | RMB: Pan | Wheel: Zoom | V: A/B Split | H: Hide UI");
     }
     ImGui::End();
+
+    // Draw clear Left / Right badges near the divider when A/B SplitCompare is active
+    if (settings.debugView == DebugViewMode::SplitCompare) {
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        const float w = static_cast<float>(t.displayExtent.width);
+        const float splitX = w * settings.splitPosition;
+        const float pad = 10.0f * mUiScale;
+        const float yTop = 18.0f * mUiScale;
+
+        const char* leftLabel = "Baseline (Low-Res)";
+        const char* rightLabel = (settings.neuralMode == NeuralMode::TemporalUpscale)
+                                     ? "Neural Upscale (NSS)"
+                                     : (settings.neuralMode == NeuralMode::InlineMaterialMlp
+                                            ? "Inline Material MLP"
+                                            : "Baseline (Neural Off)");
+
+        ImVec2 lSz = ImGui::CalcTextSize(leftLabel);
+        ImVec2 rSz = ImGui::CalcTextSize(rightLabel);
+        ImU32 pillBg = IM_COL32(15, 20, 28, 195);
+        ImU32 txtCol = IM_COL32(235, 245, 255, 255);
+
+        ImVec2 lPos(splitX - lSz.x - pad * 2.0f, yTop);
+        bg->AddRectFilled(ImVec2(lPos.x - pad * 0.6f, lPos.y - pad * 0.4f),
+                          ImVec2(lPos.x + lSz.x + pad * 0.6f, lPos.y + lSz.y + pad * 0.4f), pillBg, 4.0f * mUiScale);
+        bg->AddText(lPos, txtCol, leftLabel);
+
+        ImVec2 rPos(splitX + pad * 1.4f, yTop);
+        bg->AddRectFilled(ImVec2(rPos.x - pad * 0.6f, rPos.y - pad * 0.4f),
+                          ImVec2(rPos.x + rSz.x + pad * 0.6f, rPos.y + rSz.y + pad * 0.4f), pillBg, 4.0f * mUiScale);
+        bg->AddText(rPos, IM_COL32(110, 235, 255, 255), rightLabel);
+    }
 #else
     (void)ctx; (void)settings; (void)weights; (void)t;
 #endif
