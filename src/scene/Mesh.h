@@ -52,9 +52,10 @@ struct SceneObject {
     glm::mat4 model{1.0f};
     glm::mat4 prevModel{1.0f};
 
-    // Optional animation parameters (generates rich non-camera Motion Vectors for temporal neural tests)
+    // Optional static orientation & animation parameters (generates non-camera Motion Vectors for temporal neural tests)
     bool animated = false;
     glm::vec3 basePos{0.0f};
+    glm::vec3 rotationEulerDeg{0.0f};
     glm::vec3 scale{1.0f};
     float orbitRadius = 0.0f;
     float orbitSpeed = 0.0f;

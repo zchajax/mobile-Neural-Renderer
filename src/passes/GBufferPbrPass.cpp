@@ -249,7 +249,7 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
         // UE5 TSR / DLSS / Arm NSS standard negative texture LOD bias
         mipBias = std::log2(std::max(fc.settings->renderScale, 0.125f));
     }
-    ubo.mipAndSceneParams = glm::vec4(mipBias, 0.0f, 0.0f, 0.0f);
+    ubo.mipAndSceneParams = glm::vec4(mipBias, fc.scene ? fc.scene->GetLightingProfile() : 0.0f, 0.0f, 0.0f);
     rhi::UpdateBuffer(*fc.ctx, mFrameUbos[fi], &ubo, sizeof(ubo));
 
     // Upload per-object transform & material SSBO

@@ -48,7 +48,7 @@ void MakeBox(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float sx = 1.0f
     }
 }
 
-void MakeSphere(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius = 0.5f, int rings = 24, int sectors = 36) {
+void MakeSphere(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius = 0.5f, int rings = 28, int sectors = 40) {
     for (int r = 0; r <= rings; ++r) {
         float phi = kPi * static_cast<float>(r) / static_cast<float>(rings);
         float y = std::cos(phi);
@@ -71,7 +71,7 @@ void MakeSphere(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius
     }
 }
 
-void MakeTorus(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float R = 0.85f, float r = 0.28f, int majorSeg = 48, int minorSeg = 24) {
+void MakeTorus(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float R = 0.88f, float r = 0.27f, int majorSeg = 56, int minorSeg = 28) {
     for (int i = 0; i <= majorSeg; ++i) {
         float u = 2.0f * kPi * static_cast<float>(i) / majorSeg;
         float cu = std::cos(u), su = std::sin(u);
@@ -96,49 +96,144 @@ void MakeTorus(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float R = 0.8
     }
 }
 
+void MakeCylinder(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius = 0.4f, float height = 1.0f, int segs = 28) {
+    float halfH = height * 0.5f;
+    for (int i = 0; i <= segs; ++i) {
+        float a = 2.0f * kPi * static_cast<float>(i) / segs;
+        float ca = std::cos(a), sa = std::sin(a);
+        glm::vec3 n(ca, 0.0f, sa);
+        float u = static_cast<float>(i) / segs * 2.0f;
+        v.push_back({{ca * radius, -halfH, sa * radius}, n, {u, 0.0f}, glm::vec4(1.0f)});
+        v.push_back({{ca * radius,  halfH, sa * radius}, n, {u, 2.0f}, glm::vec4(1.0f)});
+    }
+    for (int i = 0; i < segs; ++i) {
+        uint32_t b = static_cast<uint32_t>(i * 2);
+        idx.insert(idx.end(), {b, b + 2, b + 1, b + 1, b + 2, b + 3});
+    }
+}
+
 } // namespace
 
 void Scene::CreateDefaultTextures(VulkanContext& ctx) {
-    // Texture 0: 4x4 pure white
+    // Tex 0: 4x4 pure white
     std::vector<uint8_t> white(4 * 4 * 4, 255);
     mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, white.data(), 4, 4, true, "Tex_White"));
 
-    // Texture 1: 256x256 high-frequency PBR checkerboard + micro-grid (ideal for testing NSS / NTC aliasing!)
-    const uint32_t sz = 256;
+    const uint32_t sz = 512;
+
+    // Tex 1: 512x512 crisp high-frequency checkerboard + micro-grid
     std::vector<uint8_t> checker(sz * sz * 4);
     for (uint32_t y = 0; y < sz; ++y) {
         for (uint32_t x = 0; x < sz; ++x) {
-            bool tile = ((x / 32) + (y / 32)) % 2 == 0;
-            bool fineLine = (x % 32 == 0) || (y % 32 == 0);
-            bool subGrid = ((x % 8) == 0) || ((y % 8) == 0);
-            uint8_t c = tile ? 215 : 58;
-            if (subGrid) c = tile ? 190 : 75;
-            if (fineLine) c = 240;
+            bool tile = ((x / 64) + (y / 64)) % 2 == 0;
+            bool fineLine = (x % 64 < 2) || (y % 64 < 2);
+            bool subGrid = ((x % 16) == 0) || ((y % 16) == 0);
+            uint8_t c = tile ? 220 : 48;
+            if (subGrid) c = tile ? 185 : 80;
+            if (fineLine) c = 245;
             size_t o = (static_cast<size_t>(y) * sz + x) * 4;
-            checker[o + 0] = c;
-            checker[o + 1] = c;
-            checker[o + 2] = c;
-            checker[o + 3] = 255;
+            checker[o + 0] = c; checker[o + 1] = c; checker[o + 2] = c; checker[o + 3] = 255;
         }
     }
     mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, checker.data(), sz, sz, true, "Tex_CheckerGrid"));
 
-    // Texture 2: 256x256 colored diagonal stripe pattern (stress-tests edge reconstruction in neural upscalers)
+    // Tex 2: 512x512 high-contrast colored diagonal stripes
     std::vector<uint8_t> stripes(sz * sz * 4);
     for (uint32_t y = 0; y < sz; ++y) {
         for (uint32_t x = 0; x < sz; ++x) {
             int d = static_cast<int>(x + y) % 32;
-            uint8_t r = (d < 8) ? 235 : ((d < 16) ? 45 : 210);
-            uint8_t g = (d < 8) ? 95  : ((d < 16) ? 165 : 215);
-            uint8_t b = (d < 8) ? 55  : ((d < 16) ? 230 : 220);
+            uint8_t r = (d < 8) ? 235 : ((d < 16) ? 40 : 215);
+            uint8_t g = (d < 8) ? 92  : ((d < 16) ? 168 : 220);
+            uint8_t b = (d < 8) ? 52  : ((d < 16) ? 235 : 225);
             size_t o = (static_cast<size_t>(y) * sz + x) * 4;
-            stripes[o + 0] = r;
-            stripes[o + 1] = g;
-            stripes[o + 2] = b;
-            stripes[o + 3] = 255;
+            stripes[o + 0] = r; stripes[o + 1] = g; stripes[o + 2] = b; stripes[o + 3] = 255;
         }
     }
     mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, stripes.data(), sz, sz, true, "Tex_DiagonalStripes"));
+
+    // Tex 3: 512x512 Classic Optical Resolution Target (36-spoke Siemens Star + Concentric Frequency Rings + Line Pairs)
+    std::vector<uint8_t> siemens(sz * sz * 4);
+    for (uint32_t y = 0; y < sz; ++y) {
+        for (uint32_t x = 0; x < sz; ++x) {
+            float nx = (static_cast<float>(x) + 0.5f) / sz * 2.0f - 1.0f;
+            float ny = (static_cast<float>(y) + 0.5f) / sz * 2.0f - 1.0f;
+            float r = std::sqrt(nx * nx + ny * ny);
+            float ang = std::atan2(ny, nx);
+
+            uint8_t c = 232;
+            if (r < 0.72f) {
+                // 36-spoke Siemens Star (frequency climbs continuously toward center -> ideal NSS resolution test!)
+                float s = std::sin(36.0f * ang);
+                c = (s >= 0.0f) ? 242 : 24;
+                if (r < 0.03f) c = 220;
+            } else if (r < 0.84f) {
+                // High-frequency concentric rings
+                float ring = std::sin(r * 190.0f);
+                c = (ring >= 0.0f) ? 238 : 30;
+            } else {
+                // Corner fine vertical/horizontal resolution bars
+                bool horiz = (std::abs(nx) < std::abs(ny));
+                uint32_t coord = horiz ? y : x;
+                uint32_t period = ((x < sz / 2) ^ (y < sz / 2)) ? 6u : 10u;
+                c = ((coord % period) < (period / 2)) ? 235 : 32;
+            }
+            // Crisp dark border frame
+            if (x < 6 || x >= sz - 6 || y < 6 || y >= sz - 6) c = 45;
+
+            size_t o = (static_cast<size_t>(y) * sz + x) * 4;
+            siemens[o + 0] = c; siemens[o + 1] = c; siemens[o + 2] = c; siemens[o + 3] = 255;
+        }
+    }
+    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, siemens.data(), sz, sz, true, "Tex_SiemensStar"));
+
+    // Tex 4: 512x512 Sponza warm limestone ashlar masonry blocks
+    std::vector<uint8_t> stone(sz * sz * 4);
+    for (uint32_t y = 0; y < sz; ++y) {
+        uint32_t row = y / 64;
+        uint32_t xOff = (row % 2) * 64;
+        for (uint32_t x = 0; x < sz; ++x) {
+            uint32_t bx = (x + xOff) % 128;
+            uint32_t by = y % 64;
+            uint32_t col = (x + xOff) / 128;
+            bool mortar = (bx < 4 || by < 4);
+            // Deterministic subtle per-block & grain variation
+            uint32_t hash = ((row * 73856093u) ^ (col * 19349663u)) & 0xFFu;
+            uint32_t grain = (((x * 13u) ^ (y * 29u) ^ (x * y)) & 0x1Fu);
+            float tone = mortar ? 0.56f : (0.78f + (static_cast<float>(hash) / 255.0f - 0.5f) * 0.14f + (static_cast<float>(grain) / 31.0f - 0.5f) * 0.05f);
+            size_t o = (static_cast<size_t>(y) * sz + x) * 4;
+            stone[o + 0] = static_cast<uint8_t>(std::clamp(tone * 235.0f, 0.0f, 255.0f));
+            stone[o + 1] = static_cast<uint8_t>(std::clamp(tone * 218.0f, 0.0f, 255.0f));
+            stone[o + 2] = static_cast<uint8_t>(std::clamp(tone * 192.0f, 0.0f, 255.0f));
+            stone[o + 3] = 255;
+        }
+    }
+    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, stone.data(), sz, sz, true, "Tex_StoneBrick"));
+
+    // Tex 5: 512x512 Sponza medieval woven fabric banner with gold trim & diamond motif
+    std::vector<uint8_t> fabric(sz * sz * 4);
+    for (uint32_t y = 0; y < sz; ++y) {
+        for (uint32_t x = 0; x < sz; ++x) {
+            bool weave = ((x / 2 + y / 2) % 2) == 0;
+            bool border = (x < 36 || x >= sz - 36 || y < 28 || y >= sz - 28);
+            bool innerLine = (x >= 44 && x < 52) || (x >= sz - 52 && x < sz - 44);
+            int dx = std::abs(static_cast<int>(x % 128) - 64);
+            int dy = std::abs(static_cast<int>(y % 128) - 64);
+            bool emblem = (std::abs((dx + dy) - 42) < 5) || (dx + dy < 14);
+
+            float r = weave ? 0.88f : 0.78f;
+            float g = weave ? 0.86f : 0.76f;
+            float b = weave ? 0.85f : 0.74f;
+            if (border || innerLine || emblem) {
+                r = 0.96f; g = 0.84f; b = 0.42f; // Gold damask motif
+            }
+            size_t o = (static_cast<size_t>(y) * sz + x) * 4;
+            fabric[o + 0] = static_cast<uint8_t>(r * 255.0f);
+            fabric[o + 1] = static_cast<uint8_t>(g * 255.0f);
+            fabric[o + 2] = static_cast<uint8_t>(b * 255.0f);
+            fabric[o + 3] = 255;
+        }
+    }
+    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, fabric.data(), sz, sz, true, "Tex_WovenBanner"));
 }
 
 uint32_t Scene::UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices) {
@@ -152,34 +247,48 @@ uint32_t Scene::UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts,
     return static_cast<uint32_t>(mMeshes.size() - 1);
 }
 
-void Scene::BuildShowcaseScene(VulkanContext& ctx) {
+void Scene::LoadPreset(VulkanContext& ctx, ScenePreset preset) {
+    mPreset = preset;
+    switch (preset) {
+        case ScenePreset::SubPixelStress_NSS:
+            BuildSubPixelStressScene(ctx);
+            break;
+        case ScenePreset::CornellBox_GI:
+            BuildCornellBoxScene(ctx);
+            break;
+        case ScenePreset::SponzaAtrium_MultiLight:
+            BuildSponzaAtriumScene(ctx);
+            break;
+        case ScenePreset::MaterialGallery_NTC:
+            BuildMaterialGalleryScene(ctx);
+            break;
+    }
+}
+
+void Scene::BuildSubPixelStressScene(VulkanContext& ctx) {
     Destroy(ctx);
-    mSceneName = "NeuralShowcase_PBR";
+    mSceneName = "SubPixelStress_NSS";
+    mLightingProfile = 0.0f;
     CreateDefaultTextures(ctx);
 
     std::vector<Vertex> v;
     std::vector<uint32_t> idx;
-
-    // Mesh 0: Floor box (tiled UV)
-    MakeBox(v, idx, 14.0f, 0.2f, 14.0f, 6.0f);
+    MakeBox(v, idx, 16.0f, 0.2f, 16.0f, 8.0f);
     uint32_t floorMesh = UploadMesh(ctx, v, idx);
 
-    // Mesh 1: Unit box
     v.clear(); idx.clear();
     MakeBox(v, idx, 1.0f, 1.0f, 1.0f, 1.0f);
     uint32_t boxMesh = UploadMesh(ctx, v, idx);
 
-    // Mesh 2: Sphere
     v.clear(); idx.clear();
     MakeSphere(v, idx, 0.48f, 28, 40);
     uint32_t sphereMesh = UploadMesh(ctx, v, idx);
 
-    // Mesh 3: Hero Torus
     v.clear(); idx.clear();
-    MakeTorus(v, idx, 0.9f, 0.28f, 56, 28);
+    MakeTorus(v, idx, 0.88f, 0.26f, 56, 28);
     uint32_t torusMesh = UploadMesh(ctx, v, idx);
 
-    // 1. Checkered PBR floor
+    // 1. Grazing high-frequency checkerboard floor
     {
         SceneObject o{};
         o.meshIndex = floorMesh;
@@ -188,97 +297,424 @@ void Scene::BuildShowcaseScene(VulkanContext& ctx) {
         mObjects.push_back(o);
     }
 
-    // 2. Cornell-inspired back/side walls
+    // 2. Back wall + giant centered Optical Siemens Star Resolution Target (gold standard NSS test!)
     {
         SceneObject backWall{};
         backWall.meshIndex = boxMesh;
-        backWall.basePos = {0.0f, 2.6f, -5.2f};
-        backWall.scale = {11.0f, 5.4f, 0.25f};
+        backWall.basePos = {0.0f, 2.7f, -5.0f};
+        backWall.scale = {11.6f, 5.6f, 0.25f};
         backWall.material = {{0.82f, 0.84f, 0.88f, 1.0f}, 0.78f, 0.0f, 0.0f, 1};
         mObjects.push_back(backWall);
 
+        SceneObject siemensBoard{};
+        siemensBoard.meshIndex = boxMesh;
+        siemensBoard.basePos = {0.0f, 2.65f, -4.82f};
+        siemensBoard.scale = {3.8f, 3.8f, 0.08f};
+        siemensBoard.material = {{1.0f, 1.0f, 1.0f, 1.0f}, 0.65f, 0.0f, 0.0f, 3}; // Tex_SiemensStar
+        mObjects.push_back(siemensBoard);
+
+        // Two flanking high-frequency stripe resolution boards
+        for (int side : {-1, 1}) {
+            SceneObject panel{};
+            panel.meshIndex = boxMesh;
+            panel.basePos = {side * 3.85f, 2.45f, -4.82f};
+            panel.scale = {2.4f, 3.2f, 0.08f};
+            panel.material = {{0.95f, 0.95f, 0.95f, 1.0f}, 0.55f, 0.0f, 0.0f, 2}; // Tex_DiagonalStripes
+            mObjects.push_back(panel);
+        }
+
         SceneObject leftWall{};
         leftWall.meshIndex = boxMesh;
-        leftWall.basePos = {-5.4f, 2.6f, -1.0f};
-        leftWall.scale = {0.25f, 5.4f, 8.6f};
-        leftWall.material = {{0.85f, 0.22f, 0.18f, 1.0f}, 0.75f, 0.0f, 0.0f, 0};
+        leftWall.basePos = {-5.7f, 2.7f, -0.8f};
+        leftWall.scale = {0.25f, 5.6f, 8.6f};
+        leftWall.material = {{0.82f, 0.22f, 0.18f, 1.0f}, 0.78f, 0.0f, 0.0f, 0};
         mObjects.push_back(leftWall);
 
         SceneObject rightWall{};
         rightWall.meshIndex = boxMesh;
-        rightWall.basePos = {5.4f, 2.6f, -1.0f};
-        rightWall.scale = {0.25f, 5.4f, 8.6f};
-        rightWall.material = {{0.16f, 0.72f, 0.36f, 1.0f}, 0.75f, 0.0f, 0.0f, 0};
+        rightWall.basePos = {5.7f, 2.7f, -0.8f};
+        rightWall.scale = {0.25f, 5.6f, 8.6f};
+        rightWall.material = {{0.16f, 0.70f, 0.36f, 1.0f}, 0.78f, 0.0f, 0.0f, 0};
         mObjects.push_back(rightWall);
     }
 
-    // 3. Thin high-frequency fence bars (classic sub-pixel aliasing / NSS reconstruction torture test!)
-    for (int i = 0; i < 9; ++i) {
+    // 3. Dense sub-pixel vertical & diagonal wire fence bars (extreme sub-pixel AA / NSS reconstruction test)
+    for (int i = 0; i < 13; ++i) {
         SceneObject bar{};
         bar.meshIndex = boxMesh;
-        bar.basePos = {-3.6f + i * 0.9f, 1.8f, -3.4f};
-        bar.scale = {0.06f, 3.6f, 0.06f};
-        bar.material = {{0.92f, 0.85f, 0.65f, 1.0f}, 0.25f, 0.85f, 0.0f, 0};
+        bar.basePos = {-4.2f + i * 0.7f, 1.9f, -3.2f};
+        bar.scale = {0.045f, 3.8f, 0.045f};
+        bar.material = {{0.94f, 0.88f, 0.70f, 1.0f}, 0.22f, 0.88f, 0.0f, 0};
         mObjects.push_back(bar);
     }
+    for (int i = 0; i < 5; ++i) {
+        SceneObject wire{};
+        wire.meshIndex = boxMesh;
+        wire.basePos = {0.0f, 0.75f + i * 0.65f, -3.15f};
+        wire.scale = {8.6f, 0.035f, 0.035f};
+        wire.material = {{0.90f, 0.92f, 0.96f, 1.0f}, 0.20f, 0.90f, 0.0f, 0};
+        mObjects.push_back(wire);
+    }
 
-    // 4. Centerpiece rotating metallic-striped Torus (strong dynamic Motion Vectors)
+    // 4. Hero rotating striped metallic Torus & striped pedestal
     {
         SceneObject hero{};
         hero.meshIndex = torusMesh;
-        hero.basePos = {0.0f, 1.65f, 0.0f};
-        hero.material = {{0.98f, 0.82f, 0.42f, 1.0f}, 0.22f, 0.85f, 0.0f, 2};
+        hero.basePos = {0.0f, 1.65f, 0.3f};
+        hero.material = {{0.98f, 0.84f, 0.48f, 1.0f}, 0.20f, 0.85f, 0.0f, 2};
         hero.animated = true;
-        hero.spinSpeed = 0.85f;
+        hero.spinSpeed = 0.8f;
         mObjects.push_back(hero);
+
+        SceneObject ped{};
+        ped.meshIndex = boxMesh;
+        ped.basePos = {0.0f, 0.3f, 0.3f};
+        ped.scale = {1.5f, 0.6f, 1.5f};
+        ped.material = {{0.90f, 0.90f, 0.92f, 1.0f}, 0.40f, 0.15f, 0.0f, 2};
+        mObjects.push_back(ped);
     }
 
-    // 5. PBR Roughness/Metallic calibration spheres + orbiting satellites
+    // 5. Foreground PBR spheres + orbiting disocclusion test spheres
     for (int i = 0; i < 5; ++i) {
         float t = static_cast<float>(i) / 4.0f;
         SceneObject s{};
         s.meshIndex = sphereMesh;
-        s.basePos = {-2.8f + i * 1.4f, 0.55f, 1.9f};
-        s.material = {{0.95f - 0.5f * t, 0.45f + 0.35f * t, 0.90f, 1.0f}, 0.12f + 0.78f * t, (i % 2 == 0) ? 0.95f : 0.05f, 0.0f, 0};
+        s.basePos = {-2.8f + i * 1.4f, 0.52f, 2.2f};
+        s.material = {{0.92f - 0.45f * t, 0.48f + 0.32f * t, 0.92f, 1.0f}, 0.12f + 0.76f * t, (i % 2 == 0) ? 0.92f : 0.05f, 0.0f, 0};
         mObjects.push_back(s);
     }
 
-    // 6. Two orbiting colored spheres (testing temporal history disocclusion & anti-ghosting)
     for (int i = 0; i < 2; ++i) {
         SceneObject orb{};
         orb.meshIndex = sphereMesh;
-        orb.basePos = {0.0f, 1.55f + 0.35f * i, 0.0f};
-        orb.scale = glm::vec3(0.62f);
+        orb.basePos = {0.0f, 1.6f + 0.45f * i, 0.2f};
+        orb.scale = glm::vec3(0.58f);
         orb.material = (i == 0)
-                           ? PbrMaterial{{0.15f, 0.78f, 0.98f, 1.0f}, 0.18f, 0.2f, 0.25f, 0}
-                           : PbrMaterial{{0.98f, 0.32f, 0.65f, 1.0f}, 0.22f, 0.7f, 0.20f, 2};
+                           ? PbrMaterial{{0.15f, 0.82f, 0.98f, 1.0f}, 0.18f, 0.2f, 0.25f, 0}
+                           : PbrMaterial{{0.98f, 0.34f, 0.64f, 1.0f}, 0.22f, 0.7f, 0.20f, 2};
         orb.animated = true;
-        orb.orbitRadius = 2.15f + 0.4f * i;
-        orb.orbitSpeed = (i == 0) ? 1.1f : -0.85f;
-        orb.orbitPhase = i * 3.14159f;
-        orb.spinSpeed = 1.4f;
+        orb.orbitRadius = 2.35f + 0.4f * i;
+        orb.orbitSpeed = (i == 0) ? 1.05f : -0.80f;
+        orb.orbitPhase = i * kPi;
+        orb.spinSpeed = 1.3f;
         mObjects.push_back(orb);
     }
 
-    // 7. Textured pedestal cube
-    {
-        SceneObject ped{};
-        ped.meshIndex = boxMesh;
-        ped.basePos = {0.0f, 0.3f, 0.0f};
-        ped.scale = {1.5f, 0.6f, 1.5f};
-        ped.material = {{0.88f, 0.88f, 0.90f, 1.0f}, 0.42f, 0.15f, 0.0f, 2};
-        mObjects.push_back(ped);
-    }
-
-    mCameraTarget = {0.0f, 1.35f, 0.0f};
+    mCameraTarget = {0.0f, 1.75f, -0.8f};
     mCameraDistance = 7.4f;
+    mCameraYawDeg = 14.0f;
+    mCameraPitchDeg = 12.0f;
     mElapsedTime = 0.0f;
     UpdateTransforms(false);
-    // Sync prevModel == model on frame 0
     for (auto& o : mObjects) o.prevModel = o.model;
+    MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
+}
 
-    MNR_LOG_INFO("Built showcase scene '%s' (%zu meshes, %zu objects, %zu textures)",
-                 mSceneName.c_str(), mMeshes.size(), mObjects.size(), mTextures.size());
+void Scene::BuildCornellBoxScene(VulkanContext& ctx) {
+    Destroy(ctx);
+    mSceneName = "CornellBox_GI";
+    mLightingProfile = 1.0f; // Indoor GI profile (ceiling area light + deep corners for NRC/GI research)
+    CreateDefaultTextures(ctx);
+
+    std::vector<Vertex> v;
+    std::vector<uint32_t> idx;
+    MakeBox(v, idx, 1.0f, 1.0f, 1.0f, 1.0f);
+    uint32_t boxMesh = UploadMesh(ctx, v, idx);
+
+    v.clear(); idx.clear();
+    MakeSphere(v, idx, 0.5f, 32, 48);
+    uint32_t sphereMesh = UploadMesh(ctx, v, idx);
+
+    const float S = 5.4f; // Classic 5.4m Cornell Box interior
+    const float H = 5.2f;
+    const float T = 0.2f;
+
+    // Floor, Ceiling, Back Wall (matte Lambertian white)
+    auto addBox = [&](glm::vec3 pos, glm::vec3 scl, glm::vec3 rotDeg, PbrMaterial mat) {
+        SceneObject o{};
+        o.meshIndex = boxMesh;
+        o.basePos = pos;
+        o.scale = scl;
+        o.rotationEulerDeg = rotDeg;
+        o.material = mat;
+        mObjects.push_back(o);
+    };
+
+    const PbrMaterial matteWhite{{0.84f, 0.83f, 0.80f, 1.0f}, 0.90f, 0.0f, 0.0f, 0};
+    const PbrMaterial matteRed  {{0.78f, 0.14f, 0.12f, 1.0f}, 0.90f, 0.0f, 0.0f, 0};
+    const PbrMaterial matteGreen{{0.14f, 0.65f, 0.22f, 1.0f}, 0.90f, 0.0f, 0.0f, 0};
+    const PbrMaterial areaLight {{1.00f, 0.95f, 0.86f, 1.0f}, 0.50f, 0.0f, 4.5f, 0};
+
+    addBox({0.0f, -T * 0.5f, 0.0f},         {S + T * 2, T, S + T}, {0, 0, 0}, matteWhite); // Floor
+    addBox({0.0f, H + T * 0.5f, 0.0f},      {S + T * 2, T, S + T}, {0, 0, 0}, matteWhite); // Ceiling
+    addBox({0.0f, H * 0.5f, -S * 0.5f},     {S + T * 2, H, T},     {0, 0, 0}, matteWhite); // Back wall
+    addBox({-S * 0.5f, H * 0.5f, 0.0f},     {T, H, S},             {0, 0, 0}, matteRed);   // Left red wall
+    addBox({ S * 0.5f, H * 0.5f, 0.0f},     {T, H, S},             {0, 0, 0}, matteGreen); // Right green wall
+    addBox({0.0f, H - 0.04f, -0.1f},        {1.7f, 0.08f, 1.5f},   {0, 0, 0}, areaLight);  // Ceiling area light
+
+    // Classic Cornell Box rotated Tall Block (back-left) & Short Block (front-right)
+    addBox({-0.95f, 1.65f, -0.85f}, {1.55f, 3.30f, 1.55f}, {0.0f,  19.0f, 0.0f}, matteWhite);
+    addBox({ 0.95f, 0.82f,  0.65f}, {1.55f, 1.64f, 1.55f}, {0.0f, -21.0f, 0.0f}, matteWhite);
+
+    // Chrome mirror sphere on Short Block (reflection & ray-traced denoising probe)
+    {
+        SceneObject mirror{};
+        mirror.meshIndex = sphereMesh;
+        mirror.basePos = {0.95f, 1.64f + 0.58f, 0.65f};
+        mirror.scale = glm::vec3(1.16f);
+        mirror.material = {{0.95f, 0.96f, 0.98f, 1.0f}, 0.07f, 0.98f, 0.0f, 0};
+        mObjects.push_back(mirror);
+    }
+
+    // Matte clay diffuse probe sphere on floor (color-bleeding probe near red wall)
+    {
+        SceneObject clay{};
+        clay.meshIndex = sphereMesh;
+        clay.basePos = {-1.25f, 0.55f, 1.25f};
+        clay.scale = glm::vec3(1.1f);
+        clay.material = {{0.88f, 0.87f, 0.85f, 1.0f}, 0.88f, 0.0f, 0.0f, 0};
+        mObjects.push_back(clay);
+    }
+
+    // Subtle floating GI dynamic probe orb
+    {
+        SceneObject orb{};
+        orb.meshIndex = sphereMesh;
+        orb.basePos = {0.0f, 3.4f, 0.0f};
+        orb.scale = glm::vec3(0.32f);
+        orb.material = {{1.0f, 0.88f, 0.62f, 1.0f}, 0.25f, 0.1f, 2.2f, 0};
+        orb.animated = true;
+        orb.orbitRadius = 1.25f;
+        orb.orbitSpeed = 0.75f;
+        mObjects.push_back(orb);
+    }
+
+    mCameraTarget = {0.0f, 2.45f, -0.2f};
+    mCameraDistance = 7.4f;
+    mCameraYawDeg = 0.0f;
+    mCameraPitchDeg = 2.0f;
+    mElapsedTime = 0.0f;
+    UpdateTransforms(false);
+    for (auto& o : mObjects) o.prevModel = o.model;
+    MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
+}
+
+void Scene::BuildSponzaAtriumScene(VulkanContext& ctx) {
+    Destroy(ctx);
+    mSceneName = "SponzaAtrium_MultiLight";
+    mLightingProfile = 2.0f; // Atrium directional sun + warm corridor bounce
+    CreateDefaultTextures(ctx);
+
+    std::vector<Vertex> v;
+    std::vector<uint32_t> idx;
+    MakeBox(v, idx, 1.0f, 1.0f, 1.0f, 1.0f);
+    uint32_t boxMesh = UploadMesh(ctx, v, idx);
+
+    v.clear(); idx.clear();
+    MakeBox(v, idx, 18.0f, 0.25f, 11.0f, 6.0f);
+    uint32_t courtyardFloor = UploadMesh(ctx, v, idx);
+
+    v.clear(); idx.clear();
+    MakeCylinder(v, idx, 0.34f, 3.4f, 24);
+    uint32_t columnMesh = UploadMesh(ctx, v, idx);
+
+    v.clear(); idx.clear();
+    MakeSphere(v, idx, 0.32f, 24, 32);
+    uint32_t sphereMesh = UploadMesh(ctx, v, idx);
+
+    v.clear(); idx.clear();
+    MakeTorus(v, idx, 0.72f, 0.18f, 44, 20);
+    uint32_t torusMesh = UploadMesh(ctx, v, idx);
+
+    const PbrMaterial limestone{{0.94f, 0.90f, 0.84f, 1.0f}, 0.76f, 0.0f, 0.0f, 4}; // Tex_StoneBrick
+    const PbrMaterial darkStone{{0.72f, 0.68f, 0.62f, 1.0f}, 0.82f, 0.0f, 0.0f, 4};
+    const PbrMaterial trimStone{{0.98f, 0.95f, 0.88f, 1.0f}, 0.62f, 0.0f, 0.0f, 0};
+    const PbrMaterial bannerRed{{0.82f, 0.18f, 0.16f, 1.0f}, 0.82f, 0.0f, 0.0f, 5}; // Tex_WovenBanner
+    const PbrMaterial bannerBlue{{0.18f, 0.34f, 0.76f, 1.0f}, 0.82f, 0.0f, 0.0f, 5};
+    const PbrMaterial bannerGreen{{0.18f, 0.56f, 0.32f, 1.0f}, 0.82f, 0.0f, 0.0f, 5};
+    const PbrMaterial lanternMat{{1.0f, 0.82f, 0.42f, 1.0f}, 0.20f, 0.1f, 3.8f, 0};
+
+    auto addPart = [&](uint32_t mesh, glm::vec3 pos, glm::vec3 scl, PbrMaterial mat, glm::vec3 rot = {0, 0, 0}) {
+        SceneObject o{};
+        o.meshIndex = mesh;
+        o.basePos = pos;
+        o.scale = scl;
+        o.rotationEulerDeg = rot;
+        o.material = mat;
+        mObjects.push_back(o);
+    };
+
+    // Courtyard stone floor
+    addPart(courtyardFloor, {0.0f, -0.125f, 0.0f}, {1.0f, 1.0f, 1.0f}, limestone);
+
+    // Outer enclosure walls (East/West ends + recessed North/South corridor back walls)
+    addPart(boxMesh, { 9.0f, 4.2f,  0.0f}, {0.5f, 8.4f, 11.2f}, limestone); // Far east wall
+    addPart(boxMesh, {-9.0f, 4.2f,  0.0f}, {0.5f, 8.4f, 11.2f}, limestone); // Behind west wall
+    addPart(boxMesh, { 0.0f, 4.2f, -5.5f}, {18.2f, 8.4f, 0.4f}, darkStone); // North aisle back wall
+    addPart(boxMesh, { 0.0f, 4.2f,  5.5f}, {18.2f, 8.4f, 0.4f}, darkStone); // South aisle back wall
+
+    // Two-story colonnade bays on North (z=-3.1) and South (z=+3.1)
+    for (int side : {-1, 1}) {
+        float colZ = side * 3.1f;
+        float aisleZ = side * 4.3f;
+
+        // Second floor gallery slab & parapet railing + roof overhang (leaves central sky atrium open!)
+        addPart(boxMesh, {0.0f, 3.7f, aisleZ}, {17.6f, 0.42f, 2.5f}, limestone);
+        addPart(boxMesh, {0.0f, 4.35f, colZ},  {17.4f, 0.90f, 0.28f}, trimStone);
+        addPart(boxMesh, {0.0f, 7.65f, aisleZ},{17.8f, 0.55f, 2.8f}, darkStone);
+
+        // 6 ground columns + 6 upper columns + capitals + arch lintels
+        for (int i = 0; i < 6; ++i) {
+            float x = -6.5f + i * 2.6f;
+            // Ground column + plinth + capital
+            addPart(boxMesh,    {x, 0.22f, colZ}, {0.88f, 0.44f, 0.88f}, trimStone);
+            addPart(columnMesh, {x, 1.95f, colZ}, {1.0f, 1.0f, 1.0f},    limestone);
+            addPart(boxMesh,    {x, 3.55f, colZ}, {0.92f, 0.30f, 0.92f}, trimStone);
+
+            // Upper story column + capital
+            addPart(columnMesh, {x, 5.85f, colZ}, {0.85f, 0.92f, 0.85f}, limestone);
+            addPart(boxMesh,    {x, 7.35f, colZ}, {0.86f, 0.28f, 0.86f}, trimStone);
+
+            // Hanging Sponza damask banners between bays
+            if (i < 5) {
+                float bx = x + 1.3f;
+                const PbrMaterial& bMat = (i % 3 == 0) ? bannerRed : ((i % 3 == 1) ? bannerBlue : bannerGreen);
+                addPart(boxMesh, {bx, 2.45f, side * 2.88f}, {1.15f, 3.05f, 0.05f}, bMat);
+                // Arch spandrel header above bay
+                addPart(boxMesh, {bx, 3.45f, colZ}, {1.75f, 0.45f, 0.45f}, trimStone);
+            }
+        }
+    }
+
+    // End-wall classical arches / focal resolution shrine on East wall
+    addPart(boxMesh, {8.62f, 3.2f, 0.0f}, {0.16f, 3.4f, 3.4f}, {{1.0f, 1.0f, 1.0f, 1.0f}, 0.6f, 0.0f, 0.0f, 3}); // Siemens Star focal target
+    addPart(boxMesh, {6.8f,  0.45f, 0.0f}, {1.8f, 0.9f, 1.8f}, trimStone);
+
+    // Central animated gilded chandelier/astrolabe + corridor lantern lights
+    {
+        SceneObject astrolabe{};
+        astrolabe.meshIndex = torusMesh;
+        astrolabe.basePos = {1.5f, 2.2f, 0.0f};
+        astrolabe.material = {{0.96f, 0.78f, 0.36f, 1.0f}, 0.18f, 0.92f, 0.0f, 0};
+        astrolabe.animated = true;
+        astrolabe.spinSpeed = 0.75f;
+        mObjects.push_back(astrolabe);
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        float lx = -4.0f + i * 2.8f;
+        float lz = (i % 2 == 0) ? -2.4f : 2.4f;
+        addPart(boxMesh,    {lx, 0.65f, lz}, {0.42f, 1.3f, 0.42f}, darkStone);
+        addPart(sphereMesh, {lx, 1.55f, lz}, {0.65f, 0.65f, 0.65f}, lanternMat);
+    }
+
+    // Gliding motion-vector lantern orb down the nave
+    {
+        SceneObject orb{};
+        orb.meshIndex = sphereMesh;
+        orb.basePos = {0.0f, 1.75f, 0.0f};
+        orb.scale = glm::vec3(0.85f);
+        orb.material = {{0.25f, 0.85f, 1.0f, 1.0f}, 0.15f, 0.2f, 1.8f, 0};
+        orb.animated = true;
+        orb.orbitRadius = 2.6f;
+        orb.orbitSpeed = 0.9f;
+        mObjects.push_back(orb);
+    }
+
+    mCameraTarget = {2.2f, 2.35f, 0.0f};
+    mCameraDistance = 8.4f;
+    mCameraYawDeg = -84.0f; // Looking straight down the Sponza colonnade nave toward +X!
+    mCameraPitchDeg = 6.0f;
+    mElapsedTime = 0.0f;
+    UpdateTransforms(false);
+    for (auto& o : mObjects) o.prevModel = o.model;
+    MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
+}
+
+void Scene::BuildMaterialGalleryScene(VulkanContext& ctx) {
+    Destroy(ctx);
+    mSceneName = "MaterialGallery_NTC";
+    mLightingProfile = 0.0f;
+    CreateDefaultTextures(ctx);
+
+    std::vector<Vertex> v;
+    std::vector<uint32_t> idx;
+    MakeBox(v, idx, 18.0f, 0.2f, 14.0f, 7.0f);
+    uint32_t floorMesh = UploadMesh(ctx, v, idx);
+
+    v.clear(); idx.clear();
+    MakeBox(v, idx, 1.0f, 1.0f, 1.0f, 1.0f);
+    uint32_t boxMesh = UploadMesh(ctx, v, idx);
+
+    v.clear(); idx.clear();
+    MakeSphere(v, idx, 0.44f, 32, 48);
+    uint32_t sphereMesh = UploadMesh(ctx, v, idx);
+
+    v.clear(); idx.clear();
+    MakeTorus(v, idx, 0.65f, 0.22f, 48, 24);
+    uint32_t torusMesh = UploadMesh(ctx, v, idx);
+
+    // Studio floor
+    {
+        SceneObject fl{};
+        fl.meshIndex = floorMesh;
+        fl.basePos = {0.0f, -0.1f, 0.0f};
+        fl.material = {{0.76f, 0.78f, 0.82f, 1.0f}, 0.45f, 0.05f, 0.0f, 1};
+        mObjects.push_back(fl);
+    }
+
+    // 5x5 Roughness (X) x Metallic (Y) Classic PBR Calibration Matrix (ShaderBall/Substance benchmark!)
+    for (int row = 0; row < 5; ++row) {
+        float metallic = static_cast<float>(row) / 4.0f;
+        for (int col = 0; col < 5; ++col) {
+            float roughness = 0.06f + 0.90f * (static_cast<float>(col) / 4.0f);
+            SceneObject s{};
+            s.meshIndex = sphereMesh;
+            s.basePos = {-2.6f + col * 1.3f, 0.65f + row * 1.15f, 0.6f};
+            s.material = {{0.92f, 0.72f, 0.42f, 1.0f}, roughness, metallic, 0.0f, 0};
+            mObjects.push_back(s);
+        }
+    }
+
+    // 5 High-Frequency Texture Swatch Panels behind the sphere grid (NTC Neural Texture Compression benchmark!)
+    const uint32_t swatchTextures[5] = {1, 2, 3, 4, 5};
+    const glm::vec4 swatchTints[5] = {
+        {1.0f, 1.0f, 1.0f, 1.0f},
+        {1.0f, 1.0f, 1.0f, 1.0f},
+        {1.0f, 1.0f, 1.0f, 1.0f},
+        {1.0f, 0.96f, 0.90f, 1.0f},
+        {0.86f, 0.24f, 0.22f, 1.0f}
+    };
+    for (int i = 0; i < 5; ++i) {
+        SceneObject swatch{};
+        swatch.meshIndex = boxMesh;
+        swatch.basePos = {-5.4f + i * 2.7f, 2.6f, -3.2f};
+        swatch.scale = {2.35f, 3.6f, 0.18f};
+        swatch.material = {swatchTints[i], 0.45f, 0.05f, 0.0f, swatchTextures[i]};
+        mObjects.push_back(swatch);
+    }
+
+    // Two rotating textured hero toruses on left/right pedestals
+    for (int side : {-1, 1}) {
+        SceneObject t{};
+        t.meshIndex = torusMesh;
+        t.basePos = {side * 4.6f, 1.55f, 1.4f};
+        t.material = (side < 0)
+                         ? PbrMaterial{{0.95f, 0.95f, 0.98f, 1.0f}, 0.16f, 0.95f, 0.0f, 2}
+                         : PbrMaterial{{0.95f, 0.92f, 0.88f, 1.0f}, 0.48f, 0.10f, 0.0f, 5};
+        t.animated = true;
+        t.spinSpeed = side * 0.65f;
+        mObjects.push_back(t);
+    }
+
+    mCameraTarget = {0.0f, 2.7f, 0.0f};
+    mCameraDistance = 9.2f;
+    mCameraYawDeg = 8.0f;
+    mCameraPitchDeg = 8.0f;
+    mElapsedTime = 0.0f;
+    UpdateTransforms(false);
+    for (auto& o : mObjects) o.prevModel = o.model;
+    MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
 }
 
 bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
@@ -305,9 +741,9 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
 
     Destroy(ctx);
     mSceneName = gltfPath;
+    mLightingProfile = 0.0f;
     CreateDefaultTextures(ctx);
 
-    // Load up to remaining texture slots from glTF images
     std::vector<uint32_t> imgToTexIndex(data->images_count, 0);
     std::string baseDir = gltfPath;
     size_t slash = baseDir.find_last_of("/\\");
@@ -421,8 +857,8 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
     cgltf_free(data);
 
     if (mObjects.empty()) {
-        MNR_LOG_WARN("glTF scene contained no triangle primitives, falling back to Showcase.");
-        BuildShowcaseScene(ctx);
+        MNR_LOG_WARN("glTF scene contained no triangle primitives, falling back to SubPixelStress.");
+        LoadPreset(ctx, ScenePreset::SubPixelStress_NSS);
         return false;
     }
 
@@ -430,6 +866,8 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
     float radius = glm::length(maxB - minB) * 0.5f;
     mCameraTarget = center;
     mCameraDistance = std::max(1.5f, radius * 2.2f);
+    mCameraYawDeg = 22.0f;
+    mCameraPitchDeg = 16.0f;
     MNR_LOG_INFO("Loaded glTF '%s': %zu meshes, %zu objects, %zu textures",
                  gltfPath.c_str(), mMeshes.size(), mObjects.size(), mTextures.size());
     return true;
@@ -438,7 +876,8 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
 void Scene::UpdateTransforms(bool savePrev) {
     for (auto& o : mObjects) {
         if (savePrev) o.prevModel = o.model;
-        if (!o.animated && o.scale == glm::vec3(1.0f) && o.basePos == glm::vec3(0.0f) && o.model != glm::mat4(1.0f)) {
+        if (!o.animated && o.scale == glm::vec3(1.0f) && o.basePos == glm::vec3(0.0f) &&
+            o.rotationEulerDeg == glm::vec3(0.0f) && o.model != glm::mat4(1.0f)) {
             continue; // Preserve static glTF world matrix
         }
         glm::vec3 pos = o.basePos;
@@ -446,9 +885,12 @@ void Scene::UpdateTransforms(bool savePrev) {
             float a = mElapsedTime * o.orbitSpeed + o.orbitPhase;
             pos.x += std::cos(a) * o.orbitRadius;
             pos.z += std::sin(a) * o.orbitRadius;
-            pos.y += 0.25f * std::sin(a * 2.0f);
+            pos.y += 0.22f * std::sin(a * 2.0f);
         }
         glm::mat4 m = glm::translate(glm::mat4(1.0f), pos);
+        if (std::abs(o.rotationEulerDeg.y) > 1e-4f) m = glm::rotate(m, glm::radians(o.rotationEulerDeg.y), glm::vec3(0.0f, 1.0f, 0.0f));
+        if (std::abs(o.rotationEulerDeg.x) > 1e-4f) m = glm::rotate(m, glm::radians(o.rotationEulerDeg.x), glm::vec3(1.0f, 0.0f, 0.0f));
+        if (std::abs(o.rotationEulerDeg.z) > 1e-4f) m = glm::rotate(m, glm::radians(o.rotationEulerDeg.z), glm::vec3(0.0f, 0.0f, 1.0f));
         if (o.animated && std::abs(o.spinSpeed) > 1e-4f) {
             m = glm::rotate(m, mElapsedTime * o.spinSpeed, glm::vec3(0.35f, 1.0f, 0.2f));
         }

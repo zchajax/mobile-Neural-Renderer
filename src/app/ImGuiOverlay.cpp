@@ -290,6 +290,18 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
         }
 
         ImGui::Separator();
+        ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "Benchmark Scene Suite (Keys 1-4)");
+        const char* scenePresets[] = {
+            "1: SubPixel Stress (NSS / TSR / Siemens Star)",
+            "2: Cornell Box (GI / NRC / Denoise)",
+            "3: Sponza Atrium (Multi-Light / Occlusion)",
+            "4: Material Gallery (5x5 PBR / NTC Swatches)"
+        };
+        int sIdx = static_cast<int>(settings.scenePreset);
+        if (ImGui::Combo("Scene Preset", &sIdx, scenePresets, 4)) {
+            settings.scenePreset = static_cast<ScenePreset>(sIdx);
+            settings.requestSceneSwitch = true;
+        }
         ImGui::Checkbox("Animate Scene", &settings.animateScene);
         ImGui::SameLine();
         ImGui::Checkbox("Auto-Orbit", &settings.autoOrbitCamera);

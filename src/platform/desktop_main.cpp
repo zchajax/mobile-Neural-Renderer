@@ -25,6 +25,7 @@ void PrintHelp() {
         "  --height <px>           Display height (default 720)\n"
         "  --scale <0.25..1.0>     Internal render scale (default 0.5)\n"
         "  --gltf <path>           Load custom glTF 2.0 / .glb scene\n"
+        "  --scene <nss|cornell|sponza|materials>  Select built-in benchmark scene\n"
         "  --mode <off|upscale|mlp>Neural pass mode (default upscale)\n"
         "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error>\n"
         "  --weights-upscaler <f>  Load .mnrw upscaler weights\n"
@@ -63,6 +64,13 @@ int main(int argc, char** argv) {
         else if (a == "--height") cfg.height = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
         else if (a == "--scale") cfg.initialSettings.renderScale = static_cast<float>(std::atof(nextArg().c_str()));
         else if (a == "--gltf") cfg.gltfPath = nextArg();
+        else if (a == "--scene") {
+            std::string s = nextArg();
+            if (s == "nss") cfg.initialSettings.scenePreset = mnr::ScenePreset::SubPixelStress_NSS;
+            else if (s == "cornell") cfg.initialSettings.scenePreset = mnr::ScenePreset::CornellBox_GI;
+            else if (s == "sponza") cfg.initialSettings.scenePreset = mnr::ScenePreset::SponzaAtrium_MultiLight;
+            else if (s == "materials") cfg.initialSettings.scenePreset = mnr::ScenePreset::MaterialGallery_NTC;
+        }
         else if (a == "--weights-upscaler") cfg.upscalerWeightsPath = nextArg();
         else if (a == "--weights-mlp") cfg.inlineMlpWeightsPath = nextArg();
         else if (a == "--headless") cfg.headless = true;
@@ -177,6 +185,10 @@ int main(int argc, char** argv) {
                 st->app->GetSettings().enableLoupe = !st->app->GetSettings().enableLoupe;
             } else if (key == GLFW_KEY_H) {
                 st->app->GetSettings().showImGui = !st->app->GetSettings().showImGui;
+            } else if (key >= GLFW_KEY_1 && key <= GLFW_KEY_4) {
+                auto& s = st->app->GetSettings();
+                s.scenePreset = static_cast<mnr::ScenePreset>(key - GLFW_KEY_1);
+                s.requestSceneSwitch = true;
             }
         });
 

@@ -35,7 +35,15 @@ enum class DebugViewMode : int {
     ErrorHeatmap = 8       // |Neural - Baseline| amplified heatmap
 };
 
+enum class ScenePreset : int {
+    SubPixelStress_NSS = 0,     // Optical Siemens Star + thin grates + grazing checkerboard + moving occluders
+    CornellBox_GI = 1,          // Classic closed Cornell Box (red/green walls, area light, rotated tall/short blocks)
+    SponzaAtrium_MultiLight = 2,// Two-story Sponza-inspired colonnade courtyard with banners & multi-light occlusion
+    MaterialGallery_NTC = 3     // 5x5 Roughness/Metallic PBR sphere matrix + high-freq texture calibration panels
+};
+
 struct RenderSettings {
+    ScenePreset scenePreset = ScenePreset::SubPixelStress_NSS;
     float renderScale = 0.5f;  // Internal render scale (0.5x = 540p -> 1080p)
     bool enableJitter = true;
     bool enableNegativeMipBias = true; // log2(renderScale) mip bias for super-sampling (UE5 TSR / DLSS / NSS standard)
@@ -57,6 +65,7 @@ struct RenderSettings {
     glm::vec2 loupeCenterUv{0.5f, 0.5f};
 
     // One-shot triggers (reset by app after execution)
+    bool requestSceneSwitch = false;
     bool requestDatasetDump = false;
     bool requestWeightReload = false;
     bool requestScreenshot = false;

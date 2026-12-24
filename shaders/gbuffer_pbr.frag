@@ -105,32 +105,76 @@ void main() {
 
     vec3 N = normalize(inWorldNormal);
     vec3 V = normalize(uFrame.cameraPosTime.xyz - inWorldPos);
-
-    // 1. Directional key light
-    vec3 sunDir = normalize(uFrame.sunDirIntensity.xyz);
-    vec3 Lo = EvalPbrLight(N, V, sunDir, vec3(2.8, 2.65, 2.45) * uFrame.sunDirIntensity.w, albedo, roughness, metallic);
-
-    // 2. Dynamic warm & cool point lights
     float t = uFrame.cameraPosTime.w;
-    vec3 pLight1 = vec3(3.2 * cos(t * 0.7), 3.4, 2.5 * sin(t * 0.7));
-    vec3 toL1 = pLight1 - inWorldPos;
-    float dist1 = length(toL1);
-    Lo += EvalPbrLight(N, V, toL1 / max(dist1, 1e-3), vec3(1.4, 0.85, 0.55) * (12.0 / (dist1 * dist1 + 1.0)), albedo, roughness, metallic);
+    int lightingProfile = int(uFrame.mipAndSceneParams.y + 0.5);
 
-    vec3 pLight2 = vec3(-3.0, 2.8, 2.6);
-    vec3 toL2 = pLight2 - inWorldPos;
-    float dist2 = length(toL2);
-    Lo += EvalPbrLight(N, V, toL2 / max(dist2, 1e-3), vec3(0.45, 0.75, 1.35) * (10.0 / (dist2 * dist2 + 1.0)), albedo, roughness, metallic);
+    vec3 Lo = vec3(0.0);
+    vec3 ambient = vec3(0.0);
 
-    // 3. Analytical hemisphere IBL + Fresnel sky reflection
-    vec3 R = reflect(-V, N);
-    vec3 skyCol = vec3(0.28, 0.42, 0.68);
-    vec3 groundCol = vec3(0.14, 0.12, 0.11);
-    vec3 diffuseEnv = mix(groundCol, skyCol, N.y * 0.5 + 0.5);
-    vec3 specEnv = mix(groundCol, skyCol * 1.4, R.y * 0.5 + 0.5) * (1.0 - roughness * 0.75);
-    vec3 F0 = mix(vec3(0.04), albedo, metallic);
-    vec3 F = FresnelSchlick(max(dot(N, V), 0.0), F0);
-    vec3 ambient = (1.0 - F) * (1.0 - metallic) * diffuseEnv * albedo + F * specEnv;
+    if (lightingProfile == 1) {
+        // Cornell Box Indoor GI lighting profile: strong ceiling area light + low ambient so GI/NRC bounce stands out
+        vec3 areaPos = vec3(0.0, 4.95, -0.1);
+        vec3 toArea = areaPos - inWorldPos;
+        float distA = length(toArea);
+        vec3 L = toArea / max(distA, 1e-3);
+        float areaFacing = clamp(dot(vec3(0.0, -1.0, 0.0), -L), 0.15, 1.0);
+        Lo += EvalPbrLight(N, V, L, vec3(2.9, 2.75, 2.45) * areaFacing * (18.0 / (distA * distA + 1.5)), albedo, roughness, metallic);
+
+        // Moving warm GI probe orb light
+        vec3 probePos = vec3(1.25 * cos(t * 0.75), 3.4 + 0.22 * sin(t * 1.5), 1.25 * sin(t * 0.75));
+        vec3 toP = probePos - inWorldPos;
+        float distP = length(toP);
+        Lo += EvalPbrLight(N, V, toP / max(distP, 1e-3), vec3(1.1, 0.85, 0.55) * (4.5 / (distP * distP + 0.8)), albedo, roughness, metallic);
+
+        // Minimal baseline indoor ambient (leaves room for Neural GI / NRC passes to add real multi-bounce!)
+        ambient = vec3(0.06, 0.06, 0.065) * albedo;
+    } else if (lightingProfile == 2) {
+        // Sponza Atrium lighting profile: warm sunlit nave + corridor torches + sky clerestory
+        vec3 sunDir = normalize(vec3(0.35, 0.88, 0.32));
+        // Simple courtyard sunlit mask (central atrium brighter than recessed aisles)
+        float atriumMask = smoothstep(4.6, 2.4, abs(inWorldPos.z));
+        Lo += EvalPbrLight(N, V, sunDir, vec3(3.1, 2.8, 2.35) * mix(0.22, 1.15, atriumMask), albedo, roughness, metallic);
+
+        // Corridor warm lanterns
+        vec3 lanterns[2] = {vec3(-4.0, 1.7, -2.4), vec3(1.6, 1.7, 2.4)};
+        for (int i = 0; i < 2; ++i) {
+            vec3 toL = lanterns[i] - inWorldPos;
+            float dL = length(toL);
+            Lo += EvalPbrLight(N, V, toL / max(dL, 1e-3), vec3(1.6, 0.95, 0.45) * (12.0 / (dL * dL + 1.2)), albedo, roughness, metallic);
+        }
+        // Gliding cool-blue dynamic nave orb
+        vec3 orbPos = vec3(2.6 * cos(t * 0.9), 1.75 + 0.22 * sin(t * 1.8), 2.6 * sin(t * 0.9));
+        vec3 toO = orbPos - inWorldPos;
+        float dO = length(toO);
+        Lo += EvalPbrLight(N, V, toO / max(dO, 1e-3), vec3(0.45, 0.85, 1.45) * (9.0 / (dO * dO + 1.0)), albedo, roughness, metallic);
+
+        vec3 skyCol = vec3(0.30, 0.44, 0.68) * mix(0.45, 1.0, atriumMask);
+        vec3 groundCol = vec3(0.18, 0.14, 0.10);
+        ambient = mix(groundCol, skyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - metallic * 0.7);
+    } else {
+        // Default Studio / NSS / Material Gallery PBR lighting
+        vec3 sunDir = normalize(uFrame.sunDirIntensity.xyz);
+        Lo = EvalPbrLight(N, V, sunDir, vec3(2.8, 2.65, 2.45) * uFrame.sunDirIntensity.w, albedo, roughness, metallic);
+
+        vec3 pLight1 = vec3(3.2 * cos(t * 0.7), 3.4, 2.5 * sin(t * 0.7));
+        vec3 toL1 = pLight1 - inWorldPos;
+        float dist1 = length(toL1);
+        Lo += EvalPbrLight(N, V, toL1 / max(dist1, 1e-3), vec3(1.4, 0.85, 0.55) * (12.0 / (dist1 * dist1 + 1.0)), albedo, roughness, metallic);
+
+        vec3 pLight2 = vec3(-3.0, 2.8, 2.6);
+        vec3 toL2 = pLight2 - inWorldPos;
+        float dist2 = length(toL2);
+        Lo += EvalPbrLight(N, V, toL2 / max(dist2, 1e-3), vec3(0.45, 0.75, 1.35) * (10.0 / (dist2 * dist2 + 1.0)), albedo, roughness, metallic);
+
+        vec3 R = reflect(-V, N);
+        vec3 skyCol = vec3(0.28, 0.42, 0.68);
+        vec3 groundCol = vec3(0.14, 0.12, 0.11);
+        vec3 diffuseEnv = mix(groundCol, skyCol, N.y * 0.5 + 0.5);
+        vec3 specEnv = mix(groundCol, skyCol * 1.4, R.y * 0.5 + 0.5) * (1.0 - roughness * 0.75);
+        vec3 F0 = mix(vec3(0.04), albedo, metallic);
+        vec3 F = FresnelSchlick(max(dot(N, V), 0.0), F0);
+        ambient = (1.0 - F) * (1.0 - metallic) * diffuseEnv * albedo + F * specEnv;
+    }
 
     vec3 color = ambient + Lo + albedo * emissive;
 

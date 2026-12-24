@@ -52,17 +52,18 @@ bool RendererApp::Initialize(const AppConfig& config) {
 
     CreateRenderTargets(displayExtent, mAppliedRenderScale);
 
-    // Load scene (custom glTF or built-in PBR showcase)
+    // Load scene (custom glTF or chosen classic benchmark preset)
     if (!config.gltfPath.empty()) {
         if (!mScene.LoadGltf(mCtx, config.gltfPath)) {
-            mScene.BuildShowcaseScene(mCtx);
+            mScene.LoadPreset(mCtx, mSettings.scenePreset);
         }
     } else {
-        mScene.BuildShowcaseScene(mCtx);
+        mScene.LoadPreset(mCtx, mSettings.scenePreset);
     }
 
     mCamera.SetAspect(static_cast<float>(displayExtent.width) / static_cast<float>(displayExtent.height));
-    mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(), 22.0f, 18.0f);
+    mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
+                      mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
 
     // Initialize neural weights (.mnrw or analytic bootstrap)
     mWeights.Initialize(mCtx);
@@ -259,6 +260,17 @@ void RendererApp::RenderFrame() {
     if (!mInitialized) return;
 
     // Handle one-shot research triggers
+    if (mSettings.requestSceneSwitch) {
+        mSettings.requestSceneSwitch = false;
+        mCtx.WaitIdle();
+        mScene.LoadPreset(mCtx, mSettings.scenePreset);
+        mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
+        mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
+                          mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
+        mTargets.historyValid = false;
+        mStatusBanner = "Switched scene to: " + mScene.GetName();
+    }
+
     if (mSettings.requestWeightReload) {
         mSettings.requestWeightReload = false;
         mCtx.WaitIdle();

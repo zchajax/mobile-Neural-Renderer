@@ -36,19 +36,24 @@
 # 一键编译（自动使用系统或 .tools/ 便携版 CMake + Visual Studio MSVC）
 .\scripts\build_windows.ps1 -Config Release
 
-# 交互模式运行（内置 PBR + 动态物体压力测试场景）
+# 交互模式运行（内置 4 套经典图形学测试场，可按 1-4 键或面板下拉切换）
 .\build\windows\Release\MobileNeuralRenderer.exe
 
-# 加载自定义 glTF 2.0 / .glb 场景
+# 指定经典测试场运行（nss / cornell / sponza / materials）
+.\build\windows\Release\MobileNeuralRenderer.exe --scene cornell --mode mlp
+.\build\windows\Release\MobileNeuralRenderer.exe --scene sponza --scale 0.5
+.\build\windows\Release\MobileNeuralRenderer.exe --scene materials --scale 0.5
+
+# 加载自定义 glTF 2.0 / .glb 场景（如 Khronos Sponza / Bistro / DamagedHelmet）
 .\build\windows\Release\MobileNeuralRenderer.exe --gltf path\to\Sponza.glb --scale 0.5
 
 # 无头确定性基准测试 + 导出 G-Buffer 数据集 + 截图
-.\build\windows\Release\MobileNeuralRenderer.exe --headless --width 1280 --height 720 --scale 0.5 `
-    --mode upscale --view split --frames 60 `
+.\build\windows\Release\MobileNeuralRenderer.exe --headless --width 1280 --height 720 --scale 0.33 `
+    --scene nss --mode upscale --view split --loupe --frames 30 `
     --benchmark benchmarks\win_rtx --dump-dataset dumps\sample --screenshot outputs\preview_split.png
 ```
 
-交互快捷键：鼠标左键拖拽旋转视角、右键平移、滚轮缩放、`WASD`/`QE` 移动、`ESC` 退出。
+交互快捷键：鼠标左键拖拽旋转视角、右键平移、滚轮缩放、`WASD`/`QE` 移动、**`1-4` 切换经典测试场景**、**`V` 开关 A/B 分屏**、**`Z` 开关 4× 对比放大镜**、**`H` 隐藏/显示面板**、`ESC` 退出。
 
 ### 2. PyTorch 训练 → 导出 `.mnrw` → Vulkan 实时推理闭环
 
