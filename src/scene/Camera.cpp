@@ -28,6 +28,19 @@ void Camera::Orbit(float deltaYawDeg, float deltaPitchDeg) {
     RecomputePosition();
 }
 
+void Camera::RotateLook(float deltaYawDeg, float deltaPitchDeg) {
+    // Rotate view direction in-place (FPS / mobile swipe-to-look): keep camera eye fixed and swing target
+    mYawDeg += deltaYawDeg;
+    mPitchDeg = std::clamp(mPitchDeg + deltaPitchDeg, -80.0f, 80.0f);
+    float yaw = glm::radians(mYawDeg);
+    float pitch = glm::radians(mPitchDeg);
+    glm::vec3 backOffset(
+        mDistance * std::cos(pitch) * std::sin(yaw),
+        mDistance * std::sin(pitch),
+        mDistance * std::cos(pitch) * std::cos(yaw));
+    mTarget = mPosition - backOffset;
+}
+
 void Camera::Zoom(float deltaDist) {
     mDistance = std::clamp(mDistance * std::exp(-deltaDist * 0.12f), 0.8f, 80.0f);
     RecomputePosition();
@@ -49,6 +62,19 @@ void Camera::MoveLocal(float forwardAmt, float rightAmt, float upAmt, float dt) 
     float speed = std::max(1.5f, mDistance * 0.6f) * dt;
     mTarget += (forward * forwardAmt + right * rightAmt + up * upAmt) * speed;
     RecomputePosition();
+}
+
+void Camera::MoveWalk(float forwardAmt, float rightAmt, float upAmt, float dt) {
+    glm::vec3 forward = mTarget - mPosition;
+    forward.y = 0.0f;
+    if (glm::length(forward) < 1e-4f) forward = glm::vec3(0.0f, 0.0f, -1.0f);
+    else forward = glm::normalize(forward);
+    glm::vec3 right = glm::normalize(glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f)));
+    glm::vec3 up(0.0f, 1.0f, 0.0f);
+    float speed = 4.2f * dt;
+    glm::vec3 delta = (forward * forwardAmt + right * rightAmt + up * upAmt) * speed;
+    mPosition += delta;
+    mTarget += delta;
 }
 
 void Camera::UpdateAutoOrbit(float dt, float speedDegPerSec) {

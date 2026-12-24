@@ -75,6 +75,10 @@ int main(int argc, char** argv) {
         else if (a == "--weights-mlp") cfg.inlineMlpWeightsPath = nextArg();
         else if (a == "--headless") cfg.headless = true;
         else if (a == "--loupe") cfg.initialSettings.enableLoupe = true;
+        else if (a == "--no-shadows") cfg.initialSettings.enableShadows = false;
+        else if (a == "--no-translucency") cfg.initialSettings.enableTranslucency = false;
+        else if (a == "--no-bloom") cfg.initialSettings.enableBloom = false;
+        else if (a == "--taa") cfg.initialSettings.enableTaa = true;
         else if (a == "--no-vsync") cfg.vsync = false;
         else if (a == "--frames") maxFrames = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
         else if (a == "--benchmark") benchmarkDir = nextArg();
@@ -162,7 +166,11 @@ int main(int argc, char** argv) {
                 }
             }
             if (st->leftDragging) {
-                st->app->GetCamera().Orbit(static_cast<float>(-dx * 0.28), static_cast<float>(dy * 0.25));
+                if (st->app->GetSettings().cameraMode == mnr::CameraMode::FreeWalk) {
+                    st->app->GetCamera().RotateLook(static_cast<float>(-dx * 0.22), static_cast<float>(-dy * 0.18));
+                } else {
+                    st->app->GetCamera().Orbit(static_cast<float>(-dx * 0.28), static_cast<float>(dy * 0.25));
+                }
             } else if (st->rightDragging) {
                 st->app->GetCamera().Pan(static_cast<float>(dx), static_cast<float>(dy));
             }
@@ -239,7 +247,11 @@ int main(int argc, char** argv) {
                 float u = (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS ? 1.0f : 0.0f) -
                           (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS ? 1.0f : 0.0f);
                 if (f != 0.0f || r != 0.0f || u != 0.0f) {
-                    app.GetCamera().MoveLocal(f, r, u, 1.0f / 60.0f);
+                    if (app.GetSettings().cameraMode == mnr::CameraMode::FreeWalk) {
+                        app.GetCamera().MoveWalk(f, r, u, 1.0f / 60.0f);
+                    } else {
+                        app.GetCamera().MoveLocal(f, r, u, 1.0f / 60.0f);
+                    }
                 }
             }
         }

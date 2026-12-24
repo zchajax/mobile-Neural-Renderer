@@ -12,6 +12,14 @@ namespace mnr {
 
 class NeuralWeightBank;
 
+struct VirtualJoystickVisual {
+    bool showRestingPad = false;
+    bool active = false;
+    glm::vec2 originPx{160.0f, 540.0f};
+    glm::vec2 knobPx{160.0f, 540.0f};
+    float radiusPx = 85.0f;
+};
+
 struct UiTelemetry {
     float fps = 0.0f;
     float cpuFrameMs = 0.0f;
@@ -21,6 +29,7 @@ struct UiTelemetry {
     std::string sceneName;
     std::string statusBanner;
     std::vector<PassTiming> passTimings;
+    VirtualJoystickVisual joystick;
 };
 
 class ImGuiOverlay {
@@ -34,12 +43,18 @@ public:
                             const NeuralWeightBank& weights, const UiTelemetry& telemetry);
     void EndFrameAndRender(VkCommandBuffer cmd);
 
+    // Direct pointer forwarding for iOS (or custom touch platforms without built-in ImGui backend)
+    void InjectTouchPointer(float x, float y, bool down);
+
     bool WantCaptureMouse() const;
     bool WantCaptureKeyboard() const;
+    float GetUiScale() const { return mUiScale; }
 
 private:
     bool mInitialized = false;
     bool mHasPlatformBackend = false;
+    bool mIsMobileUi = false;
+    bool mDrawerOpen = true; // Starts open on Desktop, collapsed on Mobile (opened via compact top HUD bar)
     float mUiScale = 1.0f;
     VkDescriptorPool mPool = VK_NULL_HANDLE;
 };

@@ -14,8 +14,6 @@
 @interface MNRViewController : UIViewController {
     void *_renderer;
     CADisplayLink *_displayLink;
-    CGPoint _lastPan;
-    CGFloat _lastPinchScale;
 }
 @end
 
@@ -23,6 +21,7 @@
 
 - (void)loadView {
     self.view = [[MNRMetalView alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+    self.view.multipleTouchEnabled = YES;
     self.view.contentScaleFactor = [[UIScreen mainScreen] nativeScale];
 }
 
@@ -40,12 +39,6 @@
 
     _renderer = mnr_ios_create((__bridge void *)metalLayer, width, height,
                                [resPath UTF8String], [docPath UTF8String]);
-
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
-    [self.view addGestureRecognizer:pan];
-
-    UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(onPinch:)];
-    [self.view addGestureRecognizer:pinch];
 
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame:)];
     [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
@@ -68,26 +61,30 @@
     }
 }
 
-- (void)onPan:(UIPanGestureRecognizer *)gr {
-    CGPoint pt = [gr locationInView:self.view];
-    if (gr.state == UIGestureRecognizerStateBegan) {
-        _lastPan = pt;
-    } else if (gr.state == UIGestureRecognizerStateChanged && _renderer) {
-        float dx = (float)(pt.x - _lastPan.x);
-        float dy = (float)(pt.y - _lastPan.y);
-        _lastPan = pt;
-        mnr_ios_touch_orbit(_renderer, -dx * 0.3f, dy * 0.3f);
+- (void)dispatchTouches:(NSSet<UITouch *> *)touches action:(int)action {
+    if (!_renderer) return;
+    CGFloat scale = self.view.contentScaleFactor;
+    for (UITouch *touch in touches) {
+        CGPoint pt = [touch locationInView:self.view];
+        uint64_t ptrId = (uint64_t)(__bridge void *)touch;
+        mnr_ios_touch_event(_renderer, ptrId, action, (float)(pt.x * scale), (float)(pt.y * scale));
     }
 }
 
-- (void)onPinch:(UIPinchGestureRecognizer *)gr {
-    if (gr.state == UIGestureRecognizerStateBegan) {
-        _lastPinchScale = gr.scale;
-    } else if (gr.state == UIGestureRecognizerStateChanged && _renderer) {
-        float delta = (float)(gr.scale - _lastPinchScale) * 4.0f;
-        _lastPinchScale = gr.scale;
-        mnr_ios_touch_zoom(_renderer, delta);
-    }
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self dispatchTouches:touches action:0];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self dispatchTouches:touches action:1];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self dispatchTouches:touches action:2];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self dispatchTouches:touches action:2];
 }
 
 - (void)dealloc {

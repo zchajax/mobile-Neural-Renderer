@@ -20,6 +20,12 @@ namespace mnr {
 
 bool RendererApp::Initialize(const AppConfig& config) {
     mSettings = config.initialSettings;
+    mIsMobileUi = config.isMobileUi;
+    if (mIsMobileUi) {
+        mSettings.cameraMode = CameraMode::FreeWalk;
+        mSettings.loupeFollowMouse = false;
+        mJoystickVis.showRestingPad = true;
+    }
     mAppliedRenderScale = std::clamp(mSettings.renderScale, 0.25f, 1.0f);
     mLastNeuralMode = mSettings.neuralMode;
     mVsync = config.vsync;
@@ -305,6 +311,11 @@ void RendererApp::RenderFrame() {
         mStatusBanner = "Switched scene to: " + mScene.GetName();
     }
 
+    if (mSettings.requestCameraReset) {
+        mSettings.requestCameraReset = false;
+        ResetCameraToSceneDefault();
+    }
+
     if (mSettings.requestWeightReload) {
         mSettings.requestWeightReload = false;
         mCtx.WaitIdle();
@@ -334,6 +345,10 @@ void RendererApp::RenderFrame() {
     } else {
         if (mSettings.autoOrbitCamera) {
             mCamera.UpdateAutoOrbit(dt);
+        }
+        // Apply mobile virtual joystick movement smoothly every frame
+        if (mJoystickVis.active && glm::length(mJoystickAxis) > 0.05f) {
+            mCamera.MoveWalk(mJoystickAxis.y, mJoystickAxis.x, 0.0f, dt);
         }
         mScene.Update(dt, mSettings.animateScene);
     }
@@ -369,6 +384,8 @@ void RendererApp::RenderFrame() {
         tel.sceneName = mScene.GetName();
         tel.statusBanner = mStatusBanner;
         tel.passTimings = mProfiler.GetTimings();
+        tel.joystick = mJoystickVis;
+        tel.joystick.showRestingPad = mIsMobileUi && (mSettings.cameraMode == CameraMode::FreeWalk);
 
         mUi.BeginFrame(mTargets.displayExtent, dt);
         mUi.BuildResearchPanel(mCtx, mSettings, mWeights, tel);
@@ -471,6 +488,28 @@ void RendererApp::RenderFrame() {
 
     mFrameIndex = (mFrameIndex + 1) % kMaxFramesInFlight;
     ++mFrameNumber;
+}
+
+void RendererApp::SetVirtualJoystick(bool active, glm::vec2 originPx, glm::vec2 knobPx, float radiusPx, glm::vec2 axis) {
+    mJoystickVis.active = active;
+    mJoystickVis.originPx = originPx;
+    mJoystickVis.knobPx = knobPx;
+    mJoystickVis.radiusPx = radiusPx;
+    mJoystickAxis = active ? axis : glm::vec2(0.0f);
+}
+
+void RendererApp::HandleMobileLookDrag(float deltaX, float deltaY) {
+    if (mSettings.cameraMode == CameraMode::FreeWalk) {
+        mCamera.RotateLook(-deltaX * 0.18f, -deltaY * 0.15f);
+    } else {
+        mCamera.Orbit(-deltaX * 0.22f, deltaY * 0.20f);
+    }
+}
+
+void RendererApp::ResetCameraToSceneDefault() {
+    mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
+                      mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
+    mTargets.historyValid = false;
 }
 
 void RendererApp::StartBenchmark(uint32_t frames, const std::string& outputDir) {

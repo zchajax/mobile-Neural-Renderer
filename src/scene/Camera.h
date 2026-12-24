@@ -11,11 +11,13 @@ public:
     void SetAspect(float aspect);
     void SetTarget(const glm::vec3& target, float distance, float yawDeg, float pitchDeg);
 
-    // Interactive controls (Desktop mouse/keys & Mobile touch/pinch)
+    // Interactive controls (Desktop mouse/keys & Mobile virtual joystick/swipe)
     void Orbit(float deltaYawDeg, float deltaPitchDeg);
+    void RotateLook(float deltaYawDeg, float deltaPitchDeg);
     void Zoom(float deltaDist);
     void Pan(float deltaX, float deltaY);
     void MoveLocal(float forward, float right, float up, float dt);
+    void MoveWalk(float forward, float right, float up, float dt);
 
     // Deterministic trajectory for reproducible cross-device benchmarks & dataset capture
     void UpdateAutoOrbit(float dt, float speedDegPerSec = 18.0f);

@@ -9,18 +9,27 @@
 #include <imgui_impl_android.h>
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 
 namespace {
 
+// Mobile game-style dual-zone multi-touch controller:
+// - Left 45% of screen: Floating Virtual Joystick (simultaneous walk movement)
+// - Right 55% of screen: Swipe to rotate look camera (simultaneous with left thumb walking!)
 struct AndroidAppState {
     std::unique_ptr<mnr::RendererApp> app;
     bool initialized = false;
-    bool dragging = false;
-    float lastX = 0.0f;
-    float lastY = 0.0f;
-    float lastPinchDist = 0.0f;
+    uint32_t winWidth = 1920;
+    uint32_t winHeight = 1080;
+
+    int32_t joyPointerId = -1;
+    glm::vec2 joyOrigin{0.0f};
+    float joyRadius = 110.0f;
+
+    int32_t lookPointerId = -1;
+    glm::vec2 lookLast{0.0f};
 };
 
 int32_t HandleInputEvent(android_app* androidApp, AInputEvent* event) {
@@ -30,45 +39,68 @@ int32_t HandleInputEvent(android_app* androidApp, AInputEvent* event) {
     auto* state = static_cast<AndroidAppState*>(androidApp->userData);
     if (!state || !state->initialized || !state->app) return 0;
 
-    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION) {
+    if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
+
+    int32_t fullAction = AMotionEvent_getAction(event);
+    int32_t action = fullAction & AMOTION_EVENT_ACTION_MASK;
+    int32_t actionIdx = (fullAction & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    size_t ptrCount = AMotionEvent_getPointerCount(event);
+    const float splitX = static_cast<float>(state->winWidth) * 0.45f;
+    state->joyRadius = std::clamp(static_cast<float>(state->winHeight) * 0.11f, 70.0f, 160.0f);
+
+    if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
         if (state->app->GetUi().WantCaptureMouse()) {
-            state->dragging = false;
             return 1;
         }
-        int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
-        size_t ptrCount = AMotionEvent_getPointerCount(event);
+        int32_t pid = AMotionEvent_getPointerId(event, actionIdx);
+        float x = AMotionEvent_getX(event, actionIdx);
+        float y = AMotionEvent_getY(event, actionIdx);
 
-        if (ptrCount == 1) {
-            float x = AMotionEvent_getX(event, 0);
-            float y = AMotionEvent_getY(event, 0);
-            if (action == AMOTION_EVENT_ACTION_DOWN) {
-                state->dragging = true;
-                state->lastX = x;
-                state->lastY = y;
-            } else if (action == AMOTION_EVENT_ACTION_MOVE && state->dragging) {
-                float dx = x - state->lastX;
-                float dy = y - state->lastY;
-                state->lastX = x;
-                state->lastY = y;
-                state->app->GetCamera().Orbit(-dx * 0.2f, dy * 0.2f);
-            } else if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL) {
-                state->dragging = false;
-            }
-        } else if (ptrCount >= 2) {
-            float dx = AMotionEvent_getX(event, 1) - AMotionEvent_getX(event, 0);
-            float dy = AMotionEvent_getY(event, 1) - AMotionEvent_getY(event, 0);
-            float dist = std::sqrt(dx * dx + dy * dy);
-            if (action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
-                state->lastPinchDist = dist;
-            } else if (action == AMOTION_EVENT_ACTION_MOVE && state->lastPinchDist > 1.0f) {
-                float delta = (dist - state->lastPinchDist) * 0.02f;
-                state->app->GetCamera().Zoom(delta);
-                state->lastPinchDist = dist;
+        if (x < splitX && state->joyPointerId < 0 &&
+            state->app->GetSettings().cameraMode == mnr::CameraMode::FreeWalk) {
+            state->joyPointerId = pid;
+            state->joyOrigin = {x, y};
+            state->app->SetVirtualJoystick(true, state->joyOrigin, state->joyOrigin, state->joyRadius, {0.0f, 0.0f});
+        } else if (state->lookPointerId < 0) {
+            state->lookPointerId = pid;
+            state->lookLast = {x, y};
+        }
+    } else if (action == AMOTION_EVENT_ACTION_MOVE) {
+        for (size_t i = 0; i < ptrCount; ++i) {
+            int32_t pid = AMotionEvent_getPointerId(event, i);
+            float x = AMotionEvent_getX(event, i);
+            float y = AMotionEvent_getY(event, i);
+
+            if (pid == state->joyPointerId) {
+                glm::vec2 delta = glm::vec2(x, y) - state->joyOrigin;
+                float len = glm::length(delta);
+                if (len > state->joyRadius) {
+                    delta = delta * (state->joyRadius / len);
+                }
+                glm::vec2 knob = state->joyOrigin + delta;
+                // Screen Y-down -> forward is -delta.y
+                glm::vec2 axis(delta.x / state->joyRadius, -delta.y / state->joyRadius);
+                state->app->SetVirtualJoystick(true, state->joyOrigin, knob, state->joyRadius, axis);
+            } else if (pid == state->lookPointerId) {
+                float dx = x - state->lookLast.x;
+                float dy = y - state->lookLast.y;
+                state->lookLast = {x, y};
+                state->app->HandleMobileLookDrag(dx, dy);
             }
         }
-        return 1;
+    } else if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_POINTER_UP ||
+               action == AMOTION_EVENT_ACTION_CANCEL) {
+        int32_t pid = AMotionEvent_getPointerId(event, actionIdx);
+        if (action == AMOTION_EVENT_ACTION_CANCEL || pid == state->joyPointerId) {
+            state->joyPointerId = -1;
+            state->app->SetVirtualJoystick(false, state->joyOrigin, state->joyOrigin, state->joyRadius, {0.0f, 0.0f});
+        }
+        if (action == AMOTION_EVENT_ACTION_CANCEL || pid == state->lookPointerId) {
+            state->lookPointerId = -1;
+        }
     }
-    return 0;
+
+    return 1;
 }
 
 void HandleAppCmd(android_app* androidApp, int32_t cmd) {
@@ -83,10 +115,13 @@ void HandleAppCmd(android_app* androidApp, int32_t cmd) {
                 mnr::FileSystem::SetWritableDir(androidApp->activity->internalDataPath);
             }
 
+            state->winWidth = static_cast<uint32_t>(ANativeWindow_getWidth(androidApp->window));
+            state->winHeight = static_cast<uint32_t>(ANativeWindow_getHeight(androidApp->window));
+
             state->app = std::make_unique<mnr::RendererApp>();
             mnr::AppConfig cfg{};
-            cfg.width = static_cast<uint32_t>(ANativeWindow_getWidth(androidApp->window));
-            cfg.height = static_cast<uint32_t>(ANativeWindow_getHeight(androidApp->window));
+            cfg.width = state->winWidth;
+            cfg.height = state->winHeight;
             cfg.isMobileUi = true;
             cfg.nativeWindowHandle = androidApp->window;
             cfg.extraInstanceExtensions = {
@@ -111,13 +146,15 @@ void HandleAppCmd(android_app* androidApp, int32_t cmd) {
                 state->app.reset();
             }
             state->initialized = false;
+            state->joyPointerId = -1;
+            state->lookPointerId = -1;
             break;
         }
         case APP_CMD_WINDOW_RESIZED: {
             if (state->initialized && androidApp->window) {
-                state->app->OnWindowResized(
-                    static_cast<uint32_t>(ANativeWindow_getWidth(androidApp->window)),
-                    static_cast<uint32_t>(ANativeWindow_getHeight(androidApp->window)));
+                state->winWidth = static_cast<uint32_t>(ANativeWindow_getWidth(androidApp->window));
+                state->winHeight = static_cast<uint32_t>(ANativeWindow_getHeight(androidApp->window));
+                state->app->OnWindowResized(state->winWidth, state->winHeight);
             }
             break;
         }

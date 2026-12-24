@@ -56,6 +56,11 @@ public:
     bool DumpDataset(const std::string& outputDir);
     bool SaveScreenshot(const std::string& pngPath);
 
+    // Unified Mobile Touch input API (Left half = Virtual Joystick movement, Right half = Look/Orbit)
+    void SetVirtualJoystick(bool active, glm::vec2 originPx, glm::vec2 knobPx, float radiusPx, glm::vec2 axis);
+    void HandleMobileLookDrag(float deltaX, float deltaY);
+    void ResetCameraToSceneDefault();
+
     Camera& GetCamera() { return mCamera; }
     RenderSettings& GetSettings() { return mSettings; }
     ImGuiOverlay& GetUi() { return mUi; }
@@ -106,6 +111,9 @@ private:
     bool mVsync = true;
     uint32_t mFrameIndex = 0;
     uint64_t mFrameNumber = 0;
+    bool mIsMobileUi = false;
+    VirtualJoystickVisual mJoystickVis;
+    glm::vec2 mJoystickAxis{0.0f};
     std::string mStatusBanner;
     bool mInitialized = false;
 };

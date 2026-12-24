@@ -25,7 +25,7 @@ static PFN_vkVoidFunction VolkImGuiLoader(const char* name, void* userData) {
     return vkGetInstanceProcAddr(instance, name);
 }
 
-#if defined(MNR_ENABLE_IMGUI) && defined(_WIN32)
+#if defined(_WIN32)
 static bool FileExistsSimple(const char* path) {
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
@@ -42,6 +42,10 @@ bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint3
     return false;
 #else
     if (ctx.IsHeadless()) return false;
+
+    mIsMobileUi = isMobileUi;
+    // Start collapsed on phones so the viewport stays unobstructed; open on desktop preview
+    mDrawerOpen = !isMobileUi;
 
     VkDescriptorPoolSize poolSizes[] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64}
@@ -60,8 +64,8 @@ bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint3
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui::StyleColorsDark();
 
-    // Determine HiDPI UI scale cleanly for 1080p / 1440p / 4K Desktop and Mobile
-    mUiScale = isMobileUi ? 2.2f : 1.0f;
+    // HiDPI scaling across 1080p / 1440p / 4K Desktop and high-DPI Phones
+    mUiScale = isMobileUi ? std::clamp(static_cast<float>(displayExtent.height) / 540.0f, 1.6f, 2.6f) : 1.0f;
 #if defined(MNR_PLATFORM_DESKTOP)
     if (nativeWindowHandle) {
         auto* win = static_cast<GLFWwindow*>(nativeWindowHandle);
@@ -69,7 +73,6 @@ bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint3
         glfwGetWindowContentScale(win, &sx, &sy);
         mUiScale = std::max(sx, sy);
 
-        // Also handle 4K monitors configured at 100% OS scaling
         GLFWmonitor* mon = glfwGetPrimaryMonitor();
         if (mon) {
             if (const GLFWvidmode* vm = glfwGetVideoMode(mon)) {
@@ -82,14 +85,11 @@ bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint3
         mUiScale = std::max(mUiScale, 1.85f);
     }
     mUiScale = std::clamp(mUiScale, 1.0f, 3.0f);
-#else
-    (void)displayExtent;
 #endif
 
-    // Rasterize crisp TrueType font at native DPI size (avoid blurry FontGlobalScale upscaling)
     bool loadedTtf = false;
 #if defined(_WIN32)
-    float fontPx = std::round(16.0f * mUiScale);
+    float fontPx = std::round(15.5f * mUiScale);
     const char* winFonts[] = {
         "C:/Windows/Fonts/segoeui.ttf",
         "C:/Windows/Fonts/arial.ttf",
@@ -115,14 +115,18 @@ bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint3
     }
 
     ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 6.0f;
-    style.FrameRounding = 4.0f;
-    style.Colors[ImGuiCol_WindowBg].w = 0.90f;
+    style.WindowRounding = 8.0f;
+    style.FrameRounding = 5.0f;
+    style.TabRounding = 5.0f;
+    style.GrabRounding = 4.0f;
+    style.WindowBorderSize = 1.0f;
+    style.Colors[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.09f, 0.12f, 0.88f);
+    style.Colors[ImGuiCol_Tab] = ImVec4(0.14f, 0.18f, 0.24f, 0.90f);
+    style.Colors[ImGuiCol_TabActive] = ImVec4(0.20f, 0.45f, 0.72f, 1.00f);
     style.ScaleAllSizes(mUiScale);
 
 #if defined(MNR_PLATFORM_DESKTOP)
     if (nativeWindowHandle) {
-        // User callbacks are registered BEFORE Initialize(), so install_callbacks=true chains cleanly!
         ImGui_ImplGlfw_InitForVulkan(static_cast<GLFWwindow*>(nativeWindowHandle), true);
         mHasPlatformBackend = true;
     }
@@ -176,6 +180,17 @@ void ImGuiOverlay::Shutdown(VulkanContext& ctx) {
 #endif
 }
 
+void ImGuiOverlay::InjectTouchPointer(float x, float y, bool down) {
+#if defined(MNR_ENABLE_IMGUI)
+    if (!mInitialized) return;
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(x, y);
+    io.AddMouseButtonEvent(0, down);
+#else
+    (void)x; (void)y; (void)down;
+#endif
+}
+
 void ImGuiOverlay::BeginFrame(VkExtent2D displayExtent, float dt) {
 #if defined(MNR_ENABLE_IMGUI)
     if (!mInitialized) return;
@@ -202,172 +217,306 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
 #if defined(MNR_ENABLE_IMGUI)
     if (!mInitialized || !settings.showImGui) return;
 
-    ImGui::SetNextWindowPos(ImVec2(14.0f * mUiScale, 14.0f * mUiScale), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(410.0f * mUiScale, 630.0f * mUiScale), ImGuiCond_FirstUseEver);
+    const float pad = 10.0f * mUiScale;
+    const float w = static_cast<float>(t.displayExtent.width);
+    const float h = static_cast<float>(t.displayExtent.height);
 
-    if (ImGui::Begin("Mobile Neural Renderer (MNR Lab)", nullptr, ImGuiWindowFlags_NoCollapse)) {
-        const auto& caps = ctx.GetCaps();
-        ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "%s", caps.deviceName.c_str());
-        ImGui::Text("Vendor: %s | TBDR: %s", caps.vendorName.c_str(), caps.isMobileTileBased ? "YES" : "NO");
-        ImGui::Text("ML Exts: FP16=%d INT8=%d CoopMat=%d ARM_Graph=%d",
-                    caps.supportsFloat16, caps.supportsInt8,
-                    caps.supportsCooperativeMatrix, caps.supportsArmDataGraph);
-        ImGui::Separator();
-
-        ImGui::Text("FPS: %.1f (CPU %.2f ms | GPU %.2f ms)", t.fps, t.cpuFrameMs, t.gpuTotalMs);
-        ImGui::Text("Internal: %ux%u -> Display: %ux%u (%.2fx)",
-                    t.renderExtent.width, t.renderExtent.height,
-                    t.displayExtent.width, t.displayExtent.height, settings.renderScale);
-
-        if (ImGui::CollapsingHeader("Per-Pass GPU Timings", ImGuiTreeNodeFlags_DefaultOpen)) {
-            for (const auto& p : t.passTimings) {
-                ImGui::Text("  %-28s : %.3f ms", p.name.c_str(), p.avgGpuMs);
-            }
+    // =========================================================================
+    // 1. Compact Top Floating HUD Bar (Thumb-friendly on Mobile, clean on 4K)
+    // =========================================================================
+    ImGui::SetNextWindowPos(ImVec2(pad, pad), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.82f);
+    ImGuiWindowFlags barFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
+    if (ImGui::Begin("##TopHudBar", nullptr, barFlags)) {
+        if (ImGui::Button(mDrawerOpen ? "Hide Menu" : "Menu")) {
+            mDrawerOpen = !mDrawerOpen;
         }
-
-        ImGui::Separator();
-        ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.25f, 1.0f), "Neural Rendering Pipeline");
-
-        const char* neuralModes[] = {
-            "Off (Bilinear Baseline)",
-            "Temporal Neural Upscale (NSS MLP)",
-            "Inline Material/GI MLP (3-Layer)"
-        };
-        int nMode = static_cast<int>(settings.neuralMode);
-        if (ImGui::Combo("Neural Pass", &nMode, neuralModes, 3)) {
-            settings.neuralMode = static_cast<NeuralMode>(nMode);
-        }
-
-        ImGui::SliderFloat("Render Scale", &settings.renderScale, 0.25f, 1.0f, "%.2fx");
-        if (ImGui::SmallButton("0.25x")) settings.renderScale = 0.25f;
         ImGui::SameLine();
-        if (ImGui::SmallButton("0.33x")) settings.renderScale = 0.33f;
+        ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f), "%.0f FPS", t.fps);
         ImGui::SameLine();
-        if (ImGui::SmallButton("0.50x")) settings.renderScale = 0.50f;
+        ImGui::Text("| GPU %.2f ms | %.2fx", t.gpuTotalMs, settings.renderScale);
+
         ImGui::SameLine();
-        if (ImGui::SmallButton("0.67x")) settings.renderScale = 0.67f;
+        bool isSplit = (settings.debugView == DebugViewMode::SplitCompare);
+        if (ImGui::Button(isSplit ? "Split: ON" : "Split")) {
+            settings.debugView = isSplit ? DebugViewMode::FinalComposite : DebugViewMode::SplitCompare;
+        }
         ImGui::SameLine();
-        if (ImGui::SmallButton("1.00x")) settings.renderScale = 1.00f;
-        ImGui::Checkbox("Halton(2,3) Sub-Pixel Jitter", &settings.enableJitter);
-        ImGui::Checkbox("Negative Mip Bias (log2 scale)", &settings.enableNegativeMipBias);
-        ImGui::SliderFloat("Neural Strength", &settings.neuralStrength, 0.0f, 2.0f);
-        ImGui::SliderFloat("Temporal Blend", &settings.temporalBlend, 0.0f, 0.96f);
-        ImGui::SliderFloat("Exposure", &settings.exposure, 0.25f, 2.5f);
-
-        const char* activeWeightSrc = (settings.neuralMode == NeuralMode::InlineMaterialMlp)
-                                          ? weights.GetInlineMlpSource().c_str()
-                                          : weights.GetUpscalerSource().c_str();
-        ImGui::TextWrapped("Weights: %s", activeWeightSrc);
-        if (ImGui::Button("Hot-Reload .mnrw Weights")) {
-            settings.requestWeightReload = true;
+        if (ImGui::Button(settings.enableLoupe ? "Loupe: ON" : "Loupe")) {
+            settings.enableLoupe = !settings.enableLoupe;
         }
-
-        ImGui::Separator();
-        ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.55f, 1.0f), "Inspection & Debug View");
-        const char* debugViews[] = {
-            "Final Composite",
-            "A/B Split (Baseline | Neural)",
-            "Low-Res Scene Color",
-            "G-Buffer: Albedo",
-            "G-Buffer: World Normal",
-            "G-Buffer: Roughness",
-            "G-Buffer: Motion Vectors",
-            "G-Buffer: Reversed-Z Depth",
-            "Error Heatmap (|Neural - Base|)"
-        };
-        int dView = static_cast<int>(settings.debugView);
-        if (ImGui::Combo("Debug View", &dView, debugViews, 9)) {
-            settings.debugView = static_cast<DebugViewMode>(dView);
-        }
-        if (settings.debugView == DebugViewMode::SplitCompare) {
-            ImGui::SliderFloat("Split Wipe", &settings.splitPosition, 0.0f, 1.0f);
-        }
-        ImGui::Checkbox("4x Zoom Loupe (Z)", &settings.enableLoupe);
-        if (settings.enableLoupe) {
-            ImGui::SameLine();
-            ImGui::Checkbox("Follow Mouse", &settings.loupeFollowMouse);
-            ImGui::SliderFloat("Loupe Zoom", &settings.loupeZoom, 2.0f, 8.0f, "%.1fx");
-        }
-
-        ImGui::Separator();
-        ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "Benchmark Scene Suite (Keys 1-4)");
-        const char* scenePresets[] = {
-            "1: SubPixel Stress (NSS / TSR / Siemens Star)",
-            "2: Cornell Box (GI / NRC / Denoise)",
-            "3: Sponza Atrium (Multi-Light / Occlusion)",
-            "4: Material Gallery (5x5 PBR / NTC Swatches)"
-        };
+        ImGui::SameLine();
+        const char* sceneShort[4] = {"NSS", "Cornell", "Sponza", "PBR"};
         int sIdx = static_cast<int>(settings.scenePreset);
-        if (ImGui::Combo("Scene Preset", &sIdx, scenePresets, 4)) {
-            settings.scenePreset = static_cast<ScenePreset>(sIdx);
+        char sceneBtn[48];
+        std::snprintf(sceneBtn, sizeof(sceneBtn), "Scene: %s", sceneShort[sIdx % 4]);
+        if (ImGui::Button(sceneBtn)) {
+            settings.scenePreset = static_cast<ScenePreset>((sIdx + 1) % 4);
             settings.requestSceneSwitch = true;
         }
-        ImGui::Checkbox("Animate Scene", &settings.animateScene);
-        ImGui::SameLine();
-        ImGui::Checkbox("Auto-Orbit", &settings.autoOrbitCamera);
-
-        if (ImGui::Button("Dump G-Buffer Dataset (PyTorch)")) {
-            settings.requestDatasetDump = true;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Screenshot PNG")) {
-            settings.requestScreenshot = true;
-        }
-
-        if (!t.statusBanner.empty()) {
-            ImGui::Separator();
-            ImGui::TextWrapped("%s", t.statusBanner.c_str());
-        }
-        ImGui::Separator();
-        ImGui::TextDisabled("LMB: Orbit | RMB: Pan | Wheel: Zoom | V: Split | Z: 4x Loupe | H: UI");
     }
+    ImVec2 barSize = ImGui::GetWindowSize();
     ImGui::End();
 
-    // Draw Loupe corner caption when 4x Zoom Loupe is active
-    if (settings.enableLoupe) {
-        ImDrawList* bg = ImGui::GetBackgroundDrawList();
-        const float w = static_cast<float>(t.displayExtent.width);
-        const float h = static_cast<float>(t.displayExtent.height);
-        char title[96];
-        std::snprintf(title, sizeof(title), "%.0fx Loupe:  LEFT = Baseline  |  RIGHT = Neural", settings.loupeZoom);
-        ImVec2 sz = ImGui::CalcTextSize(title);
-        float pad = 8.0f * mUiScale;
-        ImVec2 pos(w * 0.68f, h * 0.61f - sz.y - pad * 1.4f);
-        bg->AddRectFilled(ImVec2(pos.x - pad * 0.5f, pos.y - pad * 0.4f),
-                          ImVec2(pos.x + sz.x + pad * 0.5f, pos.y + sz.y + pad * 0.4f),
-                          IM_COL32(15, 20, 28, 210), 4.0f * mUiScale);
-        bg->AddText(pos, IM_COL32(125, 240, 255, 255), title);
+    // =========================================================================
+    // 2. Collapsible Tabbed Settings Drawer (Organized Sub-Menus)
+    // =========================================================================
+    if (mDrawerOpen) {
+        const float drawerW = std::min(360.0f * mUiScale, w * 0.48f);
+        const float drawerMaxH = std::max(220.0f * mUiScale, h - barSize.y - pad * 3.0f);
+        ImGui::SetNextWindowPos(ImVec2(pad, pad + barSize.y + 6.0f * mUiScale), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(280.0f * mUiScale, 180.0f * mUiScale),
+                                            ImVec2(w * 0.65f, drawerMaxH));
+        ImGui::SetNextWindowSize(ImVec2(drawerW, std::min(470.0f * mUiScale, drawerMaxH)), ImGuiCond_FirstUseEver);
+
+        if (ImGui::Begin("MNR Lab Controls", &mDrawerOpen, ImGuiWindowFlags_NoCollapse)) {
+            if (ImGui::BeginTabBar("##MainTabs")) {
+                // ---------------- TAB 1: RENDER (Mobile Pipeline Toggles) ----------------
+                if (ImGui::BeginTabItem("Render")) {
+                    ImGui::TextDisabled("Internal %ux%u -> Display %ux%u",
+                                        t.renderExtent.width, t.renderExtent.height,
+                                        t.displayExtent.width, t.displayExtent.height);
+                    ImGui::SliderFloat("Render Scale", &settings.renderScale, 0.25f, 1.0f, "%.2fx");
+                    if (ImGui::SmallButton("0.25x")) settings.renderScale = 0.25f;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("0.33x")) settings.renderScale = 0.33f;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("0.50x")) settings.renderScale = 0.50f;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("0.67x")) settings.renderScale = 0.67f;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("1.00x")) settings.renderScale = 1.00f;
+
+                    ImGui::Separator();
+                    // Core feature switches
+                    ImGui::Checkbox("Shadows (D16 PCF)", &settings.enableShadows);
+                    if (settings.enableShadows && ImGui::TreeNode("Shadow Settings")) {
+                        if (ImGui::SmallButton("512"))  { settings.shadowResolution = 512;  settings.requestShadowResize = true; }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("1024")) { settings.shadowResolution = 1024; settings.requestShadowResize = true; }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("2048")) { settings.shadowResolution = 2048; settings.requestShadowResize = true; }
+                        ImGui::SameLine();
+                        ImGui::Text("(%dpx)", settings.shadowResolution);
+                        ImGui::SliderFloat("Depth Bias", &settings.shadowBias, 0.0005f, 0.01f, "%.4f");
+                        ImGui::TreePop();
+                    }
+
+                    ImGui::Checkbox("Translucency (Forward Glass)", &settings.enableTranslucency);
+
+                    if (settings.neuralMode == NeuralMode::TemporalUpscale) {
+                        ImGui::BeginDisabled();
+                        bool dummy = true;
+                        ImGui::Checkbox("Mobile TAA (Handled by NSS)", &dummy);
+                        ImGui::EndDisabled();
+                    } else {
+                        ImGui::Checkbox("Mobile TAA (YCoCg + Karis)", &settings.enableTaa);
+                    }
+
+                    ImGui::Separator();
+                    ImGui::Checkbox("Post-Processing", &settings.enablePostProcess);
+                    if (settings.enablePostProcess && ImGui::TreeNodeEx("Post-Process Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        ImGui::Checkbox("Mobile Bloom (1/4 Res)", &settings.enableBloom);
+                        if (settings.enableBloom) {
+                            ImGui::SliderFloat("Bloom Thresh", &settings.bloomThreshold, 0.5f, 3.0f, "%.2f");
+                            ImGui::SliderFloat("Bloom Gain", &settings.bloomIntensity, 0.0f, 1.5f, "%.2f");
+                        }
+                        const char* tmNames[] = {"ACES Filmic (UE)", "Khronos Neutral (URP)", "Reinhard", "None (Linear)"};
+                        int tm = static_cast<int>(settings.tonemapMode);
+                        if (ImGui::Combo("Tonemap", &tm, tmNames, 4)) {
+                            settings.tonemapMode = static_cast<TonemapMode>(tm);
+                        }
+                        ImGui::SliderFloat("Exposure", &settings.exposure, 0.25f, 2.5f, "%.2f");
+                        ImGui::Checkbox("Vignette", &settings.enableVignette);
+                        ImGui::TreePop();
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                // ---------------- TAB 2: NEURAL (Passes & Weights) ----------------
+                if (ImGui::BeginTabItem("Neural")) {
+                    const char* neuralModes[] = {
+                        "Off (Standard Pipeline)",
+                        "Temporal Neural Upscale (NSS)",
+                        "Inline Material / GI MLP"
+                    };
+                    int nMode = static_cast<int>(settings.neuralMode);
+                    if (ImGui::Combo("Neural Mode", &nMode, neuralModes, 3)) {
+                        settings.neuralMode = static_cast<NeuralMode>(nMode);
+                    }
+
+                    ImGui::Checkbox("Halton(2,3) Jitter", &settings.enableJitter);
+                    ImGui::Checkbox("Negative Mip Bias (log2)", &settings.enableNegativeMipBias);
+                    ImGui::SliderFloat("Neural Strength", &settings.neuralStrength, 0.0f, 2.0f, "%.2f");
+                    ImGui::SliderFloat("Temporal Blend", &settings.temporalBlend, 0.0f, 0.96f, "%.2f");
+
+                    ImGui::Separator();
+                    const char* activeWeightSrc = (settings.neuralMode == NeuralMode::InlineMaterialMlp)
+                                                      ? weights.GetInlineMlpSource().c_str()
+                                                      : weights.GetUpscalerSource().c_str();
+                    ImGui::TextWrapped("Weights: %s", activeWeightSrc);
+                    if (ImGui::Button("Hot-Reload .mnrw Weights")) {
+                        settings.requestWeightReload = true;
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                // ---------------- TAB 3: SCENE & CAMERA ----------------
+                if (ImGui::BeginTabItem("Scene")) {
+                    const char* scenePresets[] = {
+                        "1: SubPixel Stress (NSS / Siemens Star)",
+                        "2: Cornell Box (GI / Area Light / Glass)",
+                        "3: Sponza Atrium (Multi-Light / Occlusion)",
+                        "4: Material Gallery (5x5 PBR / NTC)"
+                    };
+                    int sIdx = static_cast<int>(settings.scenePreset);
+                    if (ImGui::Combo("Scene Preset", &sIdx, scenePresets, 4)) {
+                        settings.scenePreset = static_cast<ScenePreset>(sIdx);
+                        settings.requestSceneSwitch = true;
+                    }
+
+                    ImGui::Separator();
+                    const char* camModes[] = {"Orbit (Drag / Pinch)", "FreeWalk (Joystick / WASD)"};
+                    int cMode = static_cast<int>(settings.cameraMode);
+                    if (ImGui::Combo("Camera Mode", &cMode, camModes, 2)) {
+                        settings.cameraMode = static_cast<CameraMode>(cMode);
+                    }
+                    if (ImGui::Button("Reset Camera View")) {
+                        settings.requestCameraReset = true;
+                    }
+                    ImGui::Checkbox("Animate Scene", &settings.animateScene);
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Auto-Orbit", &settings.autoOrbitCamera);
+
+                    if (!mIsMobileUi) {
+                        ImGui::Separator();
+                        ImGui::TextDisabled("Desktop Keys: 1-4 Scene | V Split | Z Loupe | H HUD | WASD Move");
+                    } else {
+                        ImGui::Separator();
+                        ImGui::TextDisabled("Touch: Left Pad = Move | Right Screen = Look");
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                // ---------------- TAB 4: DEBUG, PROFILER & EXPORT ----------------
+                if (ImGui::BeginTabItem("Debug")) {
+                    const char* debugViews[] = {
+                        "Final Composite",
+                        "A/B Split (Baseline | Resolved)",
+                        "Low-Res Scene Color",
+                        "G-Buffer: Albedo",
+                        "G-Buffer: World Normal",
+                        "G-Buffer: Roughness",
+                        "G-Buffer: Motion Vectors",
+                        "G-Buffer: Reversed-Z Depth",
+                        "Error Heatmap (|Resolved - Base|)"
+                    };
+                    int dView = static_cast<int>(settings.debugView);
+                    if (ImGui::Combo("View Mode", &dView, debugViews, 9)) {
+                        settings.debugView = static_cast<DebugViewMode>(dView);
+                    }
+                    if (settings.debugView == DebugViewMode::SplitCompare) {
+                        ImGui::SliderFloat("Split Wipe", &settings.splitPosition, 0.0f, 1.0f);
+                    }
+                    ImGui::Checkbox("Zoom Loupe (Z)", &settings.enableLoupe);
+                    if (settings.enableLoupe) {
+                        if (!mIsMobileUi) {
+                            ImGui::SameLine();
+                            ImGui::Checkbox("Follow Mouse", &settings.loupeFollowMouse);
+                        }
+                        ImGui::SliderFloat("Loupe Zoom", &settings.loupeZoom, 2.0f, 8.0f, "%.1fx");
+                    }
+
+                    if (ImGui::CollapsingHeader("Per-Pass GPU Timings", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        ImGui::Text("Total GPU: %.3f ms (CPU %.2f ms)", t.gpuTotalMs, t.cpuFrameMs);
+                        for (const auto& p : t.passTimings) {
+                            ImGui::Text("  %-26s %.3f ms", p.name.c_str(), p.avgGpuMs);
+                        }
+                    }
+
+                    if (ImGui::CollapsingHeader("Hardware & ML Capabilities")) {
+                        const auto& caps = ctx.GetCaps();
+                        ImGui::TextWrapped("%s [%s]", caps.deviceName.c_str(), caps.vendorName.c_str());
+                        ImGui::Text("TBDR=%s | Subgroup=%u", caps.isMobileTileBased ? "YES" : "NO", caps.subgroupSize);
+                        ImGui::Text("FP16=%d INT8=%d 16BitBuf=%d", caps.supportsFloat16, caps.supportsInt8, caps.supportsStorage16Bit);
+                        ImGui::Text("CoopMat=%d CoopVec=%d ARM_Graph=%d",
+                                    caps.supportsCooperativeMatrix, caps.supportsCooperativeVector, caps.supportsArmDataGraph);
+                    }
+
+                    ImGui::Separator();
+                    if (ImGui::Button("Dump G-Buffer Dataset")) settings.requestDatasetDump = true;
+                    ImGui::SameLine();
+                    if (ImGui::Button("Screenshot PNG")) settings.requestScreenshot = true;
+                    ImGui::EndTabItem();
+                }
+
+                ImGui::EndTabBar();
+            }
+
+            if (!t.statusBanner.empty()) {
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(0.55f, 0.95f, 0.65f, 1.0f), "%s", t.statusBanner.c_str());
+            }
+        }
+        ImGui::End();
     }
 
-    // Draw clear Left / Right badges near the divider when A/B SplitCompare is active
+    // =========================================================================
+    // 3. Viewport Overlays (A/B Split Badges, Loupe Caption, Mobile Virtual Joystick)
+    // =========================================================================
+    ImDrawList* bg = ImGui::GetBackgroundDrawList();
+
     if (settings.debugView == DebugViewMode::SplitCompare) {
-        ImDrawList* bg = ImGui::GetBackgroundDrawList();
-        const float w = static_cast<float>(t.displayExtent.width);
         const float splitX = w * settings.splitPosition;
-        const float pad = 10.0f * mUiScale;
-        const float yTop = 18.0f * mUiScale;
+        const float yTop = pad + barSize.y + 8.0f * mUiScale;
 
         const char* leftLabel = "Baseline (Low-Res)";
         const char* rightLabel = (settings.neuralMode == NeuralMode::TemporalUpscale)
                                      ? "Neural Upscale (NSS)"
                                      : (settings.neuralMode == NeuralMode::InlineMaterialMlp
-                                            ? "Inline Material MLP"
-                                            : "Baseline (Neural Off)");
+                                            ? "Inline Material / GI MLP"
+                                            : (settings.enableTaa ? "Mobile TAA" : "Baseline (Off)"));
 
         ImVec2 lSz = ImGui::CalcTextSize(leftLabel);
         ImVec2 rSz = ImGui::CalcTextSize(rightLabel);
         ImU32 pillBg = IM_COL32(15, 20, 28, 195);
-        ImU32 txtCol = IM_COL32(235, 245, 255, 255);
 
-        ImVec2 lPos(splitX - lSz.x - pad * 2.0f, yTop);
-        bg->AddRectFilled(ImVec2(lPos.x - pad * 0.6f, lPos.y - pad * 0.4f),
-                          ImVec2(lPos.x + lSz.x + pad * 0.6f, lPos.y + lSz.y + pad * 0.4f), pillBg, 4.0f * mUiScale);
-        bg->AddText(lPos, txtCol, leftLabel);
+        ImVec2 lPos(splitX - lSz.x - pad * 1.6f, yTop);
+        bg->AddRectFilled(ImVec2(lPos.x - pad * 0.5f, lPos.y - pad * 0.35f),
+                          ImVec2(lPos.x + lSz.x + pad * 0.5f, lPos.y + lSz.y + pad * 0.35f), pillBg, 4.0f * mUiScale);
+        bg->AddText(lPos, IM_COL32(235, 245, 255, 255), leftLabel);
 
-        ImVec2 rPos(splitX + pad * 1.4f, yTop);
-        bg->AddRectFilled(ImVec2(rPos.x - pad * 0.6f, rPos.y - pad * 0.4f),
-                          ImVec2(rPos.x + rSz.x + pad * 0.6f, rPos.y + rSz.y + pad * 0.4f), pillBg, 4.0f * mUiScale);
+        ImVec2 rPos(splitX + pad * 1.1f, yTop);
+        bg->AddRectFilled(ImVec2(rPos.x - pad * 0.5f, rPos.y - pad * 0.35f),
+                          ImVec2(rPos.x + rSz.x + pad * 0.5f, rPos.y + rSz.y + pad * 0.35f), pillBg, 4.0f * mUiScale);
         bg->AddText(rPos, IM_COL32(110, 235, 255, 255), rightLabel);
+    }
+
+    if (settings.enableLoupe) {
+        char title[96];
+        std::snprintf(title, sizeof(title), "%.0fx Loupe:  LEFT = Baseline  |  RIGHT = Resolved", settings.loupeZoom);
+        ImVec2 sz = ImGui::CalcTextSize(title);
+        ImVec2 pos(w * 0.68f, h * 0.61f - sz.y - pad * 1.1f);
+        bg->AddRectFilled(ImVec2(pos.x - pad * 0.5f, pos.y - pad * 0.35f),
+                          ImVec2(pos.x + sz.x + pad * 0.5f, pos.y + sz.y + pad * 0.35f),
+                          IM_COL32(15, 20, 28, 210), 4.0f * mUiScale);
+        bg->AddText(pos, IM_COL32(125, 240, 255, 255), title);
+    }
+
+    // Mobile Virtual Joystick visual pad (bottom-left resting ring or active floating thumb ring)
+    if (t.joystick.showRestingPad || t.joystick.active) {
+        ImVec2 center = t.joystick.active
+                            ? ImVec2(t.joystick.originPx.x, t.joystick.originPx.y)
+                            : ImVec2(w * 0.13f, h * 0.78f);
+        ImVec2 knob = t.joystick.active
+                          ? ImVec2(t.joystick.knobPx.x, t.joystick.knobPx.y)
+                          : center;
+        float radius = t.joystick.radiusPx > 10.0f ? t.joystick.radiusPx : (68.0f * mUiScale);
+
+        bg->AddCircleFilled(center, radius, IM_COL32(20, 28, 38, t.joystick.active ? 110 : 65), 36);
+        bg->AddCircle(center, radius, IM_COL32(150, 210, 240, t.joystick.active ? 190 : 100), 36, 2.0f * mUiScale);
+        bg->AddCircleFilled(knob, radius * 0.38f, IM_COL32(120, 225, 255, t.joystick.active ? 210 : 120), 28);
     }
 #else
     (void)ctx; (void)settings; (void)weights; (void)t;
