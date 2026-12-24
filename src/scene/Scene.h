@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scene/Mesh.h"
+#include "scene/LightmapAtlas.h"
 #include "rhi/VulkanContext.h"
 
 #include <string>
@@ -32,6 +33,10 @@ public:
     float GetLightingProfile() const { return mLightingProfile; }
     float GetElapsedTime() const { return mElapsedTime; }
 
+    // Export exact static geometry + UV2 Lightmap Atlas layout JSON for 1:1 Python Neural GI training
+    bool ExportGiLayoutJson(const std::string& jsonPath) const;
+    uint32_t GetLightmapAtlasRes() const { return mLightmapAtlasRes; }
+
     glm::vec3 GetSuggestedCameraTarget() const { return mCameraTarget; }
     float GetSuggestedCameraDistance() const { return mCameraDistance; }
     float GetSuggestedCameraYaw() const { return mCameraYawDeg; }
@@ -53,6 +58,8 @@ private:
     std::vector<GpuMesh> mMeshes;
     std::vector<SceneObject> mObjects;
     std::vector<GpuImage> mTextures;
+    std::vector<GiPrimitiveLayout> mGiPrimitives;
+    uint32_t mLightmapAtlasRes = 0;
     float mElapsedTime = 0.0f;
 
     glm::vec3 mCameraTarget{0.0f, 1.4f, 0.0f};

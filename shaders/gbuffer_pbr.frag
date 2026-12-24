@@ -8,6 +8,7 @@ layout(location = 3) in vec4 inVertColor;
 layout(location = 4) in vec4 inCurrClipUnjittered;
 layout(location = 5) in vec4 inPrevClipUnjittered;
 layout(location = 6) flat in uint inObjectIndex;
+layout(location = 7) in vec2 inUv2;
 
 struct ObjectData {
     mat4 model;
@@ -32,7 +33,7 @@ layout(set = 0, binding = 3) uniform sampler2DShadow uShadowMap;
 layout(location = 0) out vec4 outSceneColor;      // Linear HDR lit color
 layout(location = 1) out vec4 outAlbedo;          // rgb = albedo, a = metallic
 layout(location = 2) out vec4 outNormalRoughness; // xyz = world normal, w = roughness
-layout(location = 3) out vec2 outMotionVector;    // prevUV - currUV (unjittered)
+layout(location = 3) out vec4 outMotionVector;    // xy = prevUV - currUV (unjittered), zw = Lightmap UV2 or (-1,-1)
 
 const float PI = 3.14159265359;
 
@@ -232,5 +233,5 @@ void main() {
     outSceneColor = vec4(color, 1.0);
     outAlbedo = vec4(albedo, metallic);
     outNormalRoughness = vec4(N, roughness);
-    outMotionVector = motion;
+    outMotionVector = vec4(motion, inUv2);
 }

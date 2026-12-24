@@ -13,6 +13,7 @@ struct Vertex {
     glm::vec3 normal;
     glm::vec2 uv;
     glm::vec4 color{1.0f};
+    glm::vec2 uv2{-1.0f, -1.0f}; // Non-overlapping Lightmap UV2 in [0,1]^2; (-1,-1) = dynamic/3D probe fallback
 
     static VkVertexInputBindingDescription GetBindingDesc() {
         VkVertexInputBindingDescription b{};
@@ -28,6 +29,7 @@ struct Vertex {
             {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
             {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)},
             {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, color)},
+            {4, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv2)},
         };
     }
 };

@@ -1,22 +1,28 @@
-"""GPU Monte Carlo Path Tracer & Hybrid GPU Tri-Plane + NPU Conv1x1 Relightable TOD Neural GI Trainer.
+"""GPU Monte Carlo Path Tracer & Hybrid UV2 Lightmap Neural PRT + 3D Volumetric Probe + NPU Conv1x1 TOD Trainer.
 
-Architecture (Mobile-First Heterogeneous GPU + NPU):
-  1. GPU Pack (gi_pack.comp): samples 3 compact 64x64 RGBA16F Tri-Plane PRT spatial feature textures
-     (96 KB total, hardware bilinear filtered in mobile GPU texture cache!) and concatenates
-     [pos(3), normal(3), sin(pi*p)(3), cos(pi*p)(3), triXY(4), triXZ(4), triYZ(4),
-      sunDir(3), sunRad/3.5(3), skyRad.r(1), skyRad.b(1)] -> NCHW [1, 32, H, W] (32-ch NPU-aligned!).
-  2. NPU Inference (default_<scene>_gi.onnx) OR GPU Fallback (gi_fallback_mlp.comp):
-     100% pure Conv2d(1x1) + ReLU + Add Residual MLP (32 -> 64 -> 64 -> 64 -> 3, ~41.5 KB, zero Gather!).
+Architecture (UE5-Aligned Mobile-First Heterogeneous GPU + NPU):
+  1. Static Scene Geometry (UV2 Lightmap Neural PRT):
+     - Non-overlapping area-weighted Lightmap UV2 Atlas exported directly from C++ Scene.cpp
+       (128x128 for Cornell Box, 256x256 for Sponza Atrium) with 2-texel gutter padding & border dilation.
+     - 3x RxR RGBA16F 2D textures (lm0/lm1/lm2 = 12 channels of per-texel Neural PRT) -> ZERO cross-talk!
+     - Chart-aware masked surface-space TV + Laplacian smoothness never blurs across wall seams.
+  2. Dynamic / Animated Objects (3D Volumetric Probe Fallback):
+     - Jointly trained Multi-Scale 64x64 RGBA16F Tri-Plane (tri_xy/xz/yz) sharing the EXACT same decoder.
+     - Any pixel with uv2 < 0 (rotating torus, orbiting spheres) seamlessly falls back to 3D Probe!
+  3. Shared NPU Inference (default_<scene>_gi.onnx) OR GPU Fallback / Sparse Indirect Infill (FP16 f16vec4):
+     - 100% pure Conv2d(1x1) + ReLU + Add Residual MLP (32 -> 64 -> 64 -> 64 -> 3, 42.8 KB, zero Gather!).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
+import subprocess
 import time
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -26,6 +32,20 @@ import torch.nn.functional as F
 from mnr_format import save_mnrw
 
 TRI_RES = 64
+
+# Exact 1:1 match to MakeBox() in src/scene/Scene.cpp
+BOX_NORMALS = (
+    (0.0, 0.0, 1.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0),
+    (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, -1.0, 0.0),
+)
+BOX_TANGENTS = (
+    (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 0.0, -1.0),
+    (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+)
+BOX_BITANGENTS = (
+    (0.0, 1.0, 0.0), (0.0, 1.0, 0.0), (0.0, 1.0, 0.0),
+    (0.0, 1.0, 0.0), (0.0, 0.0, -1.0), (0.0, 0.0, 1.0),
+)
 
 
 def compute_tod_lighting_torch(hours: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -69,9 +89,22 @@ def compute_tod_lighting_torch(hours: torch.Tensor) -> Tuple[torch.Tensor, torch
     return sun_dir, sun_rad, sky_rad
 
 
-# ==============================================================================
-# 1. Exact Scene Geometry Matching src/scene/Scene.cpp (OBBs + Cylinders + Spheres)
-# ==============================================================================
+@dataclass
+class ChartSpec:
+    chart_id: int
+    kind: str  # "obb", "cylinder", "sphere"
+    prim_idx: int
+    face_idx: int
+    px0: int
+    py0: int
+    pw: int
+    ph: int
+    u0: float
+    v0: float
+    u1: float
+    v1: float
+
+
 @dataclass
 class ObbPrimitive:
     center: Tuple[float, float, float]
@@ -98,108 +131,84 @@ class SpherePrimitive:
 
 
 class VectorizedPathTracer:
-    """Pure-PyTorch vectorized GPU Monte Carlo path tracer with NEE & buried-sample rejection."""
+    """Pure-PyTorch vectorized GPU Monte Carlo path tracer synced 1:1 with C++ UV2 Lightmap Atlas."""
 
-    def __init__(self, scene_name: str, device: torch.device):
+    def __init__(self, scene_name: str, layout_json_path: str, device: torch.device):
         self.scene_name = scene_name
         self.device = device
         self.obbs: List[ObbPrimitive] = []
         self.cylinders: List[CylinderPrimitive] = []
         self.spheres: List[SpherePrimitive] = []
+        self.charts: List[ChartSpec] = []
 
         if scene_name == "cornell":
-            self._build_cornell_box()
+            self.aabb_center = (0.0, 2.6, 0.0)
+            self.aabb_half = (2.8, 2.7, 2.8)
+            self.area_light_center = (0.0, 5.2 - 0.085, -0.1)
+            self.area_light_size = (1.7, 1.5)
+            self.area_light_radiance = (22.0, 20.8, 18.6)
+            self.has_tod_sun = False
+            self.sky_miss = (0.035, 0.045, 0.065)
         elif scene_name == "sponza":
-            self._build_sponza_atrium()
+            self.aabb_center = (0.0, 4.0, 0.0)
+            self.aabb_half = (9.2, 4.2, 5.7)
+            self.area_light_center = None
+            self.has_tod_sun = True
+            self.sky_miss = (0.20, 0.31, 0.48)
         else:
             raise ValueError(f"Unsupported scene: {scene_name}")
 
+        with open(layout_json_path, "r", encoding="utf-8") as f:
+            layout = json.load(f)
+
+        self.atlas_res = int(layout["atlas_res"])
+        chart_counter = 0
+
+        for p in layout["primitives"]:
+            kind = p["kind"]
+            c = tuple(float(x) for x in p["center"])
+            alb = tuple(float(x) for x in p["albedo"])
+            emi = tuple(float(x) for x in p["emissive"])
+            if kind == "obb":
+                idx = len(self.obbs)
+                scl = tuple(float(x) for x in p["scale"])
+                self.obbs.append(ObbPrimitive(c, scl, float(p["yaw_deg"]), alb, emi))
+                for f_idx, rect in enumerate(p["charts"]):
+                    px0, py0, pw, ph, u0, v0, u1, v1 = rect
+                    if pw > 0 and ph > 0 and u0 >= 0.0:
+                        self.charts.append(ChartSpec(chart_counter, "obb", idx, f_idx,
+                                                     int(px0), int(py0), int(pw), int(ph),
+                                                     float(u0), float(v0), float(u1), float(v1)))
+                        chart_counter += 1
+            elif kind == "cylinder":
+                idx = len(self.cylinders)
+                self.cylinders.append(CylinderPrimitive(c, float(p["radius"]), float(p["height"]), alb))
+                rect = p["charts"][0]
+                px0, py0, pw, ph, u0, v0, u1, v1 = rect
+                if pw > 0 and ph > 0 and u0 >= 0.0:
+                    self.charts.append(ChartSpec(chart_counter, "cylinder", idx, 0,
+                                                 int(px0), int(py0), int(pw), int(ph),
+                                                 float(u0), float(v0), float(u1), float(v1)))
+                    chart_counter += 1
+            elif kind == "sphere":
+                idx = len(self.spheres)
+                self.spheres.append(SpherePrimitive(c, float(p["radius"]), alb, emi))
+                rect = p["charts"][0]
+                px0, py0, pw, ph, u0, v0, u1, v1 = rect
+                if pw > 0 and ph > 0 and u0 >= 0.0:
+                    self.charts.append(ChartSpec(chart_counter, "sphere", idx, 0,
+                                                 int(px0), int(py0), int(pw), int(ph),
+                                                 float(u0), float(v0), float(u1), float(v1)))
+                    chart_counter += 1
+
         self._upload_to_device()
-
-    def _build_cornell_box(self):
-        # Exact match with Scene::BuildCornellBoxScene() in src/scene/Scene.cpp
-        self.aabb_center = (0.0, 2.6, 0.0)
-        self.aabb_half = (2.8, 2.7, 2.8)
-        S, H, T = 5.4, 5.2, 0.2
-        white = (0.84, 0.83, 0.80)
-        red = (0.78, 0.14, 0.12)
-        green = (0.14, 0.65, 0.22)
-        light_emit = (60.0, 56.5, 50.5)
-
-        self.obbs = [
-            ObbPrimitive((0.0, -T * 0.5, 0.0), (S + T * 2, T, S + T), 0.0, white),        # Floor (y=0)
-            ObbPrimitive((0.0, H + T * 0.5, 0.0), (S + T * 2, T, S + T), 0.0, white),     # Ceiling (y=5.2)
-            ObbPrimitive((0.0, H * 0.5, -S * 0.5), (S + T * 2, H, T), 0.0, white),        # Back wall (z=-2.6)
-            ObbPrimitive((-S * 0.5, H * 0.5, 0.0), (T, H, S), 0.0, red),                  # Left red wall (x=-2.6)
-            ObbPrimitive((S * 0.5, H * 0.5, 0.0), (T, H, S), 0.0, green),                 # Right green wall (x=+2.6)
-            ObbPrimitive((0.0, H - 0.04, -0.1), (1.7, 0.08, 1.5), 0.0, (1.0, 0.95, 0.86), light_emit),
-            ObbPrimitive((-0.95, 1.65, -0.85), (1.55, 3.30, 1.55), 19.0, white),          # Tall block
-            ObbPrimitive((0.95, 0.82, 0.65), (1.55, 1.64, 1.55), -21.0, white),           # Short block
-        ]
-        self.cylinders = []
-        self.spheres = [
-            SpherePrimitive((0.95, 1.64 + 0.58, 0.65), 0.58, (0.75, 0.76, 0.78)),
-            SpherePrimitive((-1.25, 0.60, 1.25), 0.60, (0.76, 0.90, 0.95)),
-        ]
-        self.area_light_center = (0.0, H - 0.085, -0.1)
-        self.area_light_size = (1.7, 1.5)
-        self.area_light_radiance = light_emit
-        self.has_tod_sun = False
-        self.sky_miss = (0.035, 0.045, 0.065)
-
-    def _build_sponza_atrium(self):
-        # Exact 1:1 geometric match with Scene::BuildSponzaAtriumScene() in src/scene/Scene.cpp
-        self.aabb_center = (0.0, 4.0, 0.0)
-        self.aabb_half = (9.2, 4.2, 5.7)
-        limestone = (0.86, 0.80, 0.71)
-        dark_stone = (0.64, 0.59, 0.52)
-        trim_stone = (0.94, 0.90, 0.83)
-        banner_red = (0.82, 0.22, 0.18)
-        banner_blue = (0.20, 0.36, 0.76)
-        banner_green = (0.20, 0.58, 0.34)
-        lantern_emit = (2.6, 1.4, 0.55)
-
-        self.obbs = [
-            ObbPrimitive((0.0, -0.125, 0.0), (18.0, 0.25, 11.0), 0.0, limestone),  # Courtyard floor
-            ObbPrimitive((9.0, 4.2, 0.0), (0.5, 8.4, 11.2), 0.0, limestone),       # East wall
-            ObbPrimitive((-9.0, 4.2, 0.0), (0.5, 8.4, 11.2), 0.0, limestone),      # West wall
-            ObbPrimitive((0.0, 4.2, -5.5), (18.2, 8.4, 0.4), 0.0, dark_stone),     # North aisle wall
-            ObbPrimitive((0.0, 4.2, 5.5), (18.2, 8.4, 0.4), 0.0, dark_stone),      # South aisle wall
-            ObbPrimitive((6.8, 0.45, 0.0), (1.8, 0.9, 1.8), 0.0, trim_stone),      # Pedestal
-        ]
-        self.cylinders = []
-        for side in (-1, 1):
-            col_z = side * 3.1
-            aisle_z = side * 4.3
-            # 2nd-floor gallery slab, parapet railing, roof overhang
-            self.obbs.append(ObbPrimitive((0.0, 3.7, aisle_z), (17.6, 0.42, 2.5), 0.0, limestone))
-            self.obbs.append(ObbPrimitive((0.0, 4.35, col_z), (17.4, 0.90, 0.28), 0.0, trim_stone))
-            self.obbs.append(ObbPrimitive((0.0, 7.65, aisle_z), (17.8, 0.55, 2.8), 0.0, dark_stone))
-            for i in range(6):
-                x = -6.5 + i * 2.6
-                # Ground plinth + exact ground cylinder + ground capital
-                self.obbs.append(ObbPrimitive((x, 0.22, col_z), (0.88, 0.44, 0.88), 0.0, trim_stone))
-                self.cylinders.append(CylinderPrimitive((x, 1.95, col_z), 0.34, 3.4, limestone))
-                self.obbs.append(ObbPrimitive((x, 3.55, col_z), (0.92, 0.30, 0.92), 0.0, trim_stone))
-                # Exact upper cylinder (r=0.34*0.85, h=3.4*0.92) + upper capital
-                self.cylinders.append(CylinderPrimitive((x, 5.85, col_z), 0.34 * 0.85, 3.4 * 0.92, limestone))
-                self.obbs.append(ObbPrimitive((x, 7.35, col_z), (0.86, 0.28, 0.86), 0.0, trim_stone))
-                if i < 5:
-                    bx = x + 1.3
-                    b_col = banner_red if (i % 3 == 0) else (banner_blue if (i % 3 == 1) else banner_green)
-                    self.obbs.append(ObbPrimitive((bx, 2.45, side * 2.88), (1.15, 3.05, 0.05), 0.0, b_col))
-                    self.obbs.append(ObbPrimitive((bx, 3.45, col_z), (1.75, 0.45, 0.45), 0.0, trim_stone))
-
-        self.spheres = []
-        for i in range(4):
-            lx = -4.0 + i * 2.8
-            lz = -2.4 if (i % 2 == 0) else 2.4
-            self.obbs.append(ObbPrimitive((lx, 0.65, lz), (0.42, 1.3, 0.42), 0.0, dark_stone))
-            self.spheres.append(SpherePrimitive((lx, 1.55, lz), 0.21, (1.0, 0.82, 0.42), lantern_emit))
-
-        self.area_light_center = None
-        self.has_tod_sun = True
-        self.sky_miss = (0.20, 0.31, 0.48)
+        self._build_chart_id_map()
+        n_active = int((self.chart_id_map >= 0).sum().item())
+        n_vis = int(self.visible_texel_map.sum().item())
+        print(f"  Loaded exact C++ UV2 layout '{layout_json_path}': "
+              f"{len(self.obbs)} OBBs, {len(self.cylinders)} Cylinders, {len(self.spheres)} Spheres, "
+              f"{len(self.charts)} isolated UV2 charts on {self.atlas_res}x{self.atlas_res} atlas "
+              f"({n_vis}/{n_active} visible unburied texels; {n_active - n_vis} buried seam barrier texels)")
 
     def _upload_to_device(self):
         dev = self.device
@@ -243,21 +252,64 @@ class VectorizedPathTracer:
             self.sph_c = None
 
     @torch.no_grad()
+    def _build_chart_id_map(self):
+        R = self.atlas_res
+        dev = self.device
+        cid = torch.full((R, R), -1, dtype=torch.int32, device=dev)
+        vis = torch.zeros((R, R), dtype=torch.bool, device=dev)
+        for ch in self.charts:
+            cid[ch.py0:ch.py0 + ch.ph, ch.px0:ch.px0 + ch.pw] = ch.chart_id
+            # Evaluate texel centers to classify buried-intersection texels as anti-leak barriers!
+            ys, xs = torch.meshgrid(
+                torch.arange(ch.ph, device=dev, dtype=torch.float32),
+                torch.arange(ch.pw, device=dev, dtype=torch.float32),
+                indexing="ij",
+            )
+            lu = (xs.reshape(-1) / max(float(ch.pw - 1), 1.0)).clamp(0.0, 1.0)
+            lv = (ys.reshape(-1) / max(float(ch.ph - 1), 1.0)).clamp(0.0, 1.0)
+            if ch.kind == "obb":
+                f = ch.face_idx
+                n_vec = torch.tensor(BOX_NORMALS[f], dtype=torch.float32, device=dev)
+                t_vec = torch.tensor(BOX_TANGENTS[f], dtype=torch.float32, device=dev)
+                b_vec = torch.tensor(BOX_BITANGENTS[f], dtype=torch.float32, device=dev)
+                half = self.obb_h[ch.prim_idx]
+                lp = (n_vec[None, :] + t_vec[None, :] * (lu * 2.0 - 1.0)[:, None] +
+                      b_vec[None, :] * (lv * 2.0 - 1.0)[:, None]) * half[None, :]
+                wp = lp @ self.obb_R[ch.prim_idx].T + self.obb_c[ch.prim_idx][None, :]
+                wn = (n_vec @ self.obb_R[ch.prim_idx].T)[None, :].expand(wp.shape[0], 3)
+                sk = "obb"
+            elif ch.kind == "cylinder":
+                ang = lu * (2.0 * math.pi)
+                y = (lv - 0.5) * (2.0 * self.cyl_hh[ch.prim_idx])
+                wn = torch.stack([torch.cos(ang), torch.zeros_like(ang), torch.sin(ang)], dim=-1)
+                wp = self.cyl_c[ch.prim_idx][None, :] + torch.stack(
+                    [wn[:, 0] * self.cyl_r[ch.prim_idx], y, wn[:, 2] * self.cyl_r[ch.prim_idx]], dim=-1)
+                sk = "cyl"
+            else:
+                phi = lv * math.pi
+                theta = lu * (2.0 * math.pi)
+                sp = torch.sin(phi)
+                wn = torch.stack([sp * torch.cos(theta), torch.cos(phi), sp * torch.sin(theta)], dim=-1)
+                wp = self.sph_c[ch.prim_idx][None, :] + wn * self.sph_r[ch.prim_idx]
+                sk = "sph"
+            buried = self.is_buried_in_other_solid(wp + wn * 0.004, sk, ch.prim_idx) | \
+                     self.is_buried_in_other_solid(wp + wn * 0.025, sk, ch.prim_idx)
+            vis[ch.py0:ch.py0 + ch.ph, ch.px0:ch.px0 + ch.pw] = (~buried).view(ch.ph, ch.pw)
+        self.chart_id_map = cid
+        self.visible_texel_map = vis
+
+    @torch.no_grad()
     def is_buried_in_other_solid(self, pts: torch.Tensor, self_kind: str, self_idx: int) -> torch.Tensor:
-        """Returns bool mask [K]: True if point lies strictly inside any OTHER solid primitive."""
         K = pts.shape[0]
         buried = torch.zeros(K, dtype=torch.bool, device=pts.device)
 
-        # Check all OBBs (except self)
-        rel = pts[:, None, :] - self.obb_c[None, :, :]  # [K, M, 3]
+        rel = pts[:, None, :] - self.obb_c[None, :, :]
         pl = torch.einsum("kmj,mij->kmi", rel, self.obb_Rt)
-        # Slightly inflated margin (0.008m) rejects flush/overlapping seam points cleanly
-        in_obb = (pl.abs() < (self.obb_h[None, :, :] + 0.008)).all(dim=-1)  # [K, M]
+        in_obb = (pl.abs() < (self.obb_h[None, :, :] + 0.008)).all(dim=-1)
         if self_kind == "obb":
             in_obb[:, self_idx] = False
         buried |= in_obb.any(dim=-1)
 
-        # Check all Cylinders (except self)
         if self.cyl_c is not None:
             dx = pts[:, None, 0] - self.cyl_c[None, :, 0]
             dy = (pts[:, None, 1] - self.cyl_c[None, :, 1]).abs()
@@ -267,7 +319,6 @@ class VectorizedPathTracer:
                 in_cyl[:, self_idx] = False
             buried |= in_cyl.any(dim=-1)
 
-        # Check all Spheres (except self)
         if self.sph_c is not None:
             d2 = ((pts[:, None, :] - self.sph_c[None, :, :]) ** 2).sum(dim=-1)
             in_sph = d2 < ((self.sph_r[None, :] + 0.008) ** 2)
@@ -279,11 +330,9 @@ class VectorizedPathTracer:
 
     @torch.no_grad()
     def intersect(self, ro: torch.Tensor, rd: torch.Tensor, max_t: float = 1e4):
-        """Exterior-only front-face ray intersection against all OBBs, Cylinders, and Spheres."""
         B = ro.shape[0]
         INF = 1e6
 
-        # 1. OBBs (exterior front-face only: t_enter > 1e-4 prevents dark interior back-face self-hits!)
         rel = ro[:, None, :] - self.obb_c[None, :, :]
         ro_l = torch.einsum("bmj,mij->bmi", rel, self.obb_Rt)
         rd_l = torch.einsum("bj,mij->bmi", rd, self.obb_Rt)
@@ -311,7 +360,6 @@ class VectorizedPathTracer:
         best_alb = self.obb_alb[best_m]
         best_emit = self.obb_emit[best_m]
 
-        # 2. Vertical Cylinders (exact exterior hits)
         if self.cyl_c is not None:
             ox = ro[:, None, 0] - self.cyl_c[None, :, 0]
             oy = ro[:, None, 1] - self.cyl_c[None, :, 1]
@@ -341,7 +389,6 @@ class VectorizedPathTracer:
                 best_alb = torch.where(closer[:, None], self.cyl_alb[cyl_i], best_alb)
                 best_emit = torch.where(closer[:, None], torch.zeros_like(best_emit), best_emit)
 
-        # 3. Spheres
         if self.sph_c is not None:
             oc = ro[:, None, :] - self.sph_c[None, :, :]
             b = (oc * rd[:, None, :]).sum(dim=-1)
@@ -363,12 +410,9 @@ class VectorizedPathTracer:
         pos = ro + rd * best_t[:, None]
         return hit, best_t, pos, best_n, best_alb, best_emit
 
-    @torch.no_grad()
-    def sample_cosine_hemisphere(self, n: torch.Tensor) -> torch.Tensor:
-        B = n.shape[0]
-        u1 = torch.rand(B, device=n.device)
-        u2 = torch.rand(B, device=n.device)
-        r = torch.sqrt(u1)
+    @staticmethod
+    def _cosine_hemisphere_from_u(n: torch.Tensor, u1: torch.Tensor, u2: torch.Tensor) -> torch.Tensor:
+        r = torch.sqrt(torch.clamp(u1, min=0.0))
         phi = 2.0 * math.pi * u2
         x = r * torch.cos(phi)
         y = r * torch.sin(phi)
@@ -382,15 +426,36 @@ class VectorizedPathTracer:
         return F.normalize(t * x[:, None] + b * y[:, None] + n * z[:, None], dim=-1)
 
     @torch.no_grad()
+    def sample_cosine_hemisphere(self, n: torch.Tensor) -> torch.Tensor:
+        B = n.shape[0]
+        return self._cosine_hemisphere_from_u(n, torch.rand(B, device=n.device), torch.rand(B, device=n.device))
+
+    @torch.no_grad()
+    def sample_cosine_hemisphere_stratified(self, n: torch.Tensor, spp: int) -> torch.Tensor:
+        B = n.shape[0]
+        dev = n.device
+        gx = int(math.isqrt(spp))
+        while gx > 1 and (spp % gx) != 0:
+            gx -= 1
+        gy = spp // gx
+        C = B // spp
+
+        idx = torch.arange(spp, device=dev)
+        sx = (idx % gx).float().repeat(C)
+        sy = (idx // gx).float().repeat(C)
+        u1 = (sx + torch.rand(B, device=dev)) / float(gx)
+        u2 = (sy + torch.rand(B, device=dev)) / float(gy)
+        return self._cosine_hemisphere_from_u(n, u1, u2)
+
+    @torch.no_grad()
     def eval_direct_nee(self, pos: torch.Tensor, n: torch.Tensor,
-                        sun_dir: torch.Tensor | None = None,
-                        sun_rad: torch.Tensor | None = None) -> torch.Tensor:
+                        sun_dir: Optional[torch.Tensor] = None,
+                        sun_rad: Optional[torch.Tensor] = None) -> torch.Tensor:
         B = pos.shape[0]
         dev = pos.device
         out = torch.zeros((B, 3), device=dev)
 
         if self.area_light_center is not None:
-            # 4-sample stratified area-light NEE cuts Cornell Box MC noise by 4x!
             area = self.area_light_size[0] * self.area_light_size[1]
             rad = torch.tensor(self.area_light_radiance, device=dev)[None, :]
             for sy in range(2):
@@ -406,12 +471,12 @@ class VectorizedPathTracer:
                     dist = torch.sqrt(dist2)
                     L = to_l / dist[:, None]
                     ndotl = (n * L).sum(dim=-1).clamp(min=0.0)
-                    light_cos = (-L[:, 1]).clamp(min=0.0)
+                    light_cos = L[:, 1].clamp(min=0.0)
                     vis_mask = (ndotl > 1e-4) & (light_cos > 1e-4)
                     if vis_mask.any():
                         hit, ht, _, _, _, _ = self.intersect(pos + n * 1e-3, L, max_t=100.0)
                         unoccluded = (~hit) | (ht >= (dist - 0.12))
-                        geom = (ndotl * light_cos * area) / (math.pi * dist2 + 0.05)
+                        geom = (ndotl * light_cos * area) / (math.pi * (dist2 + 0.35))
                         out += 0.25 * rad * (geom * (vis_mask & unoccluded).float())[:, None]
 
         if self.has_tod_sun and sun_dir is not None and sun_rad is not None:
@@ -422,7 +487,6 @@ class VectorizedPathTracer:
                 vis = (~hit) & has_sun
                 out += (sun_rad * (0.88 / math.pi)) * (ndotl * vis.float())[:, None]
 
-            # All 4 corridor pedestal lanterns (localized cozy warm pools matched 1:1 with gbuffer_pbr.frag!)
             for lpos in ((-4.0, 1.7, -2.4), (-1.2, 1.7, 2.4), (1.6, 1.7, -2.4), (4.4, 1.7, 2.4)):
                 lp = torch.tensor(lpos, device=dev)[None, :]
                 to_l = lp - pos
@@ -440,7 +504,7 @@ class VectorizedPathTracer:
     @torch.no_grad()
     def trace_indirect_irradiance(self, pos: torch.Tensor, normal: torch.Tensor,
                                   sun_dir: torch.Tensor, sun_rad: torch.Tensor, sky_rad: torch.Tensor,
-                                  spp: int = 256, max_bounces: int = 4, batch_rays: int = 131072) -> torch.Tensor:
+                                  spp: int = 64, max_bounces: int = 4, batch_rays: int = 131072) -> torch.Tensor:
         N = pos.shape[0]
         dev = self.device
         accum = torch.zeros((N, 3), device=dev)
@@ -456,12 +520,12 @@ class VectorizedPathTracer:
             sky0 = sky_rad[s:e].repeat_interleave(spp, dim=0)
 
             ro = p0 + n0 * 3e-3
-            rd = self.sample_cosine_hemisphere(n0)
+            rd = self.sample_cosine_hemisphere_stratified(n0, spp)
             throughput = torch.ones((C * spp, 3), device=dev)
             radiance = torch.zeros((C * spp, 3), device=dev)
             alive = torch.ones((C * spp,), dtype=torch.bool, device=dev)
 
-            for bounce in range(max_bounces):
+            for _ in range(max_bounces):
                 if not alive.any():
                     break
                 hit, _, hp, hn, halb, hemit = self.intersect(ro, rd)
@@ -472,12 +536,6 @@ class VectorizedPathTracer:
 
                 hit_alive = alive & hit
                 is_emitter = hemit.sum(dim=-1) > 1e-3
-
-                if bounce >= 1:
-                    em_hit = hit_alive & is_emitter
-                    if em_hit.any():
-                        radiance += torch.where(em_hit[:, None], throughput * hemit * 0.12, torch.zeros_like(radiance))
-
                 surf_hit = hit_alive & (~is_emitter)
                 if surf_hit.any():
                     direct_over_pi = self.eval_direct_nee(hp, hn, sd0, sr0)
@@ -490,124 +548,108 @@ class VectorizedPathTracer:
 
                 alive = surf_hit
 
-            radiance = torch.clamp(radiance, 0.0, 12.0)
+            radiance = torch.clamp(radiance, 0.0, 10.0)
             accum[s:e] = radiance.view(C, spp, 3).mean(dim=1)
 
         return accum
 
     @torch.no_grad()
-    def sample_scene_surfaces(self, num_points: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Area-weighted exterior surface sampling with strict buried/intersecting point rejection."""
+    def sample_uv2_charts(self, samples_per_texel: int = 4, random_uniform_count: int = 0,
+                          verbose: bool = False) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Exact 1:1 texel-jittered sampling across EVERY UV2 chart (guarantees 100% chart coverage
+        and exact C++ MakeBox/MakeCylinder/MakeSphere UV2 parity!)."""
         dev = self.device
-        face_areas = []
-        face_specs = []
-        for idx, o in enumerate(self.obbs):
-            if sum(o.emissive) > 1e-3:
-                continue
-            sx, sy, sz = o.scale
-            areas = [sx * sy, sx * sy, sy * sz, sy * sz, sx * sz, sx * sz]
-            for f in range(6):
-                w = areas[f] * (2.2 if (self.scene_name == "cornell" and idx >= 6) else 1.0)
-                face_areas.append(w)
-                face_specs.append(("obb", idx, f))
-        for idx, cy in enumerate(self.cylinders):
-            face_areas.append(2.0 * math.pi * cy.radius * cy.height * 1.4)
-            face_specs.append(("cyl", idx, 0))
-        for idx, sp in enumerate(self.spheres):
-            if sum(sp.emissive) > 1e-3:
-                continue
-            face_areas.append(4.0 * math.pi * sp.radius * sp.radius * 1.5)
-            face_specs.append(("sph", idx, 0))
-
-        probs = np.array(face_areas, dtype=np.float64)
-        probs /= probs.sum()
-        counts = np.random.multinomial(num_points, probs)
-
-        pts_list = []
-        nrm_list = []
+        pts_list: List[torch.Tensor] = []
+        nrm_list: List[torch.Tensor] = []
+        uv2_list: List[torch.Tensor] = []
         rejected_buried = 0
-        face_normals = [
-            (0, 0, 1), (0, 0, -1), (1, 0, 0),
-            (-1, 0, 0), (0, 1, 0), (0, -1, 0)
-        ]
 
-        for spec, cnt in zip(face_specs, counts):
-            if cnt == 0:
-                continue
-            kind, idx, f = spec
-            if kind == "obb":
-                o = self.obbs[idx]
-                u = torch.rand(cnt, device=dev) * 2.0 - 1.0
-                v = torch.rand(cnt, device=dev) * 2.0 - 1.0
-                hx, hy, hz = o.scale[0] * 0.5, o.scale[1] * 0.5, o.scale[2] * 0.5
-                if f == 0:   lp = torch.stack([u * hx, v * hy, torch.full_like(u, hz)], dim=-1)
-                elif f == 1: lp = torch.stack([u * hx, v * hy, torch.full_like(u, -hz)], dim=-1)
-                elif f == 2: lp = torch.stack([torch.full_like(u, hx), u * hy, v * hz], dim=-1)
-                elif f == 3: lp = torch.stack([torch.full_like(u, -hx), u * hy, v * hz], dim=-1)
-                elif f == 4: lp = torch.stack([u * hx, torch.full_like(u, hy), v * hz], dim=-1)
-                else:        lp = torch.stack([u * hx, torch.full_like(u, -hy), v * hz], dim=-1)
+        # Optional uniform area-weighted mode (for clean validation set)
+        if random_uniform_count > 0:
+            weights = np.array([ch.pw * ch.ph for ch in self.charts], dtype=np.float64)
+            weights /= weights.sum()
+            counts = np.random.multinomial(random_uniform_count, weights)
+        else:
+            counts = None
 
-                R = self.obb_R[idx]
-                c = self.obb_c[idx]
-                wp = lp @ R.T + c[None, :]
-                ln = torch.tensor(face_normals[f], dtype=torch.float32, device=dev)
-                wn = (ln @ R.T)[None, :].expand(cnt, 3)
-
-                if self.scene_name == "cornell":
-                    keep = (wp[:, 0].abs() <= 2.65) & (wp[:, 1] >= -0.02) & (wp[:, 1] <= 5.22) & (wp[:, 2] >= -2.65) & (wp[:, 2] <= 2.75)
-                    if idx == 0: keep &= (wn[:, 1] > 0.5)
-                    elif idx == 1: keep &= (wn[:, 1] < -0.5)
-                    elif idx == 2: keep &= (wn[:, 2] > 0.5)
-                    elif idx == 3: keep &= (wn[:, 0] > 0.5)
-                    elif idx == 4: keep &= (wn[:, 0] < -0.5)
-                    elif idx >= 6: keep &= (wn[:, 1] > -0.5)  # Skip bottom face resting on floor
-                    wp, wn = wp[keep], wn[keep]
-                elif self.scene_name == "sponza":
-                    keep = (wp[:, 0].abs() <= 8.80) & (wp[:, 1] >= -0.02) & (wp[:, 1] <= 8.05) & (wp[:, 2].abs() <= 5.35)
-                    if idx == 0: keep &= (wn[:, 1] > 0.5)
-                    elif idx == 1: keep &= (wn[:, 0] < -0.5)
-                    elif idx == 2: keep &= (wn[:, 0] > 0.5)
-                    elif idx == 3: keep &= (wn[:, 2] > 0.5)
-                    elif idx == 4: keep &= (wn[:, 2] < -0.5)
-                    wp, wn = wp[keep], wn[keep]
-            elif kind == "cyl":
-                cy = self.cylinders[idx]
-                ang = torch.rand(cnt, device=dev) * (2.0 * math.pi)
-                y = (torch.rand(cnt, device=dev) * 2.0 - 1.0) * (cy.height * 0.5)
-                wn = torch.stack([torch.cos(ang), torch.zeros_like(ang), torch.sin(ang)], dim=-1)
-                c = torch.tensor(cy.center, dtype=torch.float32, device=dev)
-                wp = c[None, :] + torch.stack([wn[:, 0] * cy.radius, y, wn[:, 2] * cy.radius], dim=-1)
+        for ci, ch in enumerate(self.charts):
+            if counts is not None:
+                cnt = int(counts[ci])
+                if cnt == 0:
+                    continue
+                lu = torch.rand(cnt, device=dev)
+                lv = torch.rand(cnt, device=dev)
             else:
-                sp = self.spheres[idx]
-                z = torch.rand(cnt, device=dev) * 2.0 - 1.0
-                phi = torch.rand(cnt, device=dev) * (2.0 * math.pi)
-                r = torch.sqrt(torch.clamp(1.0 - z * z, min=0.0))
-                wn = torch.stack([r * torch.cos(phi), z, r * torch.sin(phi)], dim=-1)
-                c = torch.tensor(sp.center, dtype=torch.float32, device=dev)
-                wp = c[None, :] + wn * sp.radius
+                # Exact per-texel stratified jittered coverage across the entire chart [0..pw-1] x [0..ph-1]
+                ys, xs = torch.meshgrid(
+                    torch.arange(ch.ph, device=dev, dtype=torch.float32),
+                    torch.arange(ch.pw, device=dev, dtype=torch.float32),
+                    indexing="ij",
+                )
+                xs = xs.reshape(-1).repeat(samples_per_texel)
+                ys = ys.reshape(-1).repeat(samples_per_texel)
+                jx = torch.rand_like(xs) - 0.5
+                jy = torch.rand_like(ys) - 0.5
+                lu = ((xs + jx) / max(float(ch.pw - 1), 1.0)).clamp(0.0, 1.0)
+                lv = ((ys + jy) / max(float(ch.ph - 1), 1.0)).clamp(0.0, 1.0)
 
-            if wp.shape[0] == 0:
-                continue
+            uv2 = torch.stack([
+                ch.u0 + lu * (ch.u1 - ch.u0),
+                ch.v0 + lv * (ch.v1 - ch.v0),
+            ], dim=-1)
 
-            # CRITICAL: Reject any surface point buried inside another intersecting solid
-            # (e.g. parapet wall inside upper columns, floor under blocks/plinths)!
-            buried = self.is_buried_in_other_solid(wp + wn * 0.004, kind, idx) | \
-                     self.is_buried_in_other_solid(wp + wn * 0.025, kind, idx)
+            if ch.kind == "obb":
+                f = ch.face_idx
+                n_vec = torch.tensor(BOX_NORMALS[f], dtype=torch.float32, device=dev)
+                t_vec = torch.tensor(BOX_TANGENTS[f], dtype=torch.float32, device=dev)
+                b_vec = torch.tensor(BOX_BITANGENTS[f], dtype=torch.float32, device=dev)
+                half = self.obb_h[ch.prim_idx]
+                cx = lu * 2.0 - 1.0
+                cy = lv * 2.0 - 1.0
+                lp = (n_vec[None, :] + t_vec[None, :] * cx[:, None] + b_vec[None, :] * cy[:, None]) * half[None, :]
+                R = self.obb_R[ch.prim_idx]
+                c = self.obb_c[ch.prim_idx]
+                wp = lp @ R.T + c[None, :]
+                wn = (n_vec @ R.T)[None, :].expand(wp.shape[0], 3)
+                self_kind = "obb"
+            elif ch.kind == "cylinder":
+                ang = lu * (2.0 * math.pi)
+                y = (lv - 0.5) * (2.0 * self.cyl_hh[ch.prim_idx])
+                wn = torch.stack([torch.cos(ang), torch.zeros_like(ang), torch.sin(ang)], dim=-1)
+                c = self.cyl_c[ch.prim_idx]
+                r = self.cyl_r[ch.prim_idx]
+                wp = c[None, :] + torch.stack([wn[:, 0] * r, y, wn[:, 2] * r], dim=-1)
+                self_kind = "cyl"
+            else:
+                phi = lv * math.pi
+                theta = lu * (2.0 * math.pi)
+                sp = torch.sin(phi)
+                wn = torch.stack([sp * torch.cos(theta), torch.cos(phi), sp * torch.sin(theta)], dim=-1)
+                c = self.sph_c[ch.prim_idx]
+                r = self.sph_r[ch.prim_idx]
+                wp = c[None, :] + wn * r
+                self_kind = "sph"
+
+            # Reject points buried strictly inside another intersecting solid
+            buried = self.is_buried_in_other_solid(wp + wn * 0.004, self_kind, ch.prim_idx) | \
+                     self.is_buried_in_other_solid(wp + wn * 0.025, self_kind, ch.prim_idx)
             rejected_buried += int(buried.sum().item())
             valid = ~buried
             if valid.any():
                 pts_list.append(wp[valid])
                 nrm_list.append(wn[valid])
+                uv2_list.append(uv2[valid])
 
-        print(f"  Rejected {rejected_buried} buried/intersecting seam points (zero shadow-leak contamination!)")
-        return torch.cat(pts_list, dim=0), torch.cat(nrm_list, dim=0)
+        if verbose:
+            print(f"  Rejected {rejected_buried} buried/intersecting seam points (zero shadow-leak contamination!)")
+        return torch.cat(pts_list, dim=0), torch.cat(nrm_list, dim=0), torch.cat(uv2_list, dim=0)
 
 
 # ==============================================================================
-# 2. Hybrid GPU Tri-Plane (3x 64x64x4) + NPU Pure Conv1x1 Residual MLP (32->64->64->64->3)
+# 2. Shared NPU Conv1x1 Decoder + Hybrid UV2 Lightmap PRT + 3D Volumetric Probe
 # ==============================================================================
 class NpuConvDecoder(nn.Module):
-    """Pure Conv2d(1x1) + ReLU + Add decoder (32->64->64->64->3 = 41.5 KB) exported to .onnx."""
+    """Pure Conv2d(1x1) + ReLU + Add decoder (32->64->64->64->3 = 42.8 KB) exported to .onnx."""
 
     def __init__(self):
         super().__init__()
@@ -627,32 +669,80 @@ class NpuConvDecoder(nn.Module):
         return F.relu(raw)
 
 
-class TriPlaneNeuralGi(nn.Module):
-    """Jointly trains GPU Tri-Plane PRT textures (96 KB FP16) + NPU Conv1x1 TOD MLP (41.5 KB)."""
+class HybridUv2NeuralGi(nn.Module):
+    """UE5-aligned Hybrid GI:
+    - Primary Static Path: 3x RxR RGBA16F UV2 Lightmap Neural PRT (lm0/lm1/lm2, ZERO cross-talk!)
+    - Fallback Dynamic Path: 3x 64x64 RGBA16F Multi-Scale 3D Volumetric Tri-Plane Probe (tri_xy/xz/yz)
+    - Shared NPU Decoder: 32 -> 64 -> 64 -> 64 -> 3 Conv1x1 Residual MLP (42.8 KB ONNX)"""
 
-    def __init__(self, res: int = TRI_RES):
+    def __init__(self, lm_res: int, chart_id_map: torch.Tensor, visible_texel_map: torch.Tensor, tri_res: int = TRI_RES):
         super().__init__()
-        self.res = res
-        # Zero init so Tri-Planes start perfectly smooth and only grow where real GI/PRT variation exists
-        self.tri_xy = nn.Parameter(torch.zeros(1, 4, res, res))
-        self.tri_xz = nn.Parameter(torch.zeros(1, 4, res, res))
-        self.tri_yz = nn.Parameter(torch.zeros(1, 4, res, res))
+        self.lm_res = lm_res
+        self.tri_res = tri_res
+
+        # 3x RxR RGBA16F UV2 Lightmap Neural PRT planes (12 channels per texel!)
+        self.lm0 = nn.Parameter(torch.zeros(1, 4, lm_res, lm_res))
+        self.lm1 = nn.Parameter(torch.zeros(1, 4, lm_res, lm_res))
+        self.lm2 = nn.Parameter(torch.zeros(1, 4, lm_res, lm_res))
+
+        # Joint 3D Volumetric Tri-Plane Probe (multi-scale 8->16->32->64 for dynamic animated objects)
+        self.scales = (8, 16, 32, tri_res)
+        self.xy_pyr = nn.ParameterList([nn.Parameter(torch.zeros(1, 4, s, s)) for s in self.scales])
+        self.xz_pyr = nn.ParameterList([nn.Parameter(torch.zeros(1, 4, s, s)) for s in self.scales])
+        self.yz_pyr = nn.ParameterList([nn.Parameter(torch.zeros(1, 4, s, s)) for s in self.scales])
         self.decoder = NpuConvDecoder()
 
-    def encode_32(self, p: torch.Tensor, n: torch.Tensor, tod_feat: torch.Tensor,
-                  use_fp16_planes: bool = False) -> torch.Tensor:
-        """Exact mathematical match to shaders/gi_pack.comp (32 channels, align_corners=False)."""
+        # Precompute strictly intra-chart AND unburied adjacency masks so smoothness & denoise
+        # NEVER cross chart seams OR buried geometric intersections (slabs / plinths / columns)!
+        cid = chart_id_map
+        vis = visible_texel_map
+        self.register_buffer("chart_id_map", cid)
+        self.register_buffer("visible_texel_map", vis)
+        self.register_buffer("mask_dx", (vis[:, :-1] & vis[:, 1:] & (cid[:, :-1] == cid[:, 1:])).float()[None, None])
+        self.register_buffer("mask_dy", (vis[:-1, :] & vis[1:, :] & (cid[:-1, :] == cid[1:, :])).float()[None, None])
+        self.register_buffer("mask_lapx", (vis[:, :-2] & vis[:, 1:-1] & vis[:, 2:] & (cid[:, :-2] == cid[:, 1:-1]) & (cid[:, 1:-1] == cid[:, 2:])).float()[None, None])
+        self.register_buffer("mask_lapy", (vis[:-2, :] & vis[1:-1, :] & vis[2:, :] & (cid[:-2, :] == cid[1:-1, :]) & (cid[1:-1, :] == cid[2:, :])).float()[None, None])
+        self.lm_alpha = 1.0
+
+    def compose_tri_plane(self, pyr: nn.ParameterList) -> torch.Tensor:
+        out = F.interpolate(pyr[0], size=(self.tri_res, self.tri_res), mode="bilinear", align_corners=False)
+        out = out + F.interpolate(pyr[1], size=(self.tri_res, self.tri_res), mode="bilinear", align_corners=False)
+        out = out + F.interpolate(pyr[2], size=(self.tri_res, self.tri_res), mode="bilinear", align_corners=False)
+        out = out + pyr[3]
+        return out
+
+    def encode_uv2_32(self, p: torch.Tensor, n: torch.Tensor, uv2: torch.Tensor, tod_feat: torch.Tensor,
+                      use_fp16: bool = False) -> torch.Tensor:
         pi = math.pi
         s1 = torch.sin(pi * p)
         c1 = torch.cos(pi * p)
 
-        txy, txz, tyz = self.tri_xy, self.tri_xz, self.tri_yz
-        if use_fp16_planes:
-            txy = txy.half().float()
-            txz = txz.half().float()
-            tyz = tyz.half().float()
+        l0, l1, l2 = self.lm0, self.lm1, self.lm2
+        if use_fp16:
+            l0 = l0.clamp(-6.0, 6.0).half().float()
+            l1 = l1.clamp(-6.0, 6.0).half().float()
+            l2 = l2.clamp(-6.0, 6.0).half().float()
 
-        # grid_sample expects [1, 1, B, 2] with (u, v) in [-1, 1] -> matches Vulkan texture(p*0.5+0.5)
+        grid = (uv2 * 2.0 - 1.0).view(1, 1, -1, 2)
+        f0 = F.grid_sample(l0, grid, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0, :].T * self.lm_alpha
+        f1 = F.grid_sample(l1, grid, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0, :].T * self.lm_alpha
+        f2 = F.grid_sample(l2, grid, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0, :].T * self.lm_alpha
+        return torch.cat([p, n, s1, c1, f0, f1, f2, tod_feat], dim=-1)
+
+    def encode_probe_32(self, p: torch.Tensor, n: torch.Tensor, tod_feat: torch.Tensor,
+                        use_fp16: bool = False) -> torch.Tensor:
+        pi = math.pi
+        s1 = torch.sin(pi * p)
+        c1 = torch.cos(pi * p)
+
+        txy = self.compose_tri_plane(self.xy_pyr)
+        txz = self.compose_tri_plane(self.xz_pyr)
+        tyz = self.compose_tri_plane(self.yz_pyr)
+        if use_fp16:
+            txy = txy.clamp(-6.0, 6.0).half().float()
+            txz = txz.clamp(-6.0, 6.0).half().float()
+            tyz = tyz.clamp(-6.0, 6.0).half().float()
+
         g_xy = torch.stack([p[:, 0], p[:, 1]], dim=-1).view(1, 1, -1, 2)
         g_xz = torch.stack([p[:, 0], p[:, 2]], dim=-1).view(1, 1, -1, 2)
         g_yz = torch.stack([p[:, 1], p[:, 2]], dim=-1).view(1, 1, -1, 2)
@@ -660,37 +750,144 @@ class TriPlaneNeuralGi(nn.Module):
         f_xy = F.grid_sample(txy, g_xy, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0, :].T
         f_xz = F.grid_sample(txz, g_xz, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0, :].T
         f_yz = F.grid_sample(tyz, g_yz, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0, :].T
-
         return torch.cat([p, n, s1, c1, f_xy, f_xz, f_yz, tod_feat], dim=-1)
 
-    def forward(self, p: torch.Tensor, n: torch.Tensor, tod_feat: torch.Tensor,
-                use_fp16_planes: bool = False) -> torch.Tensor:
-        x = self.encode_32(p, n, tod_feat, use_fp16_planes=use_fp16_planes)
+    def forward_uv2(self, p: torch.Tensor, n: torch.Tensor, uv2: torch.Tensor, tod_feat: torch.Tensor,
+                    use_fp16: bool = False) -> torch.Tensor:
+        x = self.encode_uv2_32(p, n, uv2, tod_feat, use_fp16=use_fp16)
         return self.decoder(x[:, :, None, None]).squeeze(-1).squeeze(-1)
 
-    def tv_smoothness_loss(self) -> torch.Tensor:
-        """Combined first-order TV + second-order Laplacian smoothness prevents 64x64 MC texel grain!"""
-        loss = torch.tensor(0.0, device=self.tri_xy.device)
-        for tp in (self.tri_xy, self.tri_xz, self.tri_yz):
-            dx = (tp[:, :, :, 1:] - tp[:, :, :, :-1]).pow(2).mean()
-            dy = (tp[:, :, 1:, :] - tp[:, :, :-1, :]).pow(2).mean()
-            # 2nd-order Laplacian strongly suppresses pixel-to-pixel checkerboard speckle while preserving linear ramps!
-            lap_x = (tp[:, :, :, 2:] - 2.0 * tp[:, :, :, 1:-1] + tp[:, :, :, :-2]).pow(2).mean()
-            lap_y = (tp[:, :, 2:, :] - 2.0 * tp[:, :, 1:-1, :] + tp[:, :, :-2, :]).pow(2).mean()
-            loss = loss + dx + dy + 2.0 * (lap_x + lap_y)
+    def forward_probe(self, p: torch.Tensor, n: torch.Tensor, tod_feat: torch.Tensor,
+                      use_fp16: bool = False) -> torch.Tensor:
+        x = self.encode_probe_32(p, n, tod_feat, use_fp16=use_fp16)
+        return self.decoder(x[:, :, None, None]).squeeze(-1).squeeze(-1)
+
+    def uv2_chart_smoothness_loss(self) -> torch.Tensor:
+        """Strictly intra-chart surface-space TV + 2nd-order Laplacian (ZERO bleeding across chart seams!).
+        Scaled by active-texel / batch ratio so 256x256 Sponza gets the same per-texel smoothness as 128x128."""
+        loss = torch.tensor(0.0, device=self.lm0.device)
+        n_dx = self.mask_dx.sum().clamp(min=1.0)
+        n_dy = self.mask_dy.sum().clamp(min=1.0)
+        n_lx = self.mask_lapx.sum().clamp(min=1.0)
+        n_ly = self.mask_lapy.sum().clamp(min=1.0)
+        # Scale by (n_dx / 8192) so higher-res atlases don't get diluted smoothness gradients per texel!
+        res_scale = (n_dx / 8192.0).clamp(min=1.0)
+        for lm in (self.lm0, self.lm1, self.lm2):
+            dx = ((lm[:, :, :, 1:] - lm[:, :, :, :-1]).pow(2) * self.mask_dx).sum() / n_dx
+            dy = ((lm[:, :, 1:, :] - lm[:, :, :-1, :]).pow(2) * self.mask_dy).sum() / n_dy
+            lx = ((lm[:, :, :, 2:] - 2.0 * lm[:, :, :, 1:-1] + lm[:, :, :, :-2]).pow(2) * self.mask_lapx).sum() / n_lx
+            ly = ((lm[:, :, 2:, :] - 2.0 * lm[:, :, 1:-1, :] + lm[:, :, :-2, :]).pow(2) * self.mask_lapy).sum() / n_ly
+            loss = loss + res_scale * (0.65 * (dx + dy) + 2.40 * (lx + ly))
         return loss
 
+    @torch.no_grad()
+    def denoise_lightmap_intrachart(self, radius: int = 2, sigma: float = 1.15):
+        """UE GPU Lightmass-style 2D surface-space denoise strictly inside visible unburied regions of
+        each UV2 chart (stops cleanly at chart seams AND buried geometry intersections -> ZERO light leaks!)."""
+        cid = self.chart_id_map      # [R, R]
+        vis = self.visible_texel_map # [R, R]
+        R = self.lm_res
+        cid_pad = F.pad(cid[None, None].float(), (radius, radius, radius, radius), mode="constant", value=-2.0)[0, 0].long()
+        vis_pad = F.pad(vis[None, None].float(), (radius, radius, radius, radius), mode="constant", value=0.0)[0, 0] > 0.5
+
+        for param in (self.lm0, self.lm1, self.lm2):
+            src = param.data  # [1, 4, R, R]
+            src_pad = F.pad(src, (radius, radius, radius, radius), mode="replicate")
+            acc = torch.zeros_like(src)
+            wsum = torch.zeros((1, 1, R, R), device=src.device)
+            for dy in range(-radius, radius + 1):
+                for dx in range(-radius, radius + 1):
+                    gw = math.exp(-(dx * dx + dy * dy) / (2.0 * sigma * sigma))
+                    nbr_cid = cid_pad[radius + dy:radius + dy + R, radius + dx:radius + dx + R]
+                    nbr_vis = vis_pad[radius + dy:radius + dy + R, radius + dx:radius + dx + R]
+                    same = (nbr_cid == cid) & vis & nbr_vis
+                    w = same.float()[None, None] * gw
+                    nbr_val = src_pad[:, :, radius + dy:radius + dy + R, radius + dx:radius + dx + R]
+                    acc += nbr_val * w
+                    wsum += w
+            filtered = acc / wsum.clamp(min=1e-6)
+            param.data.copy_(torch.where((vis & (wsum[0, 0] > 1e-5))[None, None].expand_as(src), filtered, src))
+
+    def probe_regularization_loss(self) -> torch.Tensor:
+        loss = torch.tensor(0.0, device=self.lm0.device)
+        level_weights = ((0.03, 0.06, 0.0), (0.08, 0.16, 0.004), (0.20, 0.45, 0.025), (0.50, 1.20, 0.08))
+        for pyr in (self.xy_pyr, self.xz_pyr, self.yz_pyr):
+            for lvl, tp in enumerate(pyr):
+                w_tv, w_lap, w_e = level_weights[lvl]
+                dx = (tp[:, :, :, 1:] - tp[:, :, :, :-1]).pow(2).mean()
+                dy = (tp[:, :, 1:, :] - tp[:, :, :-1, :]).pow(2).mean()
+                lx = (tp[:, :, :, 2:] - 2.0 * tp[:, :, :, 1:-1] + tp[:, :, :, :-2]).pow(2).mean()
+                ly = (tp[:, :, 2:, :] - 2.0 * tp[:, :, 1:-1, :] + tp[:, :, :-2, :]).pow(2).mean()
+                loss = loss + w_tv * (dx + dy) + w_lap * (lx + ly) + w_e * tp.pow(2).mean()
+        return loss
+
+    @torch.no_grad()
+    def dilate_lightmap_gutters(self, lm: torch.Tensor, iters: int = 2) -> torch.Tensor:
+        """Two-stage clean dilation:
+        1) Fill buried intra-chart texels ONLY from adjacent visible texels of the SAME chart (prevents
+           black holes or cross-wall leaks under plinths/slabs during bilinear filtering);
+        2) Dilate chart borders 2 texels into outer empty gutters for FP16 UV2 edge safety."""
+        cid = self.chart_id_map
+        R = self.lm_res
+        cur = lm.detach().clone()  # [1, 4, R, R]
+        valid = self.visible_texel_map.float()[None, None]  # Start strictly from unburied visible texels!
+        cur = cur * valid
+
+        # Stage 1: Intra-chart fill of buried texels (4 iterations covers plinth/column footprints cleanly)
+        cid_pad = F.pad(cid[None, None].float(), (1, 1, 1, 1), mode="constant", value=-2.0)[0, 0].long()
+        in_chart = (cid >= 0)
+        for _ in range(4):
+            v_bool = valid[0, 0] > 0.5
+            need = in_chart & (~v_bool)
+            if not need.any():
+                break
+            src_pad = F.pad(cur, (1, 1, 1, 1), mode="replicate")
+            v_pad = F.pad(valid, (1, 1, 1, 1), mode="constant", value=0.0)[0, 0] > 0.5
+            acc = torch.zeros_like(cur)
+            wsum = torch.zeros((1, 1, R, R), device=cur.device)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nbr_cid = cid_pad[1 + dy:1 + dy + R, 1 + dx:1 + dx + R]
+                    nbr_v = v_pad[1 + dy:1 + dy + R, 1 + dx:1 + dx + R]
+                    ok = need & nbr_v & (nbr_cid == cid)
+                    w = ok.float()[None, None]
+                    acc += src_pad[:, :, 1 + dy:1 + dy + R, 1 + dx:1 + dx + R] * w
+                    wsum += w
+            fill_mask = (wsum > 0.5)
+            cur = torch.where(fill_mask.expand_as(cur), acc / wsum.clamp(min=1.0), cur)
+            valid = torch.where(fill_mask, torch.ones_like(valid), valid)
+
+        # Stage 2: Outer gutter border dilation (2 texels)
+        kernel = torch.ones((1, 1, 3, 3), device=cur.device)
+        for _ in range(iters):
+            w_sum = F.conv2d(valid, kernel, padding=1)
+            val_sum = F.conv2d(cur, kernel.expand(4, 1, 3, 3), padding=1, groups=4)
+            need = (valid < 0.5) & (w_sum > 0.5)
+            filled = val_sum / w_sum.clamp(min=1.0)
+            cur = torch.where(need.expand_as(cur), filled, cur)
+            valid = torch.where(need, torch.ones_like(valid), valid)
+        return cur
+
     def export_mnrw(self, path: str) -> int:
-        # Export FP16-rounded [H, W, 4] Tri-Planes followed by exact MLP weights matching gi_fallback_mlp.comp
+        txy = self.compose_tri_plane(self.xy_pyr)
+        txz = self.compose_tri_plane(self.xz_pyr)
+        tyz = self.compose_tri_plane(self.yz_pyr)
+
+        l0 = self.dilate_lightmap_gutters(self.lm0, iters=2)
+        l1 = self.dilate_lightmap_gutters(self.lm1, iters=2)
+        l2 = self.dilate_lightmap_gutters(self.lm2, iters=2)
+
         def pack_plane(tp: torch.Tensor) -> List[float]:
-            t16 = tp.detach().cpu().to(torch.float16).to(torch.float32)[0]  # [4, H, W]
-            return t16.permute(1, 2, 0).contiguous().view(-1).tolist()      # [H, W, 4] RGBA
+            t16 = tp.detach().clamp(-6.0, 6.0).cpu().to(torch.float16).to(torch.float32)[0]
+            return t16.permute(1, 2, 0).contiguous().view(-1).tolist()
 
         d = self.decoder
         tensors = [
-            ("tri_xy", pack_plane(self.tri_xy)),
-            ("tri_xz", pack_plane(self.tri_xz)),
-            ("tri_yz", pack_plane(self.tri_yz)),
+            ("tri_xy", pack_plane(txy)),
+            ("tri_xz", pack_plane(txz)),
+            ("tri_yz", pack_plane(tyz)),
             ("W1", d.c1.weight.detach().cpu().view(-1).tolist()),
             ("b1", d.c1.bias.detach().cpu().view(-1).tolist()),
             ("W2", d.c2.weight.detach().cpu().view(-1).tolist()),
@@ -699,6 +896,9 @@ class TriPlaneNeuralGi(nn.Module):
             ("b3", d.c3.bias.detach().cpu().view(-1).tolist()),
             ("W4", d.c4.weight.detach().cpu().view(-1).tolist()),
             ("b4", d.c4.bias.detach().cpu().view(-1).tolist()),
+            ("lm0", pack_plane(l0)),
+            ("lm1", pack_plane(l1)),
+            ("lm2", pack_plane(l2)),
         ]
         return save_mnrw(path, tensors)
 
@@ -708,16 +908,16 @@ def normalize_pos_and_normal(pos: torch.Tensor, normal: torch.Tensor,
                              half_extent: Tuple[float, float, float]) -> Tuple[torch.Tensor, torch.Tensor]:
     c = torch.tensor(center, dtype=torch.float32, device=pos.device)[None, :]
     inv_h = torch.tensor([1.0 / h for h in half_extent], dtype=torch.float32, device=pos.device)[None, :]
-    p = torch.clamp((pos - c) * inv_h, -1.0, 1.0)
-    n = F.normalize(normal, dim=-1)
-    return p, n
+    return ((pos - c) * inv_h).clamp(-1.0, 1.0), F.normalize(normal, dim=-1)
 
 
-def evaluate_quantization_metrics(model: TriPlaneNeuralGi, val_p: torch.Tensor, val_n: torch.Tensor,
+def evaluate_quantization_metrics(model: HybridUv2NeuralGi,
+                                  val_p: torch.Tensor, val_n: torch.Tensor, val_uv2: torch.Tensor,
                                   val_tod: torch.Tensor, val_y: torch.Tensor):
     model.eval()
     with torch.no_grad():
-        x32 = model.encode_32(val_p, val_n, val_tod, use_fp16_planes=True)  # Reflects actual GPU RGBA16F Tri-Planes!
+        # Primary UV2 Lightmap path
+        x32 = model.encode_uv2_32(val_p, val_n, val_uv2, val_tod, use_fp16=True)
         pred32 = model.decoder(x32[:, :, None, None]).squeeze(-1).squeeze(-1)
         mse32 = F.mse_loss(pred32, val_y).item()
         mae32 = F.l1_loss(pred32, val_y).item()
@@ -742,7 +942,13 @@ def evaluate_quantization_metrics(model: TriPlaneNeuralGi, val_p: torch.Tensor, 
         pred8 = d8(x32[:, :, None, None]).squeeze(-1).squeeze(-1)
         psnr8 = 10.0 * math.log10(1.0 / max(F.mse_loss(pred8, val_y).item(), 1e-8))
 
-    print(f"  [Eval] FP16-TriPlane + NPU TOD MLP: FP32 PSNR={psnr32:.2f} dB (MAE={mae32:.4f}) | FP16 PSNR={psnr16:.2f} dB | INT8-W PSNR={psnr8:.2f} dB")
+        # Joint 3D Volumetric Probe fallback path (for dynamic animated objects)
+        pred_probe = model.forward_probe(val_p, val_n, val_tod, use_fp16=True)
+        psnr_probe = 10.0 * math.log10(1.0 / max(F.mse_loss(pred_probe, val_y).item(), 1e-8))
+
+    print(f"  [Eval] UV2 Lightmap ({model.lm_res}x{model.lm_res} FP16) + NPU MLP: "
+          f"FP32 PSNR={psnr32:.2f} dB (MAE={mae32:.4f}) | FP16 PSNR={psnr16:.2f} dB | INT8-W PSNR={psnr8:.2f} dB")
+    print(f"  [Eval] Joint 3D Volumetric Probe (dynamic objects fallback): FP16 PSNR={psnr_probe:.2f} dB")
 
 
 def export_and_verify_onnx(decoder: NpuConvDecoder, onnx_path: str):
@@ -755,14 +961,10 @@ def export_and_verify_onnx(decoder: NpuConvDecoder, onnx_path: str):
 
     dummy = torch.randn(1, 32, 180, 320, dtype=torch.float32)
     torch.onnx.export(
-        dec_cpu,
-        dummy,
-        onnx_path,
-        input_names=["input"],
-        output_names=["output"],
+        dec_cpu, dummy, onnx_path,
+        input_names=["input"], output_names=["output"],
         dynamic_axes={"input": {2: "height", 3: "width"}, "output": {2: "height", 3: "width"}},
-        opset_version=17,
-        do_constant_folding=True,
+        opset_version=17, do_constant_folding=True,
     )
 
     test_in = np.random.randn(1, 32, 96, 168).astype(np.float32)
@@ -775,12 +977,7 @@ def export_and_verify_onnx(decoder: NpuConvDecoder, onnx_path: str):
 
 
 def sample_tod_conditions(pt: VectorizedPathTracer, n_pts: int, device: torch.device):
-    """Build per-sample (sun_dir, sun_rad, sky_rad, tod_feat[8]) covering full 5:00..20:00 TOD arc."""
     if pt.has_tod_sun:
-        # Stratified TOD sampling:
-        #   70% uniform continuous [5.0, 20.0]
-        #   15% anchored on default static hour 10.2 (+/- 0.25h) so TOD-Off stays razor-sharp
-        #   15% focused on rapid-transition Dawn [6.0, 7.2], Sunset [16.8, 18.0], and Night [19.0, 20.0]
         r = torch.rand(n_pts, device=device)
         hours = 5.0 + torch.rand(n_pts, device=device) * 15.0
         m_def = (r >= 0.70) & (r < 0.85)
@@ -791,10 +988,8 @@ def sample_tod_conditions(pt: VectorizedPathTracer, n_pts: int, device: torch.de
         hours[m_sunset] = 16.8 + torch.rand(int(m_sunset.sum().item()), device=device) * 1.2
         m_night = (r >= 0.95)
         hours[m_night] = 19.0 + torch.rand(int(m_night.sum().item()), device=device) * 1.0
-
         sun_dir, sun_rad, sky_rad = compute_tod_lighting_torch(hours)
     else:
-        # Indoor scene (Cornell Box): constant neutral conditioning channels
         sun_dir = torch.tensor([[0.0, 1.0, 0.0]], device=device).expand(n_pts, 3)
         sun_rad = torch.zeros((n_pts, 3), device=device)
         sky_rad = torch.tensor([pt.sky_miss], dtype=torch.float32, device=device).expand(n_pts, 3)
@@ -803,70 +998,127 @@ def sample_tod_conditions(pt: VectorizedPathTracer, n_pts: int, device: torch.de
     return sun_dir, sun_rad, sky_rad, tod_feat
 
 
-def train_scene(scene_name: str, out_dir: str, samples: int, spp: int, epochs: int, device: torch.device):
-    print(f"\n================ Training Hybrid Tri-Plane + NPU TOD GI: {scene_name} ================")
+def ensure_layout_json(scene_name: str, layout_dir: str, exe_path: str) -> str:
+    os.makedirs(layout_dir, exist_ok=True)
+    path = os.path.join(layout_dir, f"{scene_name}_layout.json")
+    if not os.path.exists(path):
+        print(f"  Exporting exact C++ UV2 Lightmap layout via {exe_path} ...")
+        subprocess.run(
+            [exe_path, "--headless", "--scene", scene_name, "--export-gi-layout", path],
+            check=True,
+        )
+    return path
+
+
+def train_scene(scene_name: str, out_dir: str, layout_dir: str, exe_path: str,
+                spp: int, epochs: int, pools: int, val_spp: int, device: torch.device):
+    print(f"\n================ Training Hybrid UV2 Lightmap PRT + 3D Probe GI: {scene_name} ================")
     t0 = time.time()
-    pt = VectorizedPathTracer(scene_name, device)
+    layout_path = ensure_layout_json(scene_name, layout_dir, exe_path)
+    pt = VectorizedPathTracer(scene_name, layout_path, device)
 
-    scene_samples = int(samples * 1.6) if pt.has_tod_sun else samples
-    scene_spp = max(256, int(spp * 0.75)) if pt.has_tod_sun else spp
-    print(f"  Sampling {scene_samples} points (buried-point rejection + {'full 5..20h TOD' if pt.has_tod_sun else 'indoor'}) "
-          f"& tracing {scene_spp} spp x 4 bounces on {device}...")
-    pos, nrm = pt.sample_scene_surfaces(scene_samples)
-    sun_dir, sun_rad, sky_rad, tod_feat = sample_tod_conditions(pt, pos.shape[0], device)
-    gt_gi = pt.trace_indirect_irradiance(pos, nrm, sun_dir, sun_rad, sky_rad, spp=scene_spp, max_bounces=4)
-    print(f"  Path traced {pos.shape[0]} clean exterior samples in {time.time() - t0:.2f}s "
-          f"(GI mean={gt_gi.mean(dim=0).tolist()}, max={gt_gi.max().item():.2f})")
+    # 1. Clean 2048-SPP stratified validation set (honest Lightmass-grade reference)
+    n_val_req = 10000 if pt.has_tod_sun else 8192
+    print(f"  Tracing clean validation set ({n_val_req} pts x {val_spp} stratified spp x 4 bounces)...")
+    v_pos, v_nrm, val_uv2 = pt.sample_uv2_charts(random_uniform_count=n_val_req, verbose=True)
+    v_sd, v_sr, v_sky, v_tod = sample_tod_conditions(pt, v_pos.shape[0], device)
+    val_y = pt.trace_indirect_irradiance(v_pos, v_nrm, v_sd, v_sr, v_sky, spp=val_spp, max_bounces=4)
+    val_p, val_n = normalize_pos_and_normal(v_pos, v_nrm, pt.aabb_center, pt.aabb_half)
+    print(f"  Clean val set ready in {time.time() - t0:.2f}s "
+          f"(GI mean={val_y.mean(dim=0).tolist()}, max={val_y.max().item():.2f})")
 
-    p_norm, n_norm = normalize_pos_and_normal(pos, nrm, pt.aabb_center, pt.aabb_half)
+    # 2. Texel-jittered Noise2Noise online pools covering 100% of every chart texel!
+    samples_per_texel = 4 if pt.has_tod_sun else 8
+    refresh_every = max(1, epochs // max(1, pools))
+    total_pools = (epochs + refresh_every - 1) // refresh_every
+    active_texels = int((pt.chart_id_map >= 0).sum().item())
+    print(f"  UV2 Noise2Noise schedule: {total_pools} fresh pools x {samples_per_texel}x jittered/texel "
+          f"(~{active_texels * samples_per_texel} pts/pool x {spp} stratified spp)")
 
-    perm = torch.randperm(p_norm.shape[0], device=device)
-    n_val = max(4096, int(p_norm.shape[0] * 0.08))
-    val_idx, tr_idx = perm[:n_val], perm[n_val:]
-
-    tr_p, tr_n, tr_tod, tr_y = p_norm[tr_idx], n_norm[tr_idx], tod_feat[tr_idx], gt_gi[tr_idx]
-    val_p, val_n, val_tod, val_y = p_norm[val_idx], n_norm[val_idx], tod_feat[val_idx], gt_gi[val_idx]
-
-    model = TriPlaneNeuralGi(res=TRI_RES).to(device)
+    model = HybridUv2NeuralGi(lm_res=pt.atlas_res, chart_id_map=pt.chart_id_map,
+                              visible_texel_map=pt.visible_texel_map, tri_res=TRI_RES).to(device)
+    probe_params = list(model.xy_pyr) + list(model.xz_pyr) + list(model.yz_pyr)
     opt = torch.optim.AdamW([
-        {"params": [model.tri_xy, model.tri_xz, model.tri_yz], "lr": 5.0e-3, "weight_decay": 4e-4},
+        {"params": [model.lm0, model.lm1, model.lm2], "lr": 6.0e-3, "weight_decay": 4e-4},
+        {"params": probe_params, "lr": 4.0e-3, "weight_decay": 4e-4},
         {"params": model.decoder.parameters(), "lr": 3.0e-3, "weight_decay": 1.5e-4},
     ])
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=6e-5)
 
     batch_size = 4096
     t_train = time.time()
-    tv_weight = 0.22 if scene_name == "cornell" else 0.08
+    uv2_smooth_w = 0.085 if scene_name == "cornell" else 0.16
+    probe_reg_w = 0.06
+    denoise_ep = int(epochs * 0.85)
+    tr_p = tr_n = tr_uv2 = tr_tod = tr_y = None
+    pool_idx = 0
+    trace_sec_total = 0.0
+
     for ep in range(1, epochs + 1):
+        if ep == denoise_ep:
+            # Intra-chart surface-space denoise (zero seam bleed!) followed by decoder + lightmap polish
+            model.denoise_lightmap_intrachart(radius=2, sigma=1.15)
+            print(f"  [Denoise] Applied intra-chart surface-space filter at epoch {ep}/{epochs} (zero seam bleed!)")
+        if tr_p is None or ((ep - 1) % refresh_every == 0):
+            pool_idx += 1
+            t_tr = time.time()
+            pos, nrm, tr_uv2 = pt.sample_uv2_charts(samples_per_texel=samples_per_texel, verbose=False)
+            sd, sr, sky, tr_tod = sample_tod_conditions(pt, pos.shape[0], device)
+            tr_y = pt.trace_indirect_irradiance(pos, nrm, sd, sr, sky, spp=spp, max_bounces=4)
+            tr_p, tr_n = normalize_pos_and_normal(pos, nrm, pt.aabb_center, pt.aabb_half)
+            trace_sec_total += (time.time() - t_tr)
+
+        # Gentle ramp of UV2 features over first 10% epochs so shared MLP learns global lighting first
+        prog = float(ep - 1) / float(max(1, epochs - 1))
+        model.lm_alpha = min(1.0, 0.25 + 0.75 * min(1.0, prog / 0.12))
+
         model.train()
         order = torch.randperm(tr_p.shape[0], device=device)
         loss_sum = 0.0
         steps = 0
         for i in range(0, tr_p.shape[0], batch_size):
             b = order[i:i + batch_size]
-            pred = model(tr_p[b], tr_n[b], tr_tod[b], use_fp16_planes=False)
-            yb = tr_y[b]
-            # Tighter dark-corridor relative denominator (+0.012) + gamma perceptual L1 suppresses dark color tint!
-            rel_denom = (pred.detach().clamp(min=0.0) ** 2 + 0.012)
-            rel_l2 = ((pred - yb) ** 2 / rel_denom).mean()
-            gamma_l1 = F.l1_loss(torch.sqrt(pred.clamp(min=0.0) + 1e-4), torch.sqrt(yb + 1e-4))
-            loss = rel_l2 + 0.45 * F.mse_loss(pred, yb) + 0.18 * gamma_l1 + tv_weight * model.tv_smoothness_loss()
+            pb, nb, uv2b, todb, yb = tr_p[b], tr_n[b], tr_uv2[b], tr_tod[b], tr_y[b]
+
+            # Primary Static Path: UV2 Lightmap Neural PRT (unbiased Noise2Noise weighted L2)
+            pred_uv2 = model.forward_uv2(pb, nb, uv2b, todb, use_fp16=False)
+            rel_denom = (pred_uv2.detach().clamp(min=0.0) ** 2 + 0.015)
+            loss_uv2 = ((pred_uv2 - yb) ** 2 / rel_denom).mean() + 0.55 * F.mse_loss(pred_uv2, yb)
+
+            # Joint Dynamic Fallback Path: 3D Volumetric Tri-Plane Probe (on 25% slice, shares decoder!)
+            k_sub = max(256, pb.shape[0] // 4)
+            pred_pr = model.forward_probe(pb[:k_sub], nb[:k_sub], todb[:k_sub], use_fp16=False)
+            rel_d_pr = (pred_pr.detach().clamp(min=0.0) ** 2 + 0.015)
+            loss_probe = ((pred_pr - yb[:k_sub]) ** 2 / rel_d_pr).mean() + 0.55 * F.mse_loss(pred_pr, yb[:k_sub])
+
+            loss = (
+                loss_uv2
+                + uv2_smooth_w * model.uv2_chart_smoothness_loss()
+                + 0.22 * loss_probe
+                + probe_reg_w * model.probe_regularization_loss()
+            )
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
-            loss_sum += loss.item()
+            loss_sum += loss_uv2.item()
             steps += 1
         sched.step()
-        if ep == 1 or ep % max(1, epochs // 5) == 0 or ep == epochs:
-            print(f"  Epoch {ep:3d}/{epochs} | train_loss={loss_sum / max(steps, 1):.5f}")
 
-    # Clamp Tri-Planes cleanly into safe FP16 range before export
-    with torch.no_grad():
-        for tp in (model.tri_xy, model.tri_xz, model.tri_yz):
-            tp.clamp_(-6.0, 6.0)
+        if ep == 1 or ep % max(1, epochs // 6) == 0 or ep == epochs:
+            model.eval()
+            with torch.no_grad():
+                vp = model.forward_uv2(val_p, val_n, val_uv2, v_tod, use_fp16=True)
+                v_psnr = 10.0 * math.log10(1.0 / max(F.mse_loss(vp, val_y).item(), 1e-8))
+                vpp = model.forward_probe(val_p, val_n, v_tod, use_fp16=True)
+                vp_psnr = 10.0 * math.log10(1.0 / max(F.mse_loss(vpp, val_y).item(), 1e-8))
+            print(f"  Epoch {ep:3d}/{epochs} (pool {pool_idx:2d}/{total_pools}) "
+                  f"| uv2_loss={loss_sum / max(steps, 1):.5f} | UV2_val_PSNR={v_psnr:.2f} dB | Probe_PSNR={vp_psnr:.2f} dB")
 
-    print(f"  Training complete in {time.time() - t_train:.2f}s")
-    evaluate_quantization_metrics(model, val_p, val_n, val_tod, val_y)
+    model.lm_alpha = 1.0
+    # Final gentle intra-chart micro-polish (sigma=0.75) removes any last-epoch SGD grain while preserving edges
+    model.denoise_lightmap_intrachart(radius=1, sigma=0.75)
+    print(f"  Training complete in {time.time() - t_train:.2f}s (online path tracing={trace_sec_total:.2f}s)")
+    evaluate_quantization_metrics(model, val_p, val_n, val_uv2, v_tod, val_y)
 
     os.makedirs(out_dir, exist_ok=True)
     mnrw_path = os.path.join(out_dir, f"default_{scene_name}_gi.mnrw")
@@ -878,12 +1130,15 @@ def train_scene(scene_name: str, out_dir: str, samples: int, spp: int, epochs: i
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train Hybrid GPU Tri-Plane + NPU Conv1x1 TOD Neural GI")
+    parser = argparse.ArgumentParser(description="Train Hybrid UV2 Lightmap Neural PRT + 3D Probe TOD GI")
     parser.add_argument("--scene", choices=["cornell", "sponza", "all"], default="all")
     parser.add_argument("--out-dir", default="assets/weights")
-    parser.add_argument("--samples", type=int, default=200000)
-    parser.add_argument("--spp", type=int, default=384)
-    parser.add_argument("--epochs", type=int, default=110)
+    parser.add_argument("--layout-dir", default="captures/uv2_layouts")
+    parser.add_argument("--exe", default="build/windows/Release/MobileNeuralRenderer.exe")
+    parser.add_argument("--spp", type=int, default=64, help="Stratified rays per sample in each Noise2Noise pool")
+    parser.add_argument("--pools", type=int, default=16, help="Number of independent online path-traced pools")
+    parser.add_argument("--val-spp", type=int, default=2048, help="Stratified SPP for clean validation ground truth")
+    parser.add_argument("--epochs", type=int, default=112)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -891,7 +1146,7 @@ def main():
 
     scenes = ["cornell", "sponza"] if args.scene == "all" else [args.scene]
     for sc in scenes:
-        train_scene(sc, args.out_dir, args.samples, args.spp, args.epochs, device)
+        train_scene(sc, args.out_dir, args.layout_dir, args.exe, args.spp, args.epochs, args.pools, args.val_spp, device)
 
 
 if __name__ == "__main__":

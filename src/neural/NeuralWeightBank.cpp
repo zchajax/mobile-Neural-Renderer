@@ -63,6 +63,49 @@ bool NeuralWeightBank::LoadRawMnrwFloats(const std::string& path, uint32_t expec
     return true;
 }
 
+bool NeuralWeightBank::LoadNamedMnrwTensors(const std::string& path,
+                                            std::unordered_map<std::string, std::vector<float>>& outTensors) {
+    outTensors.clear();
+    std::vector<uint8_t> bytes;
+    if (!FileSystem::ReadBinary(path, bytes)) return false;
+    if (bytes.size() < sizeof(MnrwHeader)) {
+        MNR_LOG_WARN("Invalid .mnrw file (too small): %s", path.c_str());
+        return false;
+    }
+
+    MnrwHeader hdr{};
+    std::memcpy(&hdr, bytes.data(), sizeof(MnrwHeader));
+    if (std::memcmp(hdr.magic, "MNRW", 4) != 0 || hdr.version != 1) {
+        MNR_LOG_WARN("Invalid .mnrw header/version in %s", path.c_str());
+        return false;
+    }
+
+    const size_t tableBytes = static_cast<size_t>(hdr.numTensors) * sizeof(MnrwTensorDesc);
+    const size_t payloadOffset = sizeof(MnrwHeader) + tableBytes;
+    if (bytes.size() < payloadOffset) {
+        MNR_LOG_WARN("Truncated .mnrw tensor table in %s", path.c_str());
+        return false;
+    }
+
+    const size_t totalPayloadFloats = (bytes.size() - payloadOffset) / sizeof(float);
+    for (uint32_t i = 0; i < hdr.numTensors; ++i) {
+        MnrwTensorDesc desc{};
+        std::memcpy(&desc, bytes.data() + sizeof(MnrwHeader) + i * sizeof(MnrwTensorDesc), sizeof(MnrwTensorDesc));
+        if (desc.dtype != 0) continue; // FP32 payload
+        if (static_cast<size_t>(desc.floatOffset) + static_cast<size_t>(desc.count) > totalPayloadFloats) {
+            MNR_LOG_WARN("Out-of-bounds tensor '%.*s' in %s", 32, desc.name, path.c_str());
+            return false;
+        }
+        char nameBuf[33]{};
+        std::memcpy(nameBuf, desc.name, 32);
+        std::vector<float> vals(desc.count);
+        std::memcpy(vals.data(), bytes.data() + payloadOffset + static_cast<size_t>(desc.floatOffset) * sizeof(float),
+                    static_cast<size_t>(desc.count) * sizeof(float));
+        outTensors.emplace(std::string(nameBuf), std::move(vals));
+    }
+    return !outTensors.empty();
+}
+
 bool NeuralWeightBank::LoadMnrwFloats(const std::string& path, uint32_t expectedFloats, std::vector<float>& outFloats) {
     return LoadRawMnrwFloats(path, expectedFloats, outFloats);
 }

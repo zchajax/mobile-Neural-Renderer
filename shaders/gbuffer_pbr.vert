@@ -5,6 +5,7 @@ layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUv;
 layout(location = 3) in vec4 inColor;
+layout(location = 4) in vec2 inUv2;
 
 struct ObjectData {
     mat4 model;
@@ -33,6 +34,7 @@ layout(location = 3) out vec4 outVertColor;
 layout(location = 4) out vec4 outCurrClipUnjittered;
 layout(location = 5) out vec4 outPrevClipUnjittered;
 layout(location = 6) flat out uint outObjectIndex;
+layout(location = 7) out vec2 outUv2;
 
 void main() {
     ObjectData obj = uObjects[uDraw.objectIndex];
@@ -46,6 +48,7 @@ void main() {
     outUv = inUv;
     outVertColor = inColor;
     outObjectIndex = uDraw.objectIndex;
+    outUv2 = inUv2;
 
     outCurrClipUnjittered = uFrame.viewProjUnjittered * worldPos;
     outPrevClipUnjittered = uFrame.prevViewProjUnjittered * prevWorldPos;

@@ -4,6 +4,7 @@
 #include "rhi/VulkanResources.h"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mnr {
@@ -51,8 +52,10 @@ public:
     const std::string& GetUpscalerSource() const { return mUpscalerSource; }
     const std::string& GetInlineMlpSource() const { return mInlineMlpSource; }
 
-    // Reusable static .mnrw binary float loader for any NeuralFeaturePass fallback weights
+    // Reusable static .mnrw binary float loaders for any NeuralFeaturePass
     static bool LoadRawMnrwFloats(const std::string& path, uint32_t expectedFloats, std::vector<float>& outFloats);
+    static bool LoadNamedMnrwTensors(const std::string& path,
+                                     std::unordered_map<std::string, std::vector<float>>& outTensors);
 
 private:
     bool LoadMnrwFloats(const std::string& path, uint32_t expectedFloats, std::vector<float>& outFloats);

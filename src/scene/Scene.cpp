@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <limits>
 
 namespace mnr {
@@ -18,7 +20,8 @@ namespace {
 
 constexpr float kPi = 3.14159265359f;
 
-void MakeBox(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float sx = 1.0f, float sy = 1.0f, float sz = 1.0f, float uvScale = 1.0f) {
+void MakeBox(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float sx = 1.0f, float sy = 1.0f, float sz = 1.0f,
+             float uvScale = 1.0f, const LightmapChartRect* faceUv2 = nullptr) {
     const glm::vec3 normals[6] = {
         { 0, 0, 1}, { 0, 0,-1}, { 1, 0, 0},
         {-1, 0, 0}, { 0, 1, 0}, { 0,-1, 0}
@@ -38,26 +41,40 @@ void MakeBox(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float sx = 1.0f
         glm::vec3 n = normals[f];
         glm::vec3 t = tangents[f];
         glm::vec3 b = bitangents[f];
+        const bool hasChart = (faceUv2 != nullptr && faceUv2[f].IsValid());
         const glm::vec2 corners[4] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
         for (int c = 0; c < 4; ++c) {
             glm::vec3 p = (n + t * corners[c].x + b * corners[c].y) * half;
-            glm::vec2 uv = (corners[c] * 0.5f + 0.5f) * uvScale;
-            v.push_back({p, n, uv, glm::vec4(1.0f)});
+            glm::vec2 localUv = corners[c] * 0.5f + 0.5f;
+            glm::vec2 uv = localUv * uvScale;
+            glm::vec2 uv2 = hasChart
+                                ? glm::vec2(faceUv2[f].u0 + localUv.x * (faceUv2[f].u1 - faceUv2[f].u0),
+                                            faceUv2[f].v0 + localUv.y * (faceUv2[f].v1 - faceUv2[f].v0))
+                                : glm::vec2(-1.0f, -1.0f);
+            v.push_back({p, n, uv, glm::vec4(1.0f), uv2});
         }
         idx.insert(idx.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
     }
 }
 
-void MakeSphere(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius = 0.5f, int rings = 28, int sectors = 40) {
+void MakeSphere(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius = 0.5f, int rings = 28, int sectors = 40,
+                const LightmapChartRect* chartUv2 = nullptr) {
+    const bool hasChart = (chartUv2 != nullptr && chartUv2->IsValid());
     for (int r = 0; r <= rings; ++r) {
-        float phi = kPi * static_cast<float>(r) / static_cast<float>(rings);
+        float lv = static_cast<float>(r) / static_cast<float>(rings);
+        float phi = kPi * lv;
         float y = std::cos(phi);
         float sinPhi = std::sin(phi);
         for (int s = 0; s <= sectors; ++s) {
-            float theta = 2.0f * kPi * static_cast<float>(s) / static_cast<float>(sectors);
+            float lu = static_cast<float>(s) / static_cast<float>(sectors);
+            float theta = 2.0f * kPi * lu;
             glm::vec3 n(sinPhi * std::cos(theta), y, sinPhi * std::sin(theta));
-            glm::vec2 uv(static_cast<float>(s) / sectors, static_cast<float>(r) / rings);
-            v.push_back({n * radius, n, uv, glm::vec4(1.0f)});
+            glm::vec2 uv(lu, lv);
+            glm::vec2 uv2 = hasChart
+                                ? glm::vec2(chartUv2->u0 + lu * (chartUv2->u1 - chartUv2->u0),
+                                            chartUv2->v0 + lv * (chartUv2->v1 - chartUv2->v0))
+                                : glm::vec2(-1.0f, -1.0f);
+            v.push_back({n * radius, n, uv, glm::vec4(1.0f), uv2});
         }
     }
     for (int r = 0; r < rings; ++r) {
@@ -83,7 +100,7 @@ void MakeTorus(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float R = 0.8
             glm::vec3 n(cw * cu, sw, cw * su);
             glm::vec3 p = center + n * r;
             glm::vec2 uv(static_cast<float>(i) / majorSeg * 4.0f, static_cast<float>(j) / minorSeg * 2.0f);
-            v.push_back({p, glm::normalize(n), uv, glm::vec4(1.0f)});
+            v.push_back({p, glm::normalize(n), uv, glm::vec4(1.0f), glm::vec2(-1.0f, -1.0f)});
         }
     }
     for (int i = 0; i < majorSeg; ++i) {
@@ -97,15 +114,24 @@ void MakeTorus(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float R = 0.8
     }
 }
 
-void MakeCylinder(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius = 0.4f, float height = 1.0f, int segs = 28) {
+void MakeCylinder(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius = 0.4f, float height = 1.0f, int segs = 28,
+                  const LightmapChartRect* chartUv2 = nullptr) {
+    const bool hasChart = (chartUv2 != nullptr && chartUv2->IsValid());
     float halfH = height * 0.5f;
     for (int i = 0; i <= segs; ++i) {
-        float a = 2.0f * kPi * static_cast<float>(i) / segs;
+        float lu = static_cast<float>(i) / static_cast<float>(segs);
+        float a = 2.0f * kPi * lu;
         float ca = std::cos(a), sa = std::sin(a);
         glm::vec3 n(ca, 0.0f, sa);
-        float u = static_cast<float>(i) / segs * 2.0f;
-        v.push_back({{ca * radius, -halfH, sa * radius}, n, {u, 0.0f}, glm::vec4(1.0f)});
-        v.push_back({{ca * radius,  halfH, sa * radius}, n, {u, 2.0f}, glm::vec4(1.0f)});
+        float u = lu * 2.0f;
+        glm::vec2 uv2Bot = hasChart
+                               ? glm::vec2(chartUv2->u0 + lu * (chartUv2->u1 - chartUv2->u0), chartUv2->v0)
+                               : glm::vec2(-1.0f, -1.0f);
+        glm::vec2 uv2Top = hasChart
+                               ? glm::vec2(chartUv2->u0 + lu * (chartUv2->u1 - chartUv2->u0), chartUv2->v1)
+                               : glm::vec2(-1.0f, -1.0f);
+        v.push_back({{ca * radius, -halfH, sa * radius}, n, {u, 0.0f}, glm::vec4(1.0f), uv2Bot});
+        v.push_back({{ca * radius,  halfH, sa * radius}, n, {u, 2.0f}, glm::vec4(1.0f), uv2Top});
     }
     for (int i = 0; i < segs; ++i) {
         uint32_t b = static_cast<uint32_t>(i * 2);
@@ -436,68 +462,103 @@ void Scene::BuildCornellBoxScene(VulkanContext& ctx) {
 
     std::vector<Vertex> v;
     std::vector<uint32_t> idx;
-    MakeBox(v, idx, 1.0f, 1.0f, 1.0f, 1.0f);
-    uint32_t boxMesh = UploadMesh(ctx, v, idx);
-
-    v.clear(); idx.clear();
     MakeSphere(v, idx, 0.5f, 32, 48);
-    uint32_t sphereMesh = UploadMesh(ctx, v, idx);
+    uint32_t dynSphereMesh = UploadMesh(ctx, v, idx);
 
     const float S = 5.4f; // Classic 5.4m Cornell Box interior
     const float H = 5.2f;
     const float T = 0.2f;
 
-    // Floor, Ceiling, Back Wall (matte Lambertian white)
-    auto addBox = [&](glm::vec3 pos, glm::vec3 scl, glm::vec3 rotDeg, PbrMaterial mat) {
-        SceneObject o{};
-        o.meshIndex = boxMesh;
-        o.basePos = pos;
-        o.scale = scl;
-        o.rotationEulerDeg = rotDeg;
-        o.material = mat;
-        mObjects.push_back(o);
-    };
-
     const PbrMaterial matteWhite{{0.84f, 0.83f, 0.80f, 1.0f}, 0.90f, 0.0f, 0.0f, 0};
     const PbrMaterial matteRed  {{0.78f, 0.14f, 0.12f, 1.0f}, 0.90f, 0.0f, 0.0f, 0};
     const PbrMaterial matteGreen{{0.14f, 0.65f, 0.22f, 1.0f}, 0.90f, 0.0f, 0.0f, 0};
     const PbrMaterial areaLight {{1.00f, 0.95f, 0.86f, 1.0f}, 0.50f, 0.0f, 4.5f, 0};
+    const PbrMaterial chromeMat {{0.95f, 0.96f, 0.98f, 1.0f}, 0.07f, 0.98f, 0.0f, 0};
 
-    addBox({0.0f, -T * 0.5f, 0.0f},         {S + T * 2, T, S + T}, {0, 0, 0}, matteWhite); // Floor
-    addBox({0.0f, H + T * 0.5f, 0.0f},      {S + T * 2, T, S + T}, {0, 0, 0}, matteWhite); // Ceiling
-    addBox({0.0f, H * 0.5f, -S * 0.5f},     {S + T * 2, H, T},     {0, 0, 0}, matteWhite); // Back wall
-    addBox({-S * 0.5f, H * 0.5f, 0.0f},     {T, H, S},             {0, 0, 0}, matteRed);   // Left red wall
-    addBox({ S * 0.5f, H * 0.5f, 0.0f},     {T, H, S},             {0, 0, 0}, matteGreen); // Right green wall
-    addBox({0.0f, H - 0.04f, -0.1f},        {1.7f, 0.08f, 1.5f},   {0, 0, 0}, areaLight);  // Ceiling area light
+    // 1. Register all static GI geometry & pack non-overlapping Lightmap UV2 Atlas (128x128)
+    struct StaticBoxDef {
+        glm::vec3 pos, scl, rotDeg;
+        PbrMaterial mat;
+        glm::vec3 giAlbedo, giEmissive;
+        bool isEmitter;
+        bool vis[6];
+    };
+    const StaticBoxDef staticBoxes[] = {
+        {{0.0f, -T * 0.5f, 0.0f},     {S + T * 2, T, S + T}, {0, 0, 0},     matteWhite, {0.84f, 0.83f, 0.80f}, {0,0,0}, false, {false, false, false, false, true,  false}}, // Floor (+Y)
+        {{0.0f, H + T * 0.5f, 0.0f},  {S + T * 2, T, S + T}, {0, 0, 0},     matteWhite, {0.84f, 0.83f, 0.80f}, {0,0,0}, false, {false, false, false, false, false, true }}, // Ceiling (-Y)
+        {{0.0f, H * 0.5f, -S * 0.5f}, {S + T * 2, H, T},     {0, 0, 0},     matteWhite, {0.84f, 0.83f, 0.80f}, {0,0,0}, false, {true,  false, false, false, false, false}}, // Back (+Z)
+        {{-S * 0.5f, H * 0.5f, 0.0f}, {T, H, S},             {0, 0, 0},     matteRed,   {0.78f, 0.14f, 0.12f}, {0,0,0}, false, {false, false, true,  false, false, false}}, // Left Red (+X)
+        {{ S * 0.5f, H * 0.5f, 0.0f}, {T, H, S},             {0, 0, 0},     matteGreen, {0.14f, 0.65f, 0.22f}, {0,0,0}, false, {false, false, false, true,  false, false}}, // Right Green (-X)
+        {{0.0f, H - 0.04f, -0.1f},    {1.7f, 0.08f, 1.5f},   {0, 0, 0},     areaLight,  {1.00f, 0.95f, 0.86f}, {22.0f, 20.8f, 18.6f}, true, {false, false, false, false, false, true }}, // Ceiling Light (-Y)
+        {{-0.95f, 1.65f, -0.85f},     {1.55f, 3.30f, 1.55f}, {0,  19.0f, 0},matteWhite, {0.84f, 0.83f, 0.80f}, {0,0,0}, false, {true,  true,  true,  true,  true,  false}}, // Tall Block
+        {{ 0.95f, 0.82f,  0.65f},     {1.55f, 1.64f, 1.55f}, {0, -21.0f, 0},matteWhite, {0.84f, 0.83f, 0.80f}, {0,0,0}, false, {true,  true,  true,  true,  true,  false}}, // Short Block
+    };
 
-    // Classic Cornell Box rotated Tall Block (back-left) & Short Block (front-right)
-    addBox({-0.95f, 1.65f, -0.85f}, {1.55f, 3.30f, 1.55f}, {0.0f,  19.0f, 0.0f}, matteWhite);
-    addBox({ 0.95f, 0.82f,  0.65f}, {1.55f, 1.64f, 1.55f}, {0.0f, -21.0f, 0.0f}, matteWhite);
-
-    // Chrome mirror sphere on Short Block (reflection & ray-traced denoising probe)
+    mGiPrimitives.clear();
+    for (const auto& b : staticBoxes) {
+        GiPrimitiveLayout gp{};
+        gp.kind = GiPrimitiveLayout::Kind::Obb;
+        gp.center = b.pos;
+        gp.scale = b.scl;
+        gp.yawDeg = b.rotDeg.y;
+        gp.albedo = b.giAlbedo;
+        gp.emissive = b.giEmissive;
+        gp.isEmitter = b.isEmitter;
+        for (int f = 0; f < 6; ++f) gp.visibleFaces[f] = b.vis[f];
+        mGiPrimitives.push_back(gp);
+    }
+    // Opaque metallic sphere on Short Block
     {
+        GiPrimitiveLayout gp{};
+        gp.kind = GiPrimitiveLayout::Kind::Sphere;
+        gp.center = {0.95f, 1.64f + 0.58f, 0.65f};
+        gp.radius = 0.58f;
+        gp.albedo = {0.75f, 0.76f, 0.78f};
+        mGiPrimitives.push_back(gp);
+    }
+
+    mLightmapAtlasRes = 128;
+    float tpm = LightmapAtlasPacker::Pack(mGiPrimitives, mLightmapAtlasRes, 2);
+
+    // 2. Upload UV2-baked static meshes
+    uint32_t primIdx = 0;
+    for (const auto& b : staticBoxes) {
+        v.clear(); idx.clear();
+        MakeBox(v, idx, 1.0f, 1.0f, 1.0f, 1.0f, mGiPrimitives[primIdx++].charts);
+        SceneObject o{};
+        o.meshIndex = UploadMesh(ctx, v, idx);
+        o.basePos = b.pos;
+        o.scale = b.scl;
+        o.rotationEulerDeg = b.rotDeg;
+        o.material = b.mat;
+        mObjects.push_back(o);
+    }
+    // Chrome mirror sphere on Short Block (UV2-baked!)
+    {
+        v.clear(); idx.clear();
+        MakeSphere(v, idx, 0.5f, 32, 48, &mGiPrimitives[primIdx++].charts[0]);
         SceneObject mirror{};
-        mirror.meshIndex = sphereMesh;
+        mirror.meshIndex = UploadMesh(ctx, v, idx);
         mirror.basePos = {0.95f, 1.64f + 0.58f, 0.65f};
         mirror.scale = glm::vec3(1.16f);
-        mirror.material = {{0.95f, 0.96f, 0.98f, 1.0f}, 0.07f, 0.98f, 0.0f, 0};
+        mirror.material = chromeMat;
         mObjects.push_back(mirror);
     }
 
-    // Translucent glass sphere on floor (classic Cornell refractive/translucency GI probe)
+    // Translucent glass sphere on floor (Forward TranslucentPass, no opaque GI bake!)
     {
         SceneObject glassSphere{};
-        glassSphere.meshIndex = sphereMesh;
+        glassSphere.meshIndex = dynSphereMesh;
         glassSphere.basePos = {-1.25f, 0.60f, 1.25f};
         glassSphere.scale = glm::vec3(1.2f);
         glassSphere.material = {{0.76f, 0.94f, 1.0f, 0.28f}, 0.06f, 0.0f, 0.0f, 0};
         mObjects.push_back(glassSphere);
     }
 
-    // Subtle floating GI dynamic probe orb
+    // Dynamic floating GI probe orb (uv2 = (-1,-1) -> automatic 3D Volumetric Probe fallback!)
     {
         SceneObject orb{};
-        orb.meshIndex = sphereMesh;
+        orb.meshIndex = dynSphereMesh;
         orb.basePos = {0.0f, 3.4f, 0.0f};
         orb.scale = glm::vec3(0.32f);
         orb.material = {{1.0f, 0.88f, 0.62f, 1.0f}, 0.25f, 0.1f, 2.2f, 0};
@@ -514,7 +575,8 @@ void Scene::BuildCornellBoxScene(VulkanContext& ctx) {
     mElapsedTime = 0.0f;
     UpdateTransforms(false);
     for (auto& o : mObjects) o.prevModel = o.model;
-    MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
+    MNR_LOG_INFO("Loaded scene preset: %s (%zu objects, UV2 Lightmap Atlas %ux%u @ %.1f texels/m)",
+                 mSceneName.c_str(), mObjects.size(), mLightmapAtlasRes, mLightmapAtlasRes, tpm);
 }
 
 void Scene::BuildSponzaAtriumScene(VulkanContext& ctx) {
@@ -526,19 +588,11 @@ void Scene::BuildSponzaAtriumScene(VulkanContext& ctx) {
     std::vector<Vertex> v;
     std::vector<uint32_t> idx;
     MakeBox(v, idx, 1.0f, 1.0f, 1.0f, 1.0f);
-    uint32_t boxMesh = UploadMesh(ctx, v, idx);
-
-    v.clear(); idx.clear();
-    MakeBox(v, idx, 18.0f, 0.25f, 11.0f, 6.0f);
-    uint32_t courtyardFloor = UploadMesh(ctx, v, idx);
-
-    v.clear(); idx.clear();
-    MakeCylinder(v, idx, 0.34f, 3.4f, 24);
-    uint32_t columnMesh = UploadMesh(ctx, v, idx);
+    uint32_t dynBoxMesh = UploadMesh(ctx, v, idx);
 
     v.clear(); idx.clear();
     MakeSphere(v, idx, 0.32f, 24, 32);
-    uint32_t sphereMesh = UploadMesh(ctx, v, idx);
+    uint32_t dynSphereMesh = UploadMesh(ctx, v, idx);
 
     v.clear(); idx.clear();
     MakeTorus(v, idx, 0.72f, 0.18f, 44, 20);
@@ -550,65 +604,198 @@ void Scene::BuildSponzaAtriumScene(VulkanContext& ctx) {
     const PbrMaterial bannerRed{{0.82f, 0.18f, 0.16f, 1.0f}, 0.82f, 0.0f, 0.0f, 5}; // Tex_WovenBanner
     const PbrMaterial bannerBlue{{0.18f, 0.34f, 0.76f, 1.0f}, 0.82f, 0.0f, 0.0f, 5};
     const PbrMaterial bannerGreen{{0.18f, 0.56f, 0.32f, 1.0f}, 0.82f, 0.0f, 0.0f, 5};
+    const PbrMaterial siemensMat{{1.0f, 1.0f, 1.0f, 1.0f}, 0.60f, 0.0f, 0.0f, 3};   // Tex_SiemensStar
     const PbrMaterial lanternMat{{1.0f, 0.82f, 0.42f, 1.0f}, 0.20f, 0.1f, 3.8f, 0};
 
-    auto addPart = [&](uint32_t mesh, glm::vec3 pos, glm::vec3 scl, PbrMaterial mat, glm::vec3 rot = {0, 0, 0}) {
-        SceneObject o{};
-        o.meshIndex = mesh;
-        o.basePos = pos;
-        o.scale = scl;
-        o.rotationEulerDeg = rot;
-        o.material = mat;
-        mObjects.push_back(o);
+    const glm::vec3 albLimestone{0.86f, 0.80f, 0.71f};
+    const glm::vec3 albDarkStone{0.64f, 0.59f, 0.52f};
+    const glm::vec3 albTrimStone{0.94f, 0.90f, 0.83f};
+    const glm::vec3 albBannerRed{0.82f, 0.22f, 0.18f};
+    const glm::vec3 albBannerBlue{0.20f, 0.36f, 0.76f};
+    const glm::vec3 albBannerGreen{0.20f, 0.58f, 0.34f};
+    const glm::vec3 albSiemens{0.58f, 0.58f, 0.58f};
+
+    struct StaticPartDef {
+        GiPrimitiveLayout::Kind kind;
+        glm::vec3 pos;
+        glm::vec3 meshDims; // Geometry baked dimensions
+        glm::vec3 objScale; // SceneObject scale
+        float uvScale;
+        float cylR, cylH;
+        PbrMaterial mat;
+        glm::vec3 giAlbedo;
+        bool vis[6];
+    };
+    std::vector<StaticPartDef> staticParts;
+    staticParts.reserve(100);
+
+    auto addStaticBox = [&](glm::vec3 pos, glm::vec3 scl, PbrMaterial mat, glm::vec3 giAlb,
+                            std::initializer_list<bool> visList = {true, true, true, true, true, true},
+                            glm::vec3 bakedDims = {1.0f, 1.0f, 1.0f}, float uvScale = 1.0f) {
+        StaticPartDef d{};
+        d.kind = GiPrimitiveLayout::Kind::Obb;
+        d.pos = pos;
+        d.meshDims = bakedDims;
+        d.objScale = scl;
+        d.uvScale = uvScale;
+        d.mat = mat;
+        d.giAlbedo = giAlb;
+        int i = 0;
+        for (bool b : visList) { if (i < 6) d.vis[i++] = b; }
+        staticParts.push_back(d);
+    };
+    auto addStaticCyl = [&](glm::vec3 pos, glm::vec3 scl, float baseR, float baseH, PbrMaterial mat, glm::vec3 giAlb) {
+        StaticPartDef d{};
+        d.kind = GiPrimitiveLayout::Kind::Cylinder;
+        d.pos = pos;
+        d.objScale = scl;
+        d.cylR = baseR;
+        d.cylH = baseH;
+        d.mat = mat;
+        d.giAlbedo = giAlb;
+        for (int i = 0; i < 6; ++i) d.vis[i] = (i == 0);
+        staticParts.push_back(d);
     };
 
-    // Courtyard stone floor
-    addPart(courtyardFloor, {0.0f, -0.125f, 0.0f}, {1.0f, 1.0f, 1.0f}, limestone);
+    // Courtyard stone floor (+Y only)
+    addStaticBox({0.0f, -0.125f, 0.0f}, {1.0f, 1.0f, 1.0f}, limestone, albLimestone,
+                 {false, false, false, false, true, false}, {18.0f, 0.25f, 11.0f}, 6.0f);
 
-    // Outer enclosure walls (East/West ends + recessed North/South corridor back walls)
-    addPart(boxMesh, { 9.0f, 4.2f,  0.0f}, {0.5f, 8.4f, 11.2f}, limestone); // Far east wall
-    addPart(boxMesh, {-9.0f, 4.2f,  0.0f}, {0.5f, 8.4f, 11.2f}, limestone); // Behind west wall
-    addPart(boxMesh, { 0.0f, 4.2f, -5.5f}, {18.2f, 8.4f, 0.4f}, darkStone); // North aisle back wall
-    addPart(boxMesh, { 0.0f, 4.2f,  5.5f}, {18.2f, 8.4f, 0.4f}, darkStone); // South aisle back wall
+    // Outer enclosure walls split cleanly at 2nd-floor gallery slab (slab spans y in [3.49, 3.91])
+    // and colonnade lines (z = ±3.05): 100% watertight & physically isolates 1F sunlit bounce from 2F shaded corridors!
+    // East wall (-X inner face): Center Nave (unbroken) + 4 Corridor End Panels (N/S x 1F/2F)
+    addStaticBox({ 9.0f, 4.20f,  0.00f}, {0.5f, 8.40f, 6.10f}, limestone, albLimestone, {false, false, false, true, false, false});
+    addStaticBox({ 9.0f, 1.75f, -4.325f},{0.5f, 3.50f, 2.55f}, limestone, albLimestone, {false, false, false, true, false, false});
+    addStaticBox({ 9.0f, 6.15f, -4.325f},{0.5f, 4.50f, 2.55f}, limestone, albLimestone, {false, false, false, true, false, false});
+    addStaticBox({ 9.0f, 1.75f,  4.325f},{0.5f, 3.50f, 2.55f}, limestone, albLimestone, {false, false, false, true, false, false});
+    addStaticBox({ 9.0f, 6.15f,  4.325f},{0.5f, 4.50f, 2.55f}, limestone, albLimestone, {false, false, false, true, false, false});
+
+    // West wall (+X inner face): Center Nave (unbroken) + 4 Corridor End Panels (N/S x 1F/2F)
+    addStaticBox({-9.0f, 4.20f,  0.00f}, {0.5f, 8.40f, 6.10f}, limestone, albLimestone, {false, false, true, false, false, false});
+    addStaticBox({-9.0f, 1.75f, -4.325f},{0.5f, 3.50f, 2.55f}, limestone, albLimestone, {false, false, true, false, false, false});
+    addStaticBox({-9.0f, 6.15f, -4.325f},{0.5f, 4.50f, 2.55f}, limestone, albLimestone, {false, false, true, false, false, false});
+    addStaticBox({-9.0f, 1.75f,  4.325f},{0.5f, 3.50f, 2.55f}, limestone, albLimestone, {false, false, true, false, false, false});
+    addStaticBox({-9.0f, 6.15f,  4.325f},{0.5f, 4.50f, 2.55f}, limestone, albLimestone, {false, false, true, false, false, false});
+
+    // North & South aisle back walls split cleanly at gallery slab (1F: 0..3.50, 2F: 3.90..8.40)
+    addStaticBox({ 0.0f, 1.75f, -5.5f}, {18.2f, 3.50f, 0.4f}, darkStone, albDarkStone, {true,  false, false, false, false, false}); // North 1F (+Z)
+    addStaticBox({ 0.0f, 6.15f, -5.5f}, {18.2f, 4.50f, 0.4f}, darkStone, albDarkStone, {true,  false, false, false, false, false}); // North 2F (+Z)
+    addStaticBox({ 0.0f, 1.75f,  5.5f}, {18.2f, 3.50f, 0.4f}, darkStone, albDarkStone, {false, true,  false, false, false, false}); // South 1F (-Z)
+    addStaticBox({ 0.0f, 6.15f,  5.5f}, {18.2f, 4.50f, 0.4f}, darkStone, albDarkStone, {false, true,  false, false, false, false}); // South 2F (-Z)
 
     // Two-story colonnade bays on North (z=-3.1) and South (z=+3.1)
     for (int side : {-1, 1}) {
         float colZ = side * 3.1f;
         float aisleZ = side * 4.3f;
 
-        // Second floor gallery slab & parapet railing + roof overhang (leaves central sky atrium open!)
-        addPart(boxMesh, {0.0f, 3.7f, aisleZ}, {17.6f, 0.42f, 2.5f}, limestone);
-        addPart(boxMesh, {0.0f, 4.35f, colZ},  {17.4f, 0.90f, 0.28f}, trimStone);
-        addPart(boxMesh, {0.0f, 7.65f, aisleZ},{17.8f, 0.55f, 2.8f}, darkStone);
+        // Second floor gallery slab, parapet railing, roof overhang
+        addStaticBox({0.0f, 3.7f, aisleZ}, {17.6f, 0.42f, 2.5f}, limestone, albLimestone, {true, true, false, false, true, true});
+        addStaticBox({0.0f, 4.35f, colZ},  {17.4f, 0.90f, 0.28f}, trimStone, albTrimStone, {true, true, false, false, true, false});
+        addStaticBox({0.0f, 7.65f, aisleZ},{17.8f, 0.55f, 2.8f}, darkStone, albDarkStone, {true, true, false, false, false, true});
 
-        // 6 ground columns + 6 upper columns + capitals + arch lintels
+        // 6 ground columns + 6 upper columns + capitals + arch lintels + banners
         for (int i = 0; i < 6; ++i) {
             float x = -6.5f + i * 2.6f;
-            // Ground column + plinth + capital
-            addPart(boxMesh,    {x, 0.22f, colZ}, {0.88f, 0.44f, 0.88f}, trimStone);
-            addPart(columnMesh, {x, 1.95f, colZ}, {1.0f, 1.0f, 1.0f},    limestone);
-            addPart(boxMesh,    {x, 3.55f, colZ}, {0.92f, 0.30f, 0.92f}, trimStone);
+            addStaticBox({x, 0.22f, colZ}, {0.88f, 0.44f, 0.88f}, trimStone, albTrimStone, {true, true, true, true, true, false});
+            addStaticCyl({x, 1.95f, colZ}, {1.0f, 1.0f, 1.0f}, 0.34f, 3.4f, limestone, albLimestone);
+            addStaticBox({x, 3.55f, colZ}, {0.92f, 0.30f, 0.92f}, trimStone, albTrimStone, {true, true, true, true, true, true});
 
-            // Upper story column + capital
-            addPart(columnMesh, {x, 5.85f, colZ}, {0.85f, 0.92f, 0.85f}, limestone);
-            addPart(boxMesh,    {x, 7.35f, colZ}, {0.86f, 0.28f, 0.86f}, trimStone);
+            addStaticCyl({x, 5.85f, colZ}, {0.85f, 0.92f, 0.85f}, 0.34f, 3.4f, limestone, albLimestone);
+            addStaticBox({x, 7.35f, colZ}, {0.86f, 0.28f, 0.86f}, trimStone, albTrimStone, {true, true, true, true, true, true});
 
-            // Hanging Sponza damask banners between bays
             if (i < 5) {
                 float bx = x + 1.3f;
                 const PbrMaterial& bMat = (i % 3 == 0) ? bannerRed : ((i % 3 == 1) ? bannerBlue : bannerGreen);
-                addPart(boxMesh, {bx, 2.45f, side * 2.88f}, {1.15f, 3.05f, 0.05f}, bMat);
-                // Arch spandrel header above bay
-                addPart(boxMesh, {bx, 3.45f, colZ}, {1.75f, 0.45f, 0.45f}, trimStone);
+                const glm::vec3& bAlb = (i % 3 == 0) ? albBannerRed : ((i % 3 == 1) ? albBannerBlue : albBannerGreen);
+                addStaticBox({bx, 2.45f, side * 2.88f}, {1.15f, 3.05f, 0.05f}, bMat, bAlb, {true, true, false, false, false, false});
+                addStaticBox({bx, 3.45f, colZ}, {1.75f, 0.45f, 0.45f}, trimStone, albTrimStone, {true, true, false, false, true, true});
             }
         }
     }
 
-    // End-wall classical arches / focal resolution shrine on East wall
-    addPart(boxMesh, {8.62f, 3.2f, 0.0f}, {0.16f, 3.4f, 3.4f}, {{1.0f, 1.0f, 1.0f, 1.0f}, 0.6f, 0.0f, 0.0f, 3}); // Siemens Star focal target
-    addPart(boxMesh, {6.8f,  0.45f, 0.0f}, {1.8f, 0.9f, 1.8f}, trimStone);
+    // End-wall Siemens Star resolution shrine + Pedestal on East wall
+    addStaticBox({8.62f, 3.2f, 0.0f}, {0.16f, 3.4f, 3.4f}, siemensMat, albSiemens, {true, true, false, true, true, true});
+    addStaticBox({6.8f,  0.45f, 0.0f}, {1.8f, 0.9f, 1.8f}, trimStone, albTrimStone, {true, true, true, true, true, false});
 
-    // Central animated gilded chandelier/astrolabe + corridor lantern lights
+    // 4 Corridor lantern pedestals (static UV2!)
+    for (int i = 0; i < 4; ++i) {
+        float lx = -4.0f + i * 2.8f;
+        float lz = (i % 2 == 0) ? -2.4f : 2.4f;
+        addStaticBox({lx, 0.65f, lz}, {0.42f, 1.3f, 0.42f}, darkStone, albDarkStone, {true, true, true, true, true, false});
+    }
+
+    // Pack all static Sponza charts into a clean non-overlapping 256x256 UV2 Lightmap Atlas!
+    mGiPrimitives.clear();
+    mGiPrimitives.reserve(staticParts.size() + 4);
+    for (const auto& d : staticParts) {
+        GiPrimitiveLayout gp{};
+        gp.kind = d.kind;
+        gp.center = d.pos;
+        gp.albedo = d.giAlbedo;
+        if (d.kind == GiPrimitiveLayout::Kind::Obb) {
+            gp.scale = d.meshDims * d.objScale;
+            for (int f = 0; f < 6; ++f) gp.visibleFaces[f] = d.vis[f];
+        } else {
+            gp.radius = d.cylR * d.objScale.x;
+            gp.height = d.cylH * d.objScale.y;
+            gp.visibleFaces[0] = true;
+            for (int f = 1; f < 6; ++f) gp.visibleFaces[f] = false;
+        }
+        mGiPrimitives.push_back(gp);
+    }
+
+    mLightmapAtlasRes = 256;
+    float tpm = LightmapAtlasPacker::Pack(mGiPrimitives, mLightmapAtlasRes, 2);
+
+    // Append 4 emissive lantern spheres to mGiPrimitives AFTER packing (emitters only, no UV2 needed)
+    for (int i = 0; i < 4; ++i) {
+        float lx = -4.0f + i * 2.8f;
+        float lz = (i % 2 == 0) ? -2.4f : 2.4f;
+        GiPrimitiveLayout lp{};
+        lp.kind = GiPrimitiveLayout::Kind::Sphere;
+        lp.center = {lx, 1.55f, lz};
+        lp.radius = 0.21f;
+        lp.albedo = {1.0f, 0.82f, 0.42f};
+        lp.emissive = {2.6f, 1.4f, 0.55f};
+        lp.isEmitter = true;
+        for (int f = 0; f < 6; ++f) lp.visibleFaces[f] = false;
+        mGiPrimitives.push_back(lp);
+    }
+
+    // Upload UV2-baked static meshes
+    for (size_t i = 0; i < staticParts.size(); ++i) {
+        const auto& d = staticParts[i];
+        v.clear(); idx.clear();
+        if (d.kind == GiPrimitiveLayout::Kind::Obb) {
+            MakeBox(v, idx, d.meshDims.x, d.meshDims.y, d.meshDims.z, d.uvScale, mGiPrimitives[i].charts);
+        } else {
+            MakeCylinder(v, idx, d.cylR, d.cylH, 24, &mGiPrimitives[i].charts[0]);
+        }
+        SceneObject o{};
+        o.meshIndex = UploadMesh(ctx, v, idx);
+        o.basePos = d.pos;
+        o.scale = d.objScale;
+        o.material = d.mat;
+        mObjects.push_back(o);
+    }
+
+    auto addDynPart = [&](uint32_t mesh, glm::vec3 pos, glm::vec3 scl, PbrMaterial mat) {
+        SceneObject o{};
+        o.meshIndex = mesh;
+        o.basePos = pos;
+        o.scale = scl;
+        o.material = mat;
+        mObjects.push_back(o);
+    };
+
+    // 4 Emissive corridor lantern bulbs
+    for (int i = 0; i < 4; ++i) {
+        float lx = -4.0f + i * 2.8f;
+        float lz = (i % 2 == 0) ? -2.4f : 2.4f;
+        addDynPart(dynSphereMesh, {lx, 1.55f, lz}, {0.65f, 0.65f, 0.65f}, lanternMat);
+    }
+
+    // Central animated gilded chandelier/astrolabe (dynamic -> automatic 3D Volumetric Probe fallback!)
     {
         SceneObject astrolabe{};
         astrolabe.meshIndex = torusMesh;
@@ -619,21 +806,14 @@ void Scene::BuildSponzaAtriumScene(VulkanContext& ctx) {
         mObjects.push_back(astrolabe);
     }
 
-    for (int i = 0; i < 4; ++i) {
-        float lx = -4.0f + i * 2.8f;
-        float lz = (i % 2 == 0) ? -2.4f : 2.4f;
-        addPart(boxMesh,    {lx, 0.65f, lz}, {0.42f, 1.3f, 0.42f}, darkStone);
-        addPart(sphereMesh, {lx, 1.55f, lz}, {0.65f, 0.65f, 0.65f}, lanternMat);
-    }
+    // Translucent stained-glass arch partitions across two nave bays
+    addDynPart(dynBoxMesh, { 4.2f, 2.0f, -1.75f}, {0.06f, 3.2f, 2.2f}, {{0.95f, 0.58f, 0.22f, 0.30f}, 0.10f, 0.0f, 0.12f, 0});
+    addDynPart(dynBoxMesh, { 4.2f, 2.0f,  1.75f}, {0.06f, 3.2f, 2.2f}, {{0.24f, 0.72f, 0.96f, 0.30f}, 0.10f, 0.0f, 0.12f, 0});
 
-    // Translucent stained-glass arch partitions across two nave bays (tests Sponza translucency + depth layering)
-    addPart(boxMesh, { 4.2f, 2.0f, -1.75f}, {0.06f, 3.2f, 2.2f}, {{0.95f, 0.58f, 0.22f, 0.30f}, 0.10f, 0.0f, 0.12f, 0});
-    addPart(boxMesh, { 4.2f, 2.0f,  1.75f}, {0.06f, 3.2f, 2.2f}, {{0.24f, 0.72f, 0.96f, 0.30f}, 0.10f, 0.0f, 0.12f, 0});
-
-    // Gliding motion-vector lantern orb down the nave
+    // Gliding motion-vector lantern orb down the nave (dynamic -> 3D Volumetric Probe fallback!)
     {
         SceneObject orb{};
-        orb.meshIndex = sphereMesh;
+        orb.meshIndex = dynSphereMesh;
         orb.basePos = {0.0f, 1.75f, 0.0f};
         orb.scale = glm::vec3(0.85f);
         orb.material = {{0.25f, 0.85f, 1.0f, 1.0f}, 0.15f, 0.2f, 1.8f, 0};
@@ -650,7 +830,8 @@ void Scene::BuildSponzaAtriumScene(VulkanContext& ctx) {
     mElapsedTime = 0.0f;
     UpdateTransforms(false);
     for (auto& o : mObjects) o.prevModel = o.model;
-    MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
+    MNR_LOG_INFO("Loaded scene preset: %s (%zu objects, UV2 Lightmap Atlas %ux%u @ %.1f texels/m)",
+                 mSceneName.c_str(), mObjects.size(), mLightmapAtlasRes, mLightmapAtlasRes, tpm);
 }
 
 void Scene::BuildMaterialGalleryScene(VulkanContext& ctx) {
@@ -827,10 +1008,12 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
             const cgltf_accessor* posAcc = nullptr;
             const cgltf_accessor* normAcc = nullptr;
             const cgltf_accessor* uvAcc = nullptr;
+            const cgltf_accessor* uv2Acc = nullptr;
             for (size_t a = 0; a < prim.attributes_count; ++a) {
                 if (prim.attributes[a].type == cgltf_attribute_type_position) posAcc = prim.attributes[a].data;
                 else if (prim.attributes[a].type == cgltf_attribute_type_normal) normAcc = prim.attributes[a].data;
                 else if (prim.attributes[a].type == cgltf_attribute_type_texcoord && prim.attributes[a].index == 0) uvAcc = prim.attributes[a].data;
+                else if (prim.attributes[a].type == cgltf_attribute_type_texcoord && prim.attributes[a].index == 1) uv2Acc = prim.attributes[a].data;
             }
             if (!posAcc) continue;
 
@@ -854,6 +1037,13 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
                     float uv[2] = {0, 0};
                     cgltf_accessor_read_float(uvAcc, k, uv, 2);
                     verts[k].uv = {uv[0], uv[1]};
+                }
+                if (uv2Acc) {
+                    float uv2[2] = {-1.0f, -1.0f};
+                    cgltf_accessor_read_float(uv2Acc, k, uv2, 2);
+                    verts[k].uv2 = {uv2[0], uv2[1]};
+                } else {
+                    verts[k].uv2 = {-1.0f, -1.0f};
                 }
                 verts[k].color = glm::vec4(1.0f);
             }
@@ -950,6 +1140,50 @@ void Scene::SetDeterministicTime(float timeSec) {
     UpdateTransforms(true);
 }
 
+bool Scene::ExportGiLayoutJson(const std::string& jsonPath) const {
+    if (mGiPrimitives.empty() || mLightmapAtlasRes == 0) {
+        MNR_LOG_WARN("ExportGiLayoutJson: scene '%s' has no UV2 Lightmap layout.", mSceneName.c_str());
+        return false;
+    }
+    std::ofstream f(jsonPath, std::ios::out | std::ios::trunc);
+    if (!f.is_open()) {
+        MNR_LOG_ERROR("ExportGiLayoutJson: failed to open '%s'", jsonPath.c_str());
+        return false;
+    }
+    f << "{\n";
+    f << "  \"scene\": \"" << mSceneName << "\",\n";
+    f << "  \"atlas_res\": " << mLightmapAtlasRes << ",\n";
+    f << "  \"primitives\": [\n";
+    for (size_t i = 0; i < mGiPrimitives.size(); ++i) {
+        const auto& p = mGiPrimitives[i];
+        const char* kindStr = (p.kind == GiPrimitiveLayout::Kind::Obb)
+                                  ? "obb"
+                                  : (p.kind == GiPrimitiveLayout::Kind::Cylinder ? "cylinder" : "sphere");
+        f << "    {\"kind\": \"" << kindStr << "\""
+          << ", \"center\": [" << p.center.x << ", " << p.center.y << ", " << p.center.z << "]"
+          << ", \"scale\": [" << p.scale.x << ", " << p.scale.y << ", " << p.scale.z << "]"
+          << ", \"yaw_deg\": " << p.yawDeg
+          << ", \"radius\": " << p.radius
+          << ", \"height\": " << p.height
+          << ", \"albedo\": [" << p.albedo.x << ", " << p.albedo.y << ", " << p.albedo.z << "]"
+          << ", \"emissive\": [" << p.emissive.x << ", " << p.emissive.y << ", " << p.emissive.z << "]"
+          << ", \"is_emitter\": " << (p.isEmitter ? "true" : "false")
+          << ", \"charts\": [";
+        int nCharts = (p.kind == GiPrimitiveLayout::Kind::Obb) ? 6 : 1;
+        for (int c = 0; c < nCharts; ++c) {
+            const auto& r = p.charts[c];
+            if (c > 0) f << ", ";
+            f << "[" << r.px0 << ", " << r.py0 << ", " << r.pw << ", " << r.ph << ", "
+              << r.u0 << ", " << r.v0 << ", " << r.u1 << ", " << r.v1 << "]";
+        }
+        f << "]}" << (i + 1 < mGiPrimitives.size() ? "," : "") << "\n";
+    }
+    f << "  ]\n}\n";
+    MNR_LOG_INFO("Exported exact UV2 GI layout (%zu primitives, %ux%u atlas) to %s",
+                 mGiPrimitives.size(), mLightmapAtlasRes, mLightmapAtlasRes, jsonPath.c_str());
+    return true;
+}
+
 void Scene::Destroy(VulkanContext& ctx) {
     for (auto& m : mMeshes) {
         rhi::DestroyBuffer(ctx, m.vertexBuffer);
@@ -961,6 +1195,8 @@ void Scene::Destroy(VulkanContext& ctx) {
     }
     mTextures.clear();
     mObjects.clear();
+    mGiPrimitives.clear();
+    mLightmapAtlasRes = 0;
 }
 
 } // namespace mnr
