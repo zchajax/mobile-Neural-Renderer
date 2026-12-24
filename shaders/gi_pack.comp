@@ -1,10 +1,11 @@
 #version 450
 
-// Step 1 of NeuralFeaturePass (GPU Pack with Hardware-Bilinear Tri-Plane Encoding):
-// Reconstructs WorldPos from Reversed-Z Depth + invViewProj, samples 3 tiny 64x64 RGBA16F
-// Tri-Plane feature textures (96 KB total, cached in mobile GPU texture units!), and packs
-// 24 NPU-friendly channels into NCHW [1, 24, giH, giW].
-// Keeping Tri-Plane lookup on GPU guarantees the NPU graph stays 100% pure Conv1x1 + ReLU + Add!
+// Step 1 of NeuralFeaturePass (GPU Pack with Hardware-Bilinear Tri-Plane + Dynamic TOD Conditioning):
+// Reconstructs WorldPos from Reversed-Z Depth + invViewProj, samples 3 compact 64x64 RGBA16F
+// Tri-Plane PRT spatial feature textures (96 KB total, cached in mobile GPU texture units!), and packs
+// 32 NPU-aligned channels into NCHW [1, 32, giH, giW]:
+//   ch  0..23 : pos(3) + normal(3) + sin(pi*p)(3) + cos(pi*p)(3) + triXY(4) + triXZ(4) + triYZ(4)
+//   ch 24..31 : sunDir(3) + sunRadiance/3.5(3) + skyRad.r(1) + skyRad.b(1)  [Dynamic TOD!]
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -14,6 +15,8 @@ layout(set = 0, binding = 0) uniform GiParamsUBO {
     vec4 sceneCenter;         // xyz = AABB center, w = giIntensity
     vec4 sceneInvHalfExtent;  // xyz = 1 / AABB halfExtent, w = isAsyncMode
     vec4 gridAndRenderSize;   // xy = giGridSize, zw = renderExtent
+    vec4 todSunDirSkyR;       // xyz = sunDir, w = skyRadiance.r
+    vec4 todSunRadSkyB;       // xyz = sunRadiance / 3.5, w = skyRadiance.b
 } uGi;
 
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
@@ -23,7 +26,7 @@ layout(std430, set = 0, binding = 3) writeonly buffer InputTensorSSBO {
     float uInTensor[]; // NCHW: index = (c * giH + y) * giW + x
 };
 
-// Local spatial feature Tri-Planes (64x64 RGBA16F each, hardware bilinear CLAMP_TO_EDGE)
+// Local spatial PRT feature Tri-Planes (64x64 RGBA16F each, hardware bilinear CLAMP_TO_EDGE)
 layout(set = 0, binding = 4) uniform sampler2D uTriXY;
 layout(set = 0, binding = 5) uniform sampler2D uTriXZ;
 layout(set = 0, binding = 6) uniform sampler2D uTriYZ;
@@ -44,7 +47,7 @@ void main() {
     float depth = texture(uDepth, uv).r;
 
     if (depth <= 1e-5) {
-        for (uint c = 0; c < 24; ++c) {
+        for (uint c = 0; c < 32; ++c) {
             uInTensor[c * stride + pixIdx] = 0.0;
         }
         return;
@@ -91,4 +94,13 @@ void main() {
     uInTensor[21 * stride + pixIdx] = fYZ.y;
     uInTensor[22 * stride + pixIdx] = fYZ.z;
     uInTensor[23 * stride + pixIdx] = fYZ.w;
+    // Dynamic TOD relighting conditioning (8 channels -> 32 total NPU-aligned)
+    uInTensor[24 * stride + pixIdx] = uGi.todSunDirSkyR.x;
+    uInTensor[25 * stride + pixIdx] = uGi.todSunDirSkyR.y;
+    uInTensor[26 * stride + pixIdx] = uGi.todSunDirSkyR.z;
+    uInTensor[27 * stride + pixIdx] = uGi.todSunRadSkyB.x;
+    uInTensor[28 * stride + pixIdx] = uGi.todSunRadSkyB.y;
+    uInTensor[29 * stride + pixIdx] = uGi.todSunRadSkyB.z;
+    uInTensor[30 * stride + pixIdx] = uGi.todSunDirSkyR.w;
+    uInTensor[31 * stride + pixIdx] = uGi.todSunRadSkyB.w;
 }

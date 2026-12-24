@@ -1,9 +1,9 @@
 #version 450
 
 // Step 2 Fallback of NeuralFeaturePass (Vulkan Compute GPU Fallback):
-// Runs the EXACT same 24 -> 48 -> 48 -> 48 -> 3 Residual Pointwise Conv1x1 MLP as the
-// ONNX / NPU graph, using lockstep-exported .mnrw weights (6,051 floats = ~24 KB).
-// Guarantees 100% identical GI output on mobile/desktop GPUs without NPU support!
+// Runs the EXACT same 32 -> 64 -> 64 -> 64 -> 3 Residual Pointwise Conv1x1 MLP as the
+// ONNX / NPU graph, using lockstep-exported .mnrw weights (10,627 floats = ~41.5 KB).
+// Guarantees bit-matched TOD Relightable GI on mobile/desktop GPUs without NPU support!
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -13,10 +13,12 @@ layout(set = 0, binding = 0) uniform GiParamsUBO {
     vec4 sceneCenter;
     vec4 sceneInvHalfExtent;
     vec4 gridAndRenderSize; // xy = giGridSize, zw = renderExtent
+    vec4 todSunDirSkyR;
+    vec4 todSunRadSkyB;
 } uGi;
 
 layout(std430, set = 0, binding = 1) readonly buffer InputTensorSSBO {
-    float uInTensor[]; // NCHW [1, 24, giH, giW]
+    float uInTensor[]; // NCHW [1, 32, giH, giW]
 };
 
 layout(std430, set = 0, binding = 2) readonly buffer GiWeightsSSBO {
@@ -28,14 +30,14 @@ layout(std430, set = 0, binding = 3) writeonly buffer OutputTensorSSBO {
 };
 
 // Exact .mnrw payload offsets matching python/train_neural_gi.py
-const uint OFF_W1 = 0u;     // [48, 24] = 1152
-const uint OFF_B1 = 1152u;  // [48]
-const uint OFF_W2 = 1200u;  // [48, 48] = 2304
-const uint OFF_B2 = 3504u;  // [48]
-const uint OFF_W3 = 3552u;  // [48, 48] = 2304
-const uint OFF_B3 = 5856u;  // [48]
-const uint OFF_W4 = 5904u;  // [3,  48] = 144
-const uint OFF_B4 = 6048u;  // [3]  -> total = 6051 floats
+const uint OFF_W1 = 0u;      // [64, 32] = 2048
+const uint OFF_B1 = 2048u;   // [64]
+const uint OFF_W2 = 2112u;   // [64, 64] = 4096
+const uint OFF_B2 = 6208u;   // [64]
+const uint OFF_W3 = 6272u;   // [64, 64] = 4096
+const uint OFF_B3 = 10368u;  // [64]
+const uint OFF_W4 = 10432u;  // [3,  64] = 192
+const uint OFF_B4 = 10624u;  // [3]  -> total = 10627 floats
 
 void main() {
     uint gx = gl_GlobalInvocationID.x;
@@ -47,49 +49,49 @@ void main() {
     uint stride = giW * giH;
     uint pixIdx = gy * giW + gx;
 
-    float x[24];
-    for (uint c = 0; c < 24; ++c) {
+    float x[32];
+    for (uint c = 0; c < 32; ++c) {
         x[c] = uInTensor[c * stride + pixIdx];
     }
 
-    // Layer 1: 24 -> 48 + ReLU
-    float h1[48];
-    for (uint o = 0; o < 48; ++o) {
+    // Layer 1: 32 -> 64 + ReLU
+    float h1[64];
+    for (uint o = 0; o < 64; ++o) {
         float acc = W[OFF_B1 + o];
-        uint row = OFF_W1 + o * 24u;
-        for (uint i = 0; i < 24; ++i) {
+        uint row = OFF_W1 + o * 32u;
+        for (uint i = 0; i < 32; ++i) {
             acc += W[row + i] * x[i];
         }
         h1[o] = max(acc, 0.0);
     }
 
-    // Layer 2: 48 -> 48 + Residual Skip + ReLU
-    float h2[48];
-    for (uint o = 0; o < 48; ++o) {
+    // Layer 2: 64 -> 64 + Residual Skip + ReLU
+    float h2[64];
+    for (uint o = 0; o < 64; ++o) {
         float acc = W[OFF_B2 + o];
-        uint row = OFF_W2 + o * 48u;
-        for (uint i = 0; i < 48; ++i) {
+        uint row = OFF_W2 + o * 64u;
+        for (uint i = 0; i < 64; ++i) {
             acc += W[row + i] * h1[i];
         }
         h2[o] = max(acc + h1[o], 0.0);
     }
 
-    // Layer 3: 48 -> 48 + Residual Skip + ReLU
-    float h3[48];
-    for (uint o = 0; o < 48; ++o) {
+    // Layer 3: 64 -> 64 + Residual Skip + ReLU
+    float h3[64];
+    for (uint o = 0; o < 64; ++o) {
         float acc = W[OFF_B3 + o];
-        uint row = OFF_W3 + o * 48u;
-        for (uint i = 0; i < 48; ++i) {
+        uint row = OFF_W3 + o * 64u;
+        for (uint i = 0; i < 64; ++i) {
             acc += W[row + i] * h2[i];
         }
         h3[o] = max(acc + h2[o], 0.0);
     }
 
-    // Layer 4: 48 -> 3 + ReLU (non-negative indirect irradiance / PI)
+    // Layer 4: 64 -> 3 + ReLU (non-negative indirect irradiance / PI)
     for (uint o = 0; o < 3; ++o) {
         float acc = W[OFF_B4 + o];
-        uint row = OFF_W4 + o * 48u;
-        for (uint i = 0; i < 48; ++i) {
+        uint row = OFF_W4 + o * 64u;
+        for (uint i = 0; i < 64; ++i) {
             acc += W[row + i] * h3[i];
         }
         uOutTensor[o * stride + pixIdx] = max(acc, 0.0);

@@ -297,15 +297,15 @@ void NeuralGiPass::OnFeatureModelReloaded(VulkanContext& ctx, const NeuralModelP
 void NeuralGiPass::UploadFallbackBootstrapWeights(VulkanContext& ctx, ScenePreset preset) {
     // Clean safety fallback if trained weights aren't generated yet: encodes mild directional bounce in W1/W4
     std::vector<float> w(kWeightFloats, 0.0f);
-    const uint32_t OFF_B1 = 1152u;
-    const uint32_t OFF_W4 = 5904u;
-    const uint32_t OFF_B4 = 6048u;
+    const uint32_t OFF_B1 = 2048u;
+    const uint32_t OFF_W4 = 10432u;
+    const uint32_t OFF_B4 = 10624u;
     if (preset == ScenePreset::CornellBox_GI) {
-        // h0 = max(-N.x + 0.3, 0) -> facing left red wall gets warm red bounce; h1 = max(+N.x + 0.3, 0) -> green bounce
-        w[0 * 24 + 3] = -1.0f; w[OFF_B1 + 0] = 0.25f;
-        w[1 * 24 + 3] =  1.0f; w[OFF_B1 + 1] = 0.25f;
-        w[OFF_W4 + 0 * 48 + 0] = 0.22f; w[OFF_W4 + 1 * 48 + 0] = 0.04f; w[OFF_W4 + 2 * 48 + 0] = 0.03f;
-        w[OFF_W4 + 0 * 48 + 1] = 0.03f; w[OFF_W4 + 1 * 48 + 1] = 0.18f; w[OFF_W4 + 2 * 48 + 1] = 0.05f;
+        // h0 = max(-N.x + 0.25, 0) -> red bounce; h1 = max(+N.x + 0.25, 0) -> green bounce
+        w[0 * 32 + 3] = -1.0f; w[OFF_B1 + 0] = 0.25f;
+        w[1 * 32 + 3] =  1.0f; w[OFF_B1 + 1] = 0.25f;
+        w[OFF_W4 + 0 * 64 + 0] = 0.22f; w[OFF_W4 + 1 * 64 + 0] = 0.04f; w[OFF_W4 + 2 * 64 + 0] = 0.03f;
+        w[OFF_W4 + 0 * 64 + 1] = 0.03f; w[OFF_W4 + 1 * 64 + 1] = 0.18f; w[OFF_W4 + 2 * 64 + 1] = 0.05f;
         w[OFF_B4 + 0] = 0.08f; w[OFF_B4 + 1] = 0.08f; w[OFF_B4 + 2] = 0.08f;
     } else {
         w[OFF_B4 + 0] = 0.16f; w[OFF_B4 + 1] = 0.14f; w[OFF_B4 + 2] = 0.12f;
@@ -328,6 +328,13 @@ void NeuralGiPass::RecordGpuPack(FrameContext& fc, uint32_t slotIdx, const Neura
     ubo.gridAndRenderSize = glm::vec4(
         static_cast<float>(gridExtent.width), static_cast<float>(gridExtent.height),
         static_cast<float>(fc.targets->renderExtent.width), static_cast<float>(fc.targets->renderExtent.height));
+    if (preset == ScenePreset::SponzaAtrium_MultiLight) {
+        ubo.todSunDirSkyR = glm::vec4(fc.targets->lightDir, fc.targets->skyRadiance.r);
+        ubo.todSunRadSkyB = glm::vec4(fc.targets->sunRadiance / 3.5f, fc.targets->skyRadiance.b);
+    } else {
+        ubo.todSunDirSkyR = glm::vec4(0.0f, 1.0f, 0.0f, 0.035f);
+        ubo.todSunRadSkyB = glm::vec4(0.0f, 0.0f, 0.0f, 0.065f);
+    }
     rhi::UpdateBuffer(*fc.ctx, mParamsUbos[slotIdx], &ubo, sizeof(ubo));
 
     vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPackPipeline);
@@ -363,6 +370,13 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
     ubo.gridAndRenderSize = glm::vec4(
         static_cast<float>(gridExtent.width), static_cast<float>(gridExtent.height),
         static_cast<float>(targets.renderExtent.width), static_cast<float>(targets.renderExtent.height));
+    if (preset == ScenePreset::SponzaAtrium_MultiLight) {
+        ubo.todSunDirSkyR = glm::vec4(targets.lightDir, targets.skyRadiance.r);
+        ubo.todSunRadSkyB = glm::vec4(targets.sunRadiance / 3.5f, targets.skyRadiance.b);
+    } else {
+        ubo.todSunDirSkyR = glm::vec4(0.0f, 1.0f, 0.0f, 0.035f);
+        ubo.todSunRadSkyB = glm::vec4(0.0f, 0.0f, 0.0f, 0.065f);
+    }
     rhi::UpdateBuffer(*fc.ctx, mApplyUbos[slotIdx], &ubo, sizeof(ubo));
 
     // Transition SceneColor (RW) and IndirectGi (W) -> GENERAL for compute fusion

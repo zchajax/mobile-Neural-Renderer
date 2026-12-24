@@ -11,13 +11,13 @@ namespace mnr {
 // ONNX Runtime / QNN / NeuroPilot / CoreML selection, and GPU fallback are cleanly encapsulated.
 class NeuralGiPass final : public NeuralFeaturePass {
 public:
-    static constexpr uint32_t kInputChannels = 24;
+    static constexpr uint32_t kInputChannels = 32;  // 24 spatial/Tri-Plane + 8 dynamic TOD sun/sky channels (NPU 32-ch aligned!)
     static constexpr uint32_t kOutputChannels = 3;
     static constexpr uint32_t kTriPlaneRes = 64;
     static constexpr uint32_t kSinglePlaneFloats = kTriPlaneRes * kTriPlaneRes * 4; // 16,384 floats
     static constexpr uint32_t kTriPlaneFloats = 3 * kSinglePlaneFloats;             // 49,152 floats (96 KB FP16)
-    static constexpr uint32_t kWeightFloats = 6051;                                 // 24->48->48->48->3 Residual Conv1x1 MLP (~24 KB)
-    static constexpr uint32_t kTotalMnrwFloats = kTriPlaneFloats + kWeightFloats;   // 55,203 floats
+    static constexpr uint32_t kWeightFloats = 10627;                                // 32->64->64->64->3 Residual Conv1x1 MLP (~41.5 KB)
+    static constexpr uint32_t kTotalMnrwFloats = kTriPlaneFloats + kWeightFloats;   // 59,779 floats
 
     const char* GetName() const override { return "NeuralGiPass (NPU/Fallback GI)"; }
     glm::vec4 GetDebugColor() const override { return {0.95f, 0.68f, 0.15f, 1.0f}; }
@@ -54,6 +54,8 @@ private:
         glm::vec4 sceneCenter;        // xyz = AABB center, w = giIntensity
         glm::vec4 sceneInvHalfExtent; // xyz = 1 / AABB halfExtent, w = isAsync
         glm::vec4 gridAndRenderSize;  // xy = giGrid, zw = renderExtent
+        glm::vec4 todSunDirSkyR;      // xyz = sunDir, w = skyRadiance.r
+        glm::vec4 todSunRadSkyB;      // xyz = sunRadiance / 3.5, w = skyRadiance.b
     };
 
     void UpdateStaticImageDescriptors(VulkanContext& ctx, const RenderTargets& targets);
