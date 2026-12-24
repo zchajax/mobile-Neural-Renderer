@@ -359,6 +359,13 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         ImGui::TreePop();
                     }
 
+                    ImGui::Checkbox("Mobile GTAO (Contact AO)", &settings.enableGtao);
+                    if (settings.enableGtao && ImGui::TreeNode("GTAO Settings")) {
+                        ImGui::SliderFloat("AO Radius (m)", &settings.gtaoRadius, 0.15f, 1.80f, "%.2f");
+                        ImGui::SliderFloat("AO Intensity", &settings.gtaoIntensity, 0.25f, 2.50f, "%.2f");
+                        ImGui::TreePop();
+                    }
+
                     ImGui::Checkbox("Translucency (Forward Glass)", &settings.enableTranslucency);
 
                     if (settings.neuralMode == NeuralMode::TemporalUpscale) {
@@ -436,6 +443,13 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                                 t.giStats.gridWidth, t.giStats.gridHeight);
                                 } else {
                                     ImGui::Text("GPU Fallback Grid %ux%u", t.giStats.gridWidth, t.giStats.gridHeight);
+                                }
+                                if (t.giHasUv2Lightmap && t.giLightmapRes > 0) {
+                                    ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.85f, 1.0f),
+                                                       "Spatial: UV2 Lightmap %ux%u + 3D Probe",
+                                                       t.giLightmapRes, t.giLightmapRes);
+                                } else {
+                                    ImGui::TextDisabled("Spatial: 3D Tri-Plane 64x64");
                                 }
                                 if (!t.giStats.fallbackReason.empty()) {
                                     ImGui::TextDisabled("%s", t.giStats.fallbackReason.c_str());
@@ -523,10 +537,11 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         "G-Buffer: Motion Vectors",
                         "G-Buffer: Reversed-Z Depth",
                         "Error Heatmap (|Resolved - Base|)",
-                        "Indirect GI Only (Neural GI)"
+                        "Indirect GI Only (Neural GI)",
+                        "Ambient Occlusion (Mobile GTAO)"
                     };
                     int dView = static_cast<int>(settings.debugView);
-                    if (ImGui::Combo("View Mode", &dView, debugViews, 10)) {
+                    if (ImGui::Combo("View Mode", &dView, debugViews, 11)) {
                         settings.debugView = static_cast<DebugViewMode>(dView);
                     }
                     if (settings.debugView == DebugViewMode::SplitCompare) {

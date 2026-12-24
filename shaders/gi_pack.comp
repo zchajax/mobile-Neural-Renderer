@@ -1,10 +1,10 @@
 #version 450
 
-// Step 1 of NeuralFeaturePass (GPU Pack with Hardware-Bilinear Tri-Plane + Dynamic TOD Conditioning):
-// Reconstructs WorldPos from Reversed-Z Depth + invViewProj, samples 3 compact 64x64 RGBA16F
-// Tri-Plane PRT spatial feature textures (96 KB total, cached in mobile GPU texture units!), and packs
-// 32 NPU-aligned channels into NCHW [1, 32, giH, giW]:
-//   ch  0..23 : pos(3) + normal(3) + sin(pi*p)(3) + cos(pi*p)(3) + triXY(4) + triXZ(4) + triYZ(4)
+// Step 1 of NeuralFeaturePass (Hybrid UV2 Lightmap + 3D Probe Pack with Dynamic TOD Conditioning):
+// Reconstructs WorldPos from Reversed-Z Depth + invViewProj, samples static 2D UV2 Lightmap Neural PRT
+// (uLm0/1/2, zero cross-talk) or falls back to 3D Volumetric Tri-Plane Probe (uTriXY/XZ/YZ) for dynamic
+// animated objects (uv2 < 0), and packs 32 NPU-aligned channels into NCHW [1, 32, giH, giW]:
+//   ch  0..23 : pos(3) + normal(3) + sin(pi*p)(3) + cos(pi*p)(3) + feat0(4) + feat1(4) + feat2(4)
 //   ch 24..31 : sunDir(3) + sunRadiance/3.5(3) + skyRad.r(1) + skyRad.b(1)  [Dynamic TOD!]
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -17,6 +17,7 @@ layout(set = 0, binding = 0) uniform GiParamsUBO {
     vec4 gridAndRenderSize;   // xy = giGridSize, zw = renderExtent
     vec4 todSunDirSkyR;       // xyz = sunDir, w = skyRadiance.r
     vec4 todSunRadSkyB;       // xyz = sunRadiance / 3.5, w = skyRadiance.b
+    vec4 uv2Params;           // x = hasUv2Lightmap (1.0/0.0), y = lmRes, zw = unused
 } uGi;
 
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
@@ -26,10 +27,16 @@ layout(std430, set = 0, binding = 3) writeonly buffer InputTensorSSBO {
     float uInTensor[]; // NCHW: index = (c * giH + y) * giW + x
 };
 
-// Local spatial PRT feature Tri-Planes (64x64 RGBA16F each, hardware bilinear CLAMP_TO_EDGE)
+// 3D Volumetric Tri-Plane Probe (fallback for dynamic animated objects without static UV2)
 layout(set = 0, binding = 4) uniform sampler2D uTriXY;
 layout(set = 0, binding = 5) uniform sampler2D uTriXZ;
 layout(set = 0, binding = 6) uniform sampler2D uTriYZ;
+
+// G-Buffer Motion+UV2 (nearest sampled!) + 3x 2D Lightmap UV2 Neural PRT Feature Textures (zero cross-talk!)
+layout(set = 0, binding = 7) uniform sampler2D uMotionUv2;
+layout(set = 0, binding = 8) uniform sampler2D uLm0;
+layout(set = 0, binding = 9) uniform sampler2D uLm1;
+layout(set = 0, binding = 10) uniform sampler2D uLm2;
 
 const float PI = 3.14159265359;
 
@@ -65,10 +72,19 @@ void main() {
     vec3 s1 = sin(PI * p);
     vec3 c1 = cos(PI * p);
 
-    // Exact texel-center match with PyTorch grid_sample(align_corners=False, padding_mode='border')
-    vec4 fXY = texture(uTriXY, p.xy * 0.5 + 0.5);
-    vec4 fXZ = texture(uTriXZ, p.xz * 0.5 + 0.5);
-    vec4 fYZ = texture(uTriYZ, p.yz * 0.5 + 0.5);
+    // Static architecture uses zero-cross-talk Lightmap UV2 Neural PRT (uLm0/1/2);
+    // dynamic animated objects (uv2 < 0) seamlessly fall back to 3D Volumetric Tri-Plane Probe!
+    vec2 uv2 = texture(uMotionUv2, uv).zw;
+    vec4 fXY, fXZ, fYZ;
+    if (uGi.uv2Params.x > 0.5 && uv2.x >= 0.0 && uv2.y >= 0.0) {
+        fXY = texture(uLm0, uv2);
+        fXZ = texture(uLm1, uv2);
+        fYZ = texture(uLm2, uv2);
+    } else {
+        fXY = texture(uTriXY, p.xy * 0.5 + 0.5);
+        fXZ = texture(uTriXZ, p.xz * 0.5 + 0.5);
+        fYZ = texture(uTriYZ, p.yz * 0.5 + 0.5);
+    }
 
     uInTensor[ 0 * stride + pixIdx] = p.x;
     uInTensor[ 1 * stride + pixIdx] = p.y;

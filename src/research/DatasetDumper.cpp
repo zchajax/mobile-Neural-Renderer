@@ -148,13 +148,13 @@ bool DatasetDumper::DumpFrameBundle(VulkanContext& ctx, RenderTargets& targets,
         stbi_write_png(FileSystem::JoinPath(dir, "normal.png").c_str(), rw, rh, 3, nrmPng.data(), rw * 3);
     }
 
-    // 4. Motion Vectors (.pfm RGB with z=0)
-    if (rhi::ReadbackImageRaw(ctx, targets.motionVectors, 4, raw)) {
+    // 4. Motion Vectors (.pfm RGB with z=0; motionVectors RT packs xy=motion, zw=Lightmap UV2 in RGBA16F)
+    if (rhi::ReadbackImageRaw(ctx, targets.motionVectors, 8, raw)) {
         const uint16_t* h = reinterpret_cast<const uint16_t*>(raw.data());
         std::vector<float> mvRgb(static_cast<size_t>(rw) * rh * 3, 0.0f);
         for (size_t i = 0; i < static_cast<size_t>(rw) * rh; ++i) {
-            mvRgb[i * 3 + 0] = HalfToFloat(h[i * 2 + 0]);
-            mvRgb[i * 3 + 1] = HalfToFloat(h[i * 2 + 1]);
+            mvRgb[i * 3 + 0] = HalfToFloat(h[i * 4 + 0]);
+            mvRgb[i * 3 + 1] = HalfToFloat(h[i * 4 + 1]);
         }
         WritePfm(FileSystem::JoinPath(dir, "motion.pfm"), rw, rh, 3, mvRgb.data());
     }

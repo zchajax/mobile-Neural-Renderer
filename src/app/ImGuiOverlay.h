@@ -34,6 +34,8 @@ struct UiTelemetry {
     VirtualJoystickVisual joystick;
     NeuralFeatureStats giStats;
     bool giSceneSupported = false;
+    bool giHasUv2Lightmap = false;
+    uint32_t giLightmapRes = 0;
     std::vector<RuntimeProbeEntry> runtimeProbes;
 };
 

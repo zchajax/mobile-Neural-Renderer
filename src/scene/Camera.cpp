@@ -184,6 +184,7 @@ void Camera::PrepareFrame(uint64_t frameNumber, VkExtent2D renderExtent, bool en
         mJitterUv = {0.0f, 0.0f};
     }
 
+    mProjJittered = projJittered;
     mViewProjJittered = projJittered * mView;
 }
 

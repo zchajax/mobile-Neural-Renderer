@@ -319,7 +319,7 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
     clears[0].color = {{targets.skyClearColor.r, targets.skyClearColor.g, targets.skyClearColor.b, 1.0f}};
     clears[1].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
     clears[2].color = {{0.0f, 1.0f, 0.0f, 1.0f}};
-    clears[3].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    clears[3].color = {{0.0f, 0.0f, -1.0f, -1.0f}}; // xy = motion(0,0), zw = invalid UV2 (-1,-1) for sky
     clears[4].depthStencil = {0.0f, 0}; // Reversed-Z far = 0.0
 
     VkRenderPassBeginInfo rpbi{};

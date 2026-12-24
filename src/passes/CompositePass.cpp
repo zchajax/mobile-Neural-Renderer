@@ -51,8 +51,8 @@ void CompositePass::CreateRenderPass(VulkanContext& ctx, VkFormat outputFormat, 
 void CompositePass::Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) {
     CreateRenderPass(ctx, outputFormat, ctx.IsHeadless());
 
-    VkDescriptorSetLayoutBinding bindings[8]{};
-    for (int i = 0; i < 8; ++i) {
+    VkDescriptorSetLayoutBinding bindings[9]{};
+    for (int i = 0; i < 9; ++i) {
         bindings[i].binding = static_cast<uint32_t>(i);
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[i].descriptorCount = 1;
@@ -61,11 +61,11 @@ void CompositePass::Initialize(VulkanContext& ctx, const RenderTargets& targets,
 
     VkDescriptorSetLayoutCreateInfo dsl{};
     dsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dsl.bindingCount = 8;
+    dsl.bindingCount = 9;
     dsl.pBindings = bindings;
     MNR_VK_CHECK(vkCreateDescriptorSetLayout(ctx.GetDevice(), &dsl, nullptr, &mDescLayout));
 
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 24};
+    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 27};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.maxSets = 3;
@@ -109,7 +109,7 @@ void CompositePass::UpdateDescriptors(VulkanContext& ctx, const RenderTargets& t
     };
 
     for (int s = 0; s < 3; ++s) {
-        VkDescriptorImageInfo imgs[8] = {
+        VkDescriptorImageInfo imgs[9] = {
             {targets.linearSampler, targets.sceneColor.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {targets.linearSampler, neuralViews[s], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {targets.linearSampler, targets.albedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -117,11 +117,12 @@ void CompositePass::UpdateDescriptors(VulkanContext& ctx, const RenderTargets& t
             {targets.nearestSampler, targets.motionVectors.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {targets.nearestSampler, targets.depth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {targets.linearSampler, targets.bloomPing.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            {targets.linearSampler, targets.indirectGi.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+            {targets.linearSampler, targets.indirectGi.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {targets.linearSampler, targets.aoBuffer.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
         };
 
-        VkWriteDescriptorSet writes[8]{};
-        for (int i = 0; i < 8; ++i) {
+        VkWriteDescriptorSet writes[9]{};
+        for (int i = 0; i < 9; ++i) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = mDescSets[s];
             writes[i].dstBinding = static_cast<uint32_t>(i);
@@ -129,7 +130,7 @@ void CompositePass::UpdateDescriptors(VulkanContext& ctx, const RenderTargets& t
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[i].pImageInfo = &imgs[i];
         }
-        vkUpdateDescriptorSets(ctx.GetDevice(), 8, writes, 0, nullptr);
+        vkUpdateDescriptorSets(ctx.GetDevice(), 9, writes, 0, nullptr);
     }
 }
 

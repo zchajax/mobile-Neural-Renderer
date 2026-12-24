@@ -50,4 +50,12 @@ vec3 HeatColor(float v) {
     return mix(c2, c3, (v - 0.66) / 0.34);
 }
 
+// Jimenez SIGGRAPH 2016 physically-based Multi-Bounce AO (preserves colorful indirect bounce in corners)
+vec3 MultiBounceAO(float visibility, vec3 albedo) {
+    vec3 a =  2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c =  2.7552 * albedo + 0.6903;
+    return max(vec3(visibility), ((visibility * a + b) * visibility + c) * visibility);
+}
+
 #endif

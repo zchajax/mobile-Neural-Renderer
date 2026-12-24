@@ -70,13 +70,14 @@ void PrintHelp() {
         "  --tod-hour <5.0..20.0>                  Enable TOD at exact solar hour (e.g. 6.4, 12.0, 17.4, 19.5)\n"
         "  --tod-auto                              Enable automatic Time-Of-Day progression\n"
         "  --mode <off|upscale|mlp>Neural pass mode (default upscale)\n"
-        "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error|gi>\n"
+        "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error|gi|ao>\n"
         "  --weights-upscaler <f>  Load .mnrw upscaler weights\n"
         "  --weights-mlp <f>       Load .mnrw inline MLP weights\n"
         "  --headless              Run offscreen without a window\n"
         "  --frames <N>            Run N frames then exit (default 16 in headless)\n"
         "  --benchmark <dir>       Run deterministic benchmark & save CSV/JSON\n"
         "  --dump-dataset <dir>    Dump G-Buffer + Neural dataset on final frame\n"
+        "  --export-gi-layout <f>  Export exact static UV2 Lightmap Atlas layout JSON and exit\n"
         "  --screenshot <png>      Save PNG screenshot on final frame\n"
         "  --cam <tx,ty,tz,d,y,p>  Override initial camera target, distance, yaw, pitch\n"
         "  --no-vsync              Disable VSync for uncapped FPS measurement");
@@ -96,6 +97,7 @@ int main(int argc, char** argv) {
     uint32_t maxFrames = 0;
     std::string benchmarkDir;
     std::string dumpDatasetDir;
+    std::string exportGiLayoutPath;
     std::string screenshotPath;
     bool hasCustomCam = false;
     glm::vec3 camTarget{0.0f};
@@ -123,6 +125,7 @@ int main(int argc, char** argv) {
         else if (a == "--headless") cfg.headless = true;
         else if (a == "--loupe") cfg.initialSettings.enableLoupe = true;
         else if (a == "--no-shadows") cfg.initialSettings.enableShadows = false;
+        else if (a == "--no-gtao") cfg.initialSettings.enableGtao = false;
         else if (a == "--no-translucency") cfg.initialSettings.enableTranslucency = false;
         else if (a == "--no-bloom") cfg.initialSettings.enableBloom = false;
         else if (a == "--taa") cfg.initialSettings.enableTaa = true;
@@ -157,6 +160,7 @@ int main(int argc, char** argv) {
         else if (a == "--frames") maxFrames = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
         else if (a == "--benchmark") benchmarkDir = nextArg();
         else if (a == "--dump-dataset") dumpDatasetDir = nextArg();
+        else if (a == "--export-gi-layout") exportGiLayoutPath = nextArg();
         else if (a == "--screenshot") screenshotPath = nextArg();
         else if (a == "--cam") {
             // Optional research viewpoint override: tx,ty,tz,dist,yawDeg,pitchDeg
@@ -188,6 +192,7 @@ int main(int argc, char** argv) {
             else if (v == "depth") cfg.initialSettings.debugView = mnr::DebugViewMode::Depth;
             else if (v == "error") cfg.initialSettings.debugView = mnr::DebugViewMode::ErrorHeatmap;
             else if (v == "gi") cfg.initialSettings.debugView = mnr::DebugViewMode::IndirectGiOnly;
+            else if (v == "ao") cfg.initialSettings.debugView = mnr::DebugViewMode::AmbientOcclusion;
         }
     }
 
@@ -379,6 +384,13 @@ int main(int argc, char** argv) {
     input.app = &app;
     if (hasCustomCam) {
         app.GetCamera().SetTarget(camTarget, camDist, camYaw, camPitch);
+    }
+
+    if (!exportGiLayoutPath.empty()) {
+        bool ok = app.GetScene().ExportGiLayoutJson(exportGiLayoutPath);
+        app.Shutdown();
+        if (window) { glfwDestroyWindow(window); glfwTerminate(); }
+        return ok ? 0 : 1;
     }
 
     if (!benchmarkDir.empty()) {

@@ -24,6 +24,8 @@ public:
 
     bool IsEnabled(const FrameContext& fc) const override;
     static bool SceneHasGiModel(ScenePreset preset);
+    bool HasUv2Lightmap() const { return mHasUv2Lightmap; }
+    uint32_t GetLightmapRes() const { return mLightmapRes; }
 
 protected:
     void OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& targets) override;
@@ -56,12 +58,16 @@ private:
         glm::vec4 gridAndRenderSize;  // xy = giGrid, zw = renderExtent
         glm::vec4 todSunDirSkyR;      // xyz = sunDir, w = skyRadiance.r
         glm::vec4 todSunRadSkyB;      // xyz = sunRadiance / 3.5, w = skyRadiance.b
+        glm::vec4 uv2Params;          // x = hasUv2Lightmap (1.0/0.0), y = lmRes, zw = unused
     };
 
     void RecreateInfillQueueBuffer(VulkanContext& ctx, VkExtent2D renderExtent);
+    void RecreateLightmapPlanes(VulkanContext& ctx, uint32_t res);
+    void UpdateLightmapDescriptors(VulkanContext& ctx);
     void UpdateStaticDescriptors(VulkanContext& ctx, const RenderTargets& targets);
     void UploadFallbackBootstrapWeights(VulkanContext& ctx, ScenePreset preset);
     void GetSceneBounds(ScenePreset preset, glm::vec3& outCenter, glm::vec3& outHalfExtent) const;
+    GiParamsUbo BuildGiParamsUbo(const FrameContext& fc, VkExtent2D gridExtent, const glm::mat4& reprojVp) const;
 
     // 4 lightweight compute stages:
     //   Pack -> (NPU or Fallback MLP FP32/FP16) -> Lean Bilateral Apply -> Sparse Indirect Infill MLP (FP32/FP16)
@@ -92,7 +98,11 @@ private:
     std::array<GpuBuffer, kSlotCount> mApplyUbos{}; // Separate UBO so Apply & Pack never overwrite each other in same cmd!
     GpuBuffer mFallbackWeightsBuf;
     GpuBuffer mInfillQueueBuf;            // [16B VkDispatchIndirectCommand+count | packed uint32 pixels[]]
-    std::array<GpuImage, 3> mTriPlanes{}; // XY, XZ, YZ 64x64 RGBA16F local spatial feature planes
+    std::array<GpuImage, 3> mTriPlanes{}; // XY, XZ, YZ 64x64 RGBA16F 3D Volumetric Probe fallback
+    std::array<GpuImage, 3> mLightmapPlanes{}; // 3x RxR RGBA16F UV2 Lightmap Neural PRT (zero cross-talk!)
+    VkSampler mLinearSampler = VK_NULL_HANDLE;
+    uint32_t mLightmapRes = 0;
+    bool mHasUv2Lightmap = false;
     ScenePreset mActiveScenePreset = ScenePreset::CornellBox_GI;
 };
 

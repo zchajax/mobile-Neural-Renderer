@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace mnr {
@@ -99,12 +101,52 @@ void NeuralGiPass::RecreateInfillQueueBuffer(VulkanContext& ctx, VkExtent2D rend
         VMA_MEMORY_USAGE_GPU_ONLY, false, "GiInfillIndirectQueue");
 }
 
+void NeuralGiPass::RecreateLightmapPlanes(VulkanContext& ctx, uint32_t res) {
+    res = std::max(4u, res);
+    if (mLightmapPlanes[0].IsValid() && mLightmapRes == res) return;
+    const char* lmNames[3] = {"GiUv2Lightmap_0", "GiUv2Lightmap_1", "GiUv2Lightmap_2"};
+    std::vector<float> zeros(static_cast<size_t>(res) * res * 4, 0.0f);
+    for (int p = 0; p < 3; ++p) {
+        rhi::DestroyImage(ctx, mLightmapPlanes[p]);
+        mLightmapPlanes[p] = rhi::CreateImage2D(ctx, res, res, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                                VK_IMAGE_ASPECT_COLOR_BIT, lmNames[p]);
+        rhi::UploadImage2DRGBA16F(ctx, mLightmapPlanes[p], zeros.data());
+    }
+    mLightmapRes = res;
+}
+
+void NeuralGiPass::UpdateLightmapDescriptors(VulkanContext& ctx) {
+    if (mLinearSampler == VK_NULL_HANDLE || !mLightmapPlanes[0].IsValid()) return;
+    VkDevice dev = ctx.GetDevice();
+    VkDescriptorImageInfo lmInfos[3] = {
+        {mLinearSampler, mLightmapPlanes[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {mLinearSampler, mLightmapPlanes[1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {mLinearSampler, mLightmapPlanes[2].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+    };
+    for (uint32_t s = 0; s < kSlotCount; ++s) {
+        VkWriteDescriptorSet w[6]{};
+        // Pack: Lm0(8), Lm1(9), Lm2(10)
+        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[0], nullptr, nullptr};
+        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[1], nullptr, nullptr};
+        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 10, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[2], nullptr, nullptr};
+        // Infill: Lm0(12), Lm1(13), Lm2(14)
+        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 12, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[0], nullptr, nullptr};
+        w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 13, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[1], nullptr, nullptr};
+        w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 14, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[2], nullptr, nullptr};
+        vkUpdateDescriptorSets(dev, 6, w, 0, nullptr);
+    }
+}
+
 void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& targets) {
     VkDevice dev = ctx.GetDevice();
+    mLinearSampler = targets.linearSampler;
 
-    // 1. Pack layout: UBO(0), Depth(1), NormalRough(2), InTensorSSBO(3), TriXY(4), TriXZ(5), TriYZ(6)
+    // 1. Pack layout (11 bindings: 1 UBO, 9 Samplers, 1 SSBO):
+    //    UBO(0), Depth(1), NormalRough(2), InTensorSSBO(3), TriXY(4), TriXZ(5), TriYZ(6),
+    //    MotionUv2(7), Lm0(8), Lm1(9), Lm2(10)
     {
-        VkDescriptorSetLayoutBinding b[7]{};
+        VkDescriptorSetLayoutBinding b[11]{};
         b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -112,7 +154,11 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
         b[4] = {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[5] = {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[6] = {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 7, b};
+        b[7] = {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[8] = {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[9] = {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[10] = {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 11, b};
         MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mPackDescLayout));
     }
 
@@ -129,9 +175,9 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
 
     // 3. Lean Apply Bilateral layout (ZERO MLP / Tri-Plane bindings -> low VGPR high occupancy!):
     //    UBO(0), Depth(1), NormalRough(2), Albedo(3), OutTensorSSBO(4),
-    //    SceneColorRW(5), IndirectGiW(6), InTensorSSBO(7), InfillQueueSSBO(8)
+    //    SceneColorRW(5), IndirectGiW(6), InTensorSSBO(7), InfillQueueSSBO(8), AoBuffer(9)
     {
-        VkDescriptorSetLayoutBinding b[9]{};
+        VkDescriptorSetLayoutBinding b[10]{};
         b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -141,15 +187,17 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
         b[6] = {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[7] = {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[8] = {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 9, b};
+        b[9] = {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 10, b};
         MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mApplyDescLayout));
     }
 
-    // 4. Sparse Indirect Infill MLP layout (only 2 SSBOs, 6 Samplers, 2 Storage Images -> Vulkan 1.1 compliant!):
+    // 4. Sparse Indirect Infill MLP layout (2 SSBOs, 11 Samplers, 2 Storage Images -> Vulkan 1.1 compliant!):
     //    UBO(0), Depth(1), NormalRough(2), Albedo(3), TriXY(4), TriXZ(5), TriYZ(6),
-    //    WeightsSSBO(7), InfillQueueSSBO(8), SceneColorRW(9), IndirectGiRW(10)
+    //    WeightsSSBO(7), InfillQueueSSBO(8), SceneColorRW(9), IndirectGiRW(10),
+    //    MotionUv2(11), Lm0(12), Lm1(13), Lm2(14), AoBuffer(15)
     {
-        VkDescriptorSetLayoutBinding b[11]{};
+        VkDescriptorSetLayoutBinding b[16]{};
         b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -161,14 +209,19 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
         b[8] = {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[9] = {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[10] = {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 11, b};
+        b[11] = {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[12] = {12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[13] = {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[14] = {14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[15] = {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 16, b};
         MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mInfillDescLayout));
     }
 
-    // Shared descriptor pool for 3 slots x 4 stages
+    // Shared descriptor pool for 3 slots x 4 stages (24 sampled images/slot -> reserve 28)
     VkDescriptorPoolSize poolSizes[4] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSlotCount * 4},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSlotCount * 14},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSlotCount * 28},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSlotCount * 9},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSlotCount * 4}
     };
@@ -211,6 +264,7 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
                                            VK_IMAGE_ASPECT_COLOR_BIT, planeNames[p]);
         rhi::UploadImage2DRGBA16F(ctx, mTriPlanes[p], zeroPlane.data());
     }
+    RecreateLightmapPlanes(ctx, 4);
 
     UploadFallbackBootstrapWeights(ctx, ScenePreset::CornellBox_GI);
 
@@ -273,9 +327,12 @@ void NeuralGiPass::OnTensorSlotsAllocated(VulkanContext& ctx,
 
 void NeuralGiPass::UpdateStaticDescriptors(VulkanContext& ctx, const RenderTargets& targets) {
     VkDevice dev = ctx.GetDevice();
+    mLinearSampler = targets.linearSampler;
     VkDescriptorImageInfo depthInfo{targets.nearestSampler, targets.depth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo normInfo{targets.nearestSampler, targets.normalRoughness.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo albInfo{targets.nearestSampler, targets.albedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo mvUv2Info{targets.nearestSampler, targets.motionVectors.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo aoInfo{targets.nearestSampler, targets.aoBuffer.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo triInfos[3] = {
         {targets.linearSampler, mTriPlanes[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {targets.linearSampler, mTriPlanes[1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -286,33 +343,38 @@ void NeuralGiPass::UpdateStaticDescriptors(VulkanContext& ctx, const RenderTarge
     VkDescriptorBufferInfo biQueue{mInfillQueueBuf.handle, 0, mInfillQueueBuf.size};
 
     for (uint32_t s = 0; s < kSlotCount; ++s) {
-        VkWriteDescriptorSet w[20]{};
-        // Pack: Depth(1), NormalRough(2), TriXY(4), TriXZ(5), TriYZ(6)
+        VkWriteDescriptorSet w[24]{};
+        // Pack: Depth(1), NormalRough(2), TriXY(4), TriXZ(5), TriYZ(6), MotionUv2(7)
         w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
         w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
         w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[0], nullptr, nullptr};
         w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[1], nullptr, nullptr};
         w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[2], nullptr, nullptr};
-        // Apply: Depth(1), NormalRough(2), Albedo(3), SceneColor(5), IndirectGi(6), InfillQueue(8)
-        w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
-        w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
-        w[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &albInfo, nullptr, nullptr};
-        w[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneColorImg, nullptr, nullptr};
-        w[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &indirectGiImg, nullptr, nullptr};
-        w[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biQueue, nullptr};
-        // Infill: Depth(1), NormalRough(2), Albedo(3), TriXY(4), TriXZ(5), TriYZ(6), InfillQueue(8), SceneColor(9), IndirectGi(10)
-        w[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
-        w[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
-        w[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &albInfo, nullptr, nullptr};
-        w[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[0], nullptr, nullptr};
-        w[15] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[1], nullptr, nullptr};
-        w[16] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[2], nullptr, nullptr};
-        w[17] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biQueue, nullptr};
-        w[18] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 9, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneColorImg, nullptr, nullptr};
-        w[19] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &indirectGiImg, nullptr, nullptr};
+        w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mvUv2Info, nullptr, nullptr};
+        // Apply: Depth(1), NormalRough(2), Albedo(3), SceneColor(5), IndirectGi(6), InfillQueue(8), AoBuffer(9)
+        w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
+        w[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
+        w[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &albInfo, nullptr, nullptr};
+        w[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneColorImg, nullptr, nullptr};
+        w[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &indirectGiImg, nullptr, nullptr};
+        w[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biQueue, nullptr};
+        w[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &aoInfo, nullptr, nullptr};
+        // Infill: Depth(1), NormalRough(2), Albedo(3), TriXY(4), TriXZ(5), TriYZ(6), InfillQueue(8), SceneColor(9), IndirectGi(10), MotionUv2(11), AoBuffer(15)
+        w[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
+        w[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
+        w[15] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &albInfo, nullptr, nullptr};
+        w[16] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[0], nullptr, nullptr};
+        w[17] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[1], nullptr, nullptr};
+        w[18] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[2], nullptr, nullptr};
+        w[19] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biQueue, nullptr};
+        w[20] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 9, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneColorImg, nullptr, nullptr};
+        w[21] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &indirectGiImg, nullptr, nullptr};
+        w[22] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 11, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mvUv2Info, nullptr, nullptr};
+        w[23] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 15, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &aoInfo, nullptr, nullptr};
 
-        vkUpdateDescriptorSets(dev, 20, w, 0, nullptr);
+        vkUpdateDescriptorSets(dev, 24, w, 0, nullptr);
     }
+    UpdateLightmapDescriptors(ctx);
 }
 
 void NeuralGiPass::OnFeatureModelReloaded(VulkanContext& ctx, const NeuralModelPackage& pkg) {
@@ -321,16 +383,68 @@ void NeuralGiPass::OnFeatureModelReloaded(VulkanContext& ctx, const NeuralModelP
                              : ScenePreset::CornellBox_GI;
 
     ctx.WaitIdle();
-    std::vector<float> allData;
-    if (!pkg.mnrwPath.empty() && NeuralWeightBank::LoadRawMnrwFloats(pkg.mnrwPath, kTotalMnrwFloats, allData)) {
-        for (int p = 0; p < 3; ++p) {
-            rhi::UploadImage2DRGBA16F(ctx, mTriPlanes[p], allData.data() + p * kSinglePlaneFloats);
+    std::unordered_map<std::string, std::vector<float>> tensors;
+    bool loadedNamed = !pkg.mnrwPath.empty() && NeuralWeightBank::LoadNamedMnrwTensors(pkg.mnrwPath, tensors);
+
+    auto uploadMlpFromMap = [&]() -> bool {
+        const char* names[8] = {"W1", "b1", "W2", "b2", "W3", "b3", "W4", "b4"};
+        const size_t sizes[8] = {2048, 64, 4096, 64, 4096, 64, 192, 3};
+        std::vector<float> flat;
+        flat.reserve(kWeightFloats);
+        for (int i = 0; i < 8; ++i) {
+            auto it = tensors.find(names[i]);
+            if (it == tensors.end() || it->second.size() != sizes[i]) return false;
+            flat.insert(flat.end(), it->second.begin(), it->second.end());
         }
-        rhi::UpdateBuffer(ctx, mFallbackWeightsBuf, allData.data() + kTriPlaneFloats, kWeightFloats * sizeof(float));
-        MNR_LOG_INFO("Loaded Neural GI Tri-Planes (3x%ux%u FP16 = 96 KB) + MLP (%u floats) from %s",
-                     kTriPlaneRes, kTriPlaneRes, kWeightFloats, pkg.mnrwPath.c_str());
+        rhi::UpdateBuffer(ctx, mFallbackWeightsBuf, flat.data(), flat.size() * sizeof(float));
+        return true;
+    };
+
+    if (loadedNamed && uploadMlpFromMap()) {
+        // 1. Upload 3D Volumetric Tri-Plane Probe (used for dynamic moving objects & fallback)
+        const char* triNames[3] = {"tri_xy", "tri_xz", "tri_yz"};
+        std::vector<float> zeroPlane(kSinglePlaneFloats, 0.0f);
+        for (int p = 0; p < 3; ++p) {
+            auto it = tensors.find(triNames[p]);
+            if (it != tensors.end() && it->second.size() == kSinglePlaneFloats) {
+                rhi::UploadImage2DRGBA16F(ctx, mTriPlanes[p], it->second.data());
+            } else {
+                rhi::UploadImage2DRGBA16F(ctx, mTriPlanes[p], zeroPlane.data());
+            }
+        }
+
+        // 2. Upload optional UV2 Lightmap Neural PRT Atlas (lm0/lm1/lm2, dynamically sized!)
+        mHasUv2Lightmap = false;
+        auto it0 = tensors.find("lm0");
+        auto it1 = tensors.find("lm1");
+        auto it2 = tensors.find("lm2");
+        if (it0 != tensors.end() && it1 != tensors.end() && it2 != tensors.end() &&
+            it0->second.size() == it1->second.size() && it0->second.size() == it2->second.size() &&
+            it0->second.size() >= 64 && (it0->second.size() % 4 == 0)) {
+            uint32_t pixels = static_cast<uint32_t>(it0->second.size() / 4);
+            uint32_t res = static_cast<uint32_t>(std::round(std::sqrt(static_cast<double>(pixels))));
+            if (res >= 4 && res * res == pixels) {
+                RecreateLightmapPlanes(ctx, res);
+                rhi::UploadImage2DRGBA16F(ctx, mLightmapPlanes[0], it0->second.data());
+                rhi::UploadImage2DRGBA16F(ctx, mLightmapPlanes[1], it1->second.data());
+                rhi::UploadImage2DRGBA16F(ctx, mLightmapPlanes[2], it2->second.data());
+                UpdateLightmapDescriptors(ctx);
+                mHasUv2Lightmap = true;
+            }
+        }
+
+        if (mHasUv2Lightmap) {
+            MNR_LOG_INFO("Loaded Neural GI UV2 Lightmap (3x%ux%u FP16 = %.1f KB) + 3D Probe (3x%ux%u) + MLP (%u floats) from %s",
+                         mLightmapRes, mLightmapRes,
+                         static_cast<double>(3 * mLightmapRes * mLightmapRes * 4 * 2) / 1024.0,
+                         kTriPlaneRes, kTriPlaneRes, kWeightFloats, pkg.mnrwPath.c_str());
+        } else {
+            MNR_LOG_INFO("Loaded Neural GI Tri-Planes (3x%ux%u FP16 = 96 KB) + MLP (%u floats) from %s",
+                         kTriPlaneRes, kTriPlaneRes, kWeightFloats, pkg.mnrwPath.c_str());
+        }
     } else {
-        MNR_LOG_WARN("Trained Tri-Plane GI .mnrw not found at %s -> using analytic bootstrap GI weights", pkg.mnrwPath.c_str());
+        mHasUv2Lightmap = false;
+        MNR_LOG_WARN("Trained GI .mnrw not found at %s -> using analytic bootstrap GI weights", pkg.mnrwPath.c_str());
         std::vector<float> zeroPlane(kSinglePlaneFloats, 0.0f);
         for (int p = 0; p < 3; ++p) {
             rhi::UploadImage2DRGBA16F(ctx, mTriPlanes[p], zeroPlane.data());
@@ -356,7 +470,8 @@ void NeuralGiPass::UploadFallbackBootstrapWeights(VulkanContext& ctx, ScenePrese
     rhi::UpdateBuffer(ctx, mFallbackWeightsBuf, w.data(), w.size() * sizeof(float));
 }
 
-void NeuralGiPass::RecordGpuPack(FrameContext& fc, uint32_t slotIdx, const NeuralTensorBuffer& /*inputTensor*/, VkExtent2D gridExtent) {
+NeuralGiPass::GiParamsUbo NeuralGiPass::BuildGiParamsUbo(const FrameContext& fc, VkExtent2D gridExtent,
+                                                         const glm::mat4& reprojVp) const {
     const ScenePreset preset = fc.scene ? fc.scene->GetPreset() : ScenePreset::CornellBox_GI;
     glm::vec3 center{}, halfExt{};
     GetSceneBounds(preset, center, halfExt);
@@ -364,7 +479,7 @@ void NeuralGiPass::RecordGpuPack(FrameContext& fc, uint32_t slotIdx, const Neura
     const glm::mat4 vp = fc.camera ? fc.camera->GetViewProjJittered() : glm::mat4(1.0f);
     GiParamsUbo ubo{};
     ubo.invViewProj = glm::inverse(vp);
-    ubo.reprojViewProj = vp;
+    ubo.reprojViewProj = reprojVp;
     ubo.sceneCenter = glm::vec4(center, fc.settings ? fc.settings->giIntensity : 1.0f);
     ubo.sceneInvHalfExtent = glm::vec4(1.0f / halfExt.x, 1.0f / halfExt.y, 1.0f / halfExt.z,
                                        (fc.settings && fc.settings->giAsyncPipelined) ? 1.0f : 0.0f);
@@ -378,6 +493,13 @@ void NeuralGiPass::RecordGpuPack(FrameContext& fc, uint32_t slotIdx, const Neura
         ubo.todSunDirSkyR = glm::vec4(0.0f, 1.0f, 0.0f, 0.035f);
         ubo.todSunRadSkyB = glm::vec4(0.0f, 0.0f, 0.0f, 0.065f);
     }
+    ubo.uv2Params = glm::vec4(mHasUv2Lightmap ? 1.0f : 0.0f, static_cast<float>(mLightmapRes), 0.0f, 0.0f);
+    return ubo;
+}
+
+void NeuralGiPass::RecordGpuPack(FrameContext& fc, uint32_t slotIdx, const NeuralTensorBuffer& /*inputTensor*/, VkExtent2D gridExtent) {
+    const glm::mat4 vp = fc.camera ? fc.camera->GetViewProjJittered() : glm::mat4(1.0f);
+    const GiParamsUbo ubo = BuildGiParamsUbo(fc, gridExtent, vp);
     rhi::UpdateBuffer(*fc.ctx, mParamsUbos[slotIdx], &ubo, sizeof(ubo));
 
     vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPackPipeline);
@@ -400,27 +522,7 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
                                   VkExtent2D gridExtent,
                                   const glm::mat4& tensorViewProj) {
     auto& targets = *fc.targets;
-    const ScenePreset preset = fc.scene ? fc.scene->GetPreset() : ScenePreset::CornellBox_GI;
-    glm::vec3 center{}, halfExt{};
-    GetSceneBounds(preset, center, halfExt);
-
-    const glm::mat4 vp = fc.camera ? fc.camera->GetViewProjJittered() : glm::mat4(1.0f);
-    GiParamsUbo ubo{};
-    ubo.invViewProj = glm::inverse(vp);
-    ubo.reprojViewProj = tensorViewProj;
-    ubo.sceneCenter = glm::vec4(center, fc.settings ? fc.settings->giIntensity : 1.0f);
-    ubo.sceneInvHalfExtent = glm::vec4(1.0f / halfExt.x, 1.0f / halfExt.y, 1.0f / halfExt.z,
-                                       (fc.settings && fc.settings->giAsyncPipelined) ? 1.0f : 0.0f);
-    ubo.gridAndRenderSize = glm::vec4(
-        static_cast<float>(gridExtent.width), static_cast<float>(gridExtent.height),
-        static_cast<float>(targets.renderExtent.width), static_cast<float>(targets.renderExtent.height));
-    if (preset == ScenePreset::SponzaAtrium_MultiLight) {
-        ubo.todSunDirSkyR = glm::vec4(targets.lightDir, targets.skyRadiance.r);
-        ubo.todSunRadSkyB = glm::vec4(targets.sunRadiance / 3.5f, targets.skyRadiance.b);
-    } else {
-        ubo.todSunDirSkyR = glm::vec4(0.0f, 1.0f, 0.0f, 0.035f);
-        ubo.todSunRadSkyB = glm::vec4(0.0f, 0.0f, 0.0f, 0.065f);
-    }
+    const GiParamsUbo ubo = BuildGiParamsUbo(fc, gridExtent, tensorViewProj);
     rhi::UpdateBuffer(*fc.ctx, mApplyUbos[slotIdx], &ubo, sizeof(ubo));
 
     // Reset GPU-driven indirect dispatch header: {dispatchX=0, dispatchY=1, dispatchZ=1, pixelCount=0}
@@ -515,6 +617,9 @@ void NeuralGiPass::OnFeatureDestroy(VulkanContext& ctx) {
     rhi::DestroyBuffer(ctx, mFallbackWeightsBuf);
     rhi::DestroyBuffer(ctx, mInfillQueueBuf);
     for (auto& tp : mTriPlanes) rhi::DestroyImage(ctx, tp);
+    for (auto& lm : mLightmapPlanes) rhi::DestroyImage(ctx, lm);
+    mLightmapRes = 0;
+    mHasUv2Lightmap = false;
 }
 
 } // namespace mnr

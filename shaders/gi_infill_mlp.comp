@@ -1,4 +1,5 @@
 #version 450
+#include "common/scene_common.glsl"
 
 // Step 3b of NeuralFeaturePass (Sparse Indirect Disocclusion / Silhouette / TOD-Jump Infill — FP32):
 // Dispatched via vkCmdDispatchIndirect ONLY for the ~1-3% queued pixels flagged by gi_apply_bilateral.comp!
@@ -14,6 +15,7 @@ layout(set = 0, binding = 0) uniform GiParamsUBO {
     vec4 gridAndRenderSize;   // xy = giGridSize, zw = renderExtent
     vec4 todSunDirSkyR;       // xyz = sunDir, w = skyRadiance.r
     vec4 todSunRadSkyB;       // xyz = sunRadiance / 3.5, w = skyRadiance.b
+    vec4 uv2Params;           // x = hasUv2Lightmap (1.0/0.0), y = lmRes, zw = unused
 } uGi;
 
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
@@ -37,6 +39,11 @@ layout(std430, set = 0, binding = 8) readonly buffer InfillQueueSSBO {
 
 layout(rgba16f, set = 0, binding = 9) uniform image2D uSceneColor;
 layout(rgba16f, set = 0, binding = 10) uniform image2D uIndirectGi;
+layout(set = 0, binding = 11) uniform sampler2D uMotionUv2;
+layout(set = 0, binding = 12) uniform sampler2D uLm0;
+layout(set = 0, binding = 13) uniform sampler2D uLm1;
+layout(set = 0, binding = 14) uniform sampler2D uLm2;
+layout(set = 0, binding = 15) uniform sampler2D uAoBuffer;
 
 const float PI = 3.14159265359;
 const uint OFF_W1 = 0u;
@@ -48,12 +55,19 @@ const uint OFF_B3 = 10368u;
 const uint OFF_W4 = 10432u;
 const uint OFF_B4 = 10624u;
 
-vec3 EvalExactGiPingPong(vec3 p, vec3 N) {
+vec3 EvalExactGiPingPong(vec3 p, vec3 N, vec2 uv2) {
     vec3 s1 = sin(PI * p);
     vec3 c1 = cos(PI * p);
-    vec4 fXY = texture(uTriXY, p.xy * 0.5 + 0.5);
-    vec4 fXZ = texture(uTriXZ, p.xz * 0.5 + 0.5);
-    vec4 fYZ = texture(uTriYZ, p.yz * 0.5 + 0.5);
+    vec4 fXY, fXZ, fYZ;
+    if (uGi.uv2Params.x > 0.5 && uv2.x >= 0.0 && uv2.y >= 0.0) {
+        fXY = texture(uLm0, uv2);
+        fXZ = texture(uLm1, uv2);
+        fYZ = texture(uLm2, uv2);
+    } else {
+        fXY = texture(uTriXY, p.xy * 0.5 + 0.5);
+        fXZ = texture(uTriXZ, p.xz * 0.5 + 0.5);
+        fYZ = texture(uTriYZ, p.yz * 0.5 + 0.5);
+    }
 
     vec4 x[8];
     x[0] = vec4(p, N.x);
@@ -157,14 +171,17 @@ void main() {
     vec3 worldPos = worldH.xyz / max(abs(worldH.w), 1e-5) * sign(worldH.w);
     vec3 pCurr = clamp((worldPos - uGi.sceneCenter.xyz) * uGi.sceneInvHalfExtent.xyz, vec3(-1.0), vec3(1.0));
 
-    vec3 exactGi = EvalExactGiPingPong(pCurr, N);
+    float ao = clamp(texelFetch(uAoBuffer, px, 0).r, 0.04, 1.0);
+    vec2 uv2 = texelFetch(uMotionUv2, px, 0).zw;
+    vec3 exactGi = EvalExactGiPingPong(pCurr, N, uv2);
     vec4 pre = imageLoad(uIndirectGi, px); // pre.rgb = preliminary NPU GI, pre.a = trust
     vec3 indirectIrradiance = max(mix(exactGi, pre.rgb, pre.a), vec3(0.0)) * uGi.sceneCenter.w;
 
-    imageStore(uIndirectGi, px, vec4(indirectIrradiance, 1.0));
+    imageStore(uIndirectGi, px, vec4(indirectIrradiance * ao, 1.0));
 
     vec4 directRgba = imageLoad(uSceneColor, px);
-    vec3 diffuseGi = indirectIrradiance * albedo * (1.0 - metallic);
-    vec3 metalSpecGi = indirectIrradiance * albedo * metallic * (0.30 + 0.55 * (1.0 - roughness));
+    vec3 mbAo = MultiBounceAO(ao, albedo);
+    vec3 diffuseGi = indirectIrradiance * mbAo * albedo * (1.0 - metallic);
+    vec3 metalSpecGi = indirectIrradiance * ao * albedo * metallic * (0.30 + 0.55 * (1.0 - roughness));
     imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi + metalSpecGi, directRgba.a));
 }

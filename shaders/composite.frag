@@ -11,6 +11,7 @@ layout(set = 0, binding = 4) uniform sampler2D uMotionVectors;
 layout(set = 0, binding = 5) uniform sampler2D uDepth;
 layout(set = 0, binding = 6) uniform sampler2D uBloom;
 layout(set = 0, binding = 7) uniform sampler2D uIndirectGi;
+layout(set = 0, binding = 8) uniform sampler2D uAoBuffer;
 
 // 64 bytes (half of 128B mobile Vulkan 1.1 push constant limit)
 layout(push_constant) uniform CompositePush {
@@ -110,6 +111,9 @@ vec3 EvalView(vec2 uv, int mode, float splitPos, bool resolvedActive) {
     } else if (mode == 9) {
         // Pure Indirect GI irradiance buffer: NEVER add direct-lit scene Bloom or Vignette!
         return ApplyPostAndSrgb(texture(uIndirectGi, lowUv).rgb, uv, false);
+    } else if (mode == 10) {
+        // Mobile Horizon-Based GTAO visibility buffer (grayscale linear -> sRGB)
+        return LinearToSrgb(vec3(texture(uAoBuffer, lowUv).r));
     }
     return ApplyPostAndSrgb(resolvedHdr, uv, true);
 }

@@ -1,0 +1,178 @@
+#version 450
+
+// Mobile Horizon-Based Ground-Truth Ambient Occlusion (Jimenez SIGGRAPH 2016 / UE5 Mobile XeGTAO):
+// - Pure Vulkan 1.1 mobile-optimized path (Adreno / Mali / Apple Silicon TBDR):
+//   * 1 byte/px R8_UNORM output at 0.5x render res
+//   * 3-ALU Reversed-Z view-space reconstruction (zero mat4*vec4 inside inner loop)
+//   * UE5 FastAcos Eberly minimax approximation (replaces 6 SFU acos() calls/px)
+//   * 2 slices x 4 quadratically-distributed steps (16 taps, L1-cache clamped radiusPx <= 32)
+//   * Deterministic 4x4 Bayer spatial stratification (zero 60Hz noise boiling)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform GtaoUBO {
+    mat4 view;
+    vec4 projUnproj;        // xy = 2/p00, 2/p11; zw = (-1+p20)/p00, (-1+p21)/p11
+    vec4 depthUnproj;       // x = p32, y = p22, zw = jitterDeltaUv
+    vec4 renderSizeInvSize; // xy = renderExtent, zw = 1 / renderExtent
+    vec4 params;            // x = worldRadius, y = intensityPower, z = projScaleY, w = reserved
+    vec4 flags;             // x = applyToSceneColorDirect, y = historyValid, zw = unused
+} uGtao;
+
+layout(set = 0, binding = 1) uniform sampler2D uDepth;
+layout(set = 0, binding = 2) uniform sampler2D uNormalRoughness;
+layout(r8, set = 0, binding = 3) uniform writeonly image2D uRawAo;
+
+const float PI = 3.14159265359;
+const float HALF_PI = 1.57079632679;
+
+// 4x4 Bayer spatial stratification: every 4x4 block covers all 16 uniform slice orientations
+// with zero low-frequency spatial beats (eliminates IGN 15px periodic edge ripples), matching
+// the 5x5 bilateral denoise footprint so 2 slices/pixel resolve like ~32 slices/pixel.
+const float kBayer4x4[16] = float[16](
+     0.0 / 16.0,  8.0 / 16.0,  2.0 / 16.0, 10.0 / 16.0,
+    12.0 / 16.0,  4.0 / 16.0, 14.0 / 16.0,  6.0 / 16.0,
+     3.0 / 16.0, 11.0 / 16.0,  1.0 / 16.0,  9.0 / 16.0,
+    15.0 / 16.0,  7.0 / 16.0, 13.0 / 16.0,  5.0 / 16.0
+);
+
+// UE5 Mobile FastAcos (Eberly minimax: 4 FMAs + 1 sqrt, max error < 0.00007 rad, avoids mobile SFU stalls)
+float FastAcos(float x) {
+    float ax = abs(x);
+    float res = ((-0.0187293 * ax + 0.0742610) * ax - 0.2121144) * ax + 1.5707288;
+    res *= sqrt(max(1.0 - ax, 0.0));
+    return (x >= 0.0) ? res : (PI - res);
+}
+
+// 3-ALU Reversed-Z Vulkan view-space reconstruction (no mat4*vec4!)
+vec3 ReconstructViewPos(vec2 uv, float depth) {
+    float z = max(uGtao.depthUnproj.x / max(depth + uGtao.depthUnproj.y, 1e-6), 0.05);
+    return vec3((uv * uGtao.projUnproj.xy + uGtao.projUnproj.zw) * z, -z);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int rw = int(uGtao.renderSizeInvSize.x + 0.5);
+    int rh = int(uGtao.renderSizeInvSize.y + 0.5);
+    if (px.x >= rw || px.y >= rh) return;
+
+    float depth = texelFetch(uDepth, px, 0).r;
+    if (depth <= 1e-5) {
+        imageStore(uRawAo, px, vec4(1.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) * uGtao.renderSizeInvSize.zw;
+    vec3 viewPos = ReconstructViewPos(uv, depth);
+    float linearZ = max(-viewPos.z, 0.05);
+    vec3 V = normalize(-viewPos);
+
+    vec3 worldN = texelFetch(uNormalRoughness, px, 0).xyz;
+    float nLen = length(worldN);
+    if (nLen < 1e-4) {
+        imageStore(uRawAo, px, vec4(1.0));
+        return;
+    }
+    vec3 N = normalize(mat3(uGtao.view) * (worldN / nLen));
+
+    float worldRadius = max(uGtao.params.x, 0.05);
+    float falloffStart = worldRadius * 0.45;
+    float invFalloffRange = 1.0 / max(worldRadius - falloffStart, 1e-4);
+
+    // Clamp screen-space search radius <= 32px to keep Adreno/Mali 16-32KB L1 texture cache hot!
+    float radiusPx = clamp(worldRadius * uGtao.params.z / linearZ, 3.0, 32.0);
+
+    // Deterministic 4x4 stratified rotation + uncorrelated step offset (zero 60Hz temporal boiling;
+    // combined with 5x5 bilateral + temporal reprojection in gtao_denoise.comp for rock-solid AO!)
+    int bayerIdxPhi  = (px.x & 3) + ((px.y & 3) << 2);
+    int bayerIdxStep = ((px.x + 2 * px.y) & 3) + (((px.y + 3 * px.x) & 3) << 2);
+    float randPhi  = kBayer4x4[bayerIdxPhi];
+    float randStep = kBayer4x4[bayerIdxStep];
+
+    float visibility = 0.0;
+    float weightSum  = 0.0;
+    const int kSlices = 2;
+    const int kSteps = 4;
+
+    for (int s = 0; s < kSlices; ++s) {
+        float phi = (float(s) + randPhi) * (PI / float(kSlices));
+        vec2 omega = vec2(cos(phi), sin(phi));
+
+        // Screen +Y points down, View +Y points up -> negate omega.y for view-space slice direction
+        vec3 dirVec = vec3(omega.x, -omega.y, 0.0);
+        vec3 orthoDir = dirVec - dot(dirVec, V) * V;
+        vec3 axis = cross(dirVec, V);
+        float axisLen = length(axis);
+        if (axisLen < 1e-5) {
+            visibility += 1.0;
+            weightSum  += 1.0;
+            continue;
+        }
+        axis /= axisLen;
+
+        vec3 projN = N - axis * dot(N, axis);
+        float projNLen = length(projN);
+        float cosN = clamp(dot(projN, V) / max(projNLen, 1e-5), 0.0, 1.0);
+        float sgn = (dot(orthoDir, projN) >= 0.0) ? 1.0 : -1.0;
+        float nAngle = sgn * FastAcos(cosN);
+
+        float maxCos1 = -1.0;
+        float maxCos2 = -1.0;
+
+        for (int side = 0; side < 2; ++side) {
+            float dirSign = (side == 0) ? -1.0 : 1.0;
+            float maxCos = -1.0;
+            for (int j = 0; j < kSteps; ++j) {
+                // Quadratic tap distribution concentrates precision in tight 2-20cm corners
+                float t = (float(j) + 0.25 + 0.75 * randStep) / float(kSteps);
+                float offsetPx = max(1.0, t * t * radiusPx);
+                // Snap to exact integer texel center before reconstructing view-space position
+                // so oblique flat floors/walls have 0 sub-texel coplanarity error!
+                ivec2 sPx = ivec2(round(vec2(px) + dirSign * omega * offsetPx));
+                if (sPx.x < 0 || sPx.x >= rw || sPx.y < 0 || sPx.y >= rh || (sPx.x == px.x && sPx.y == px.y)) {
+                    continue;
+                }
+
+                float sDepth = texelFetch(uDepth, sPx, 0).r;
+                if (sDepth <= 1e-5) continue;
+
+                vec2 sUv = (vec2(sPx) + 0.5) * uGtao.renderSizeInvSize.zw;
+                vec3 sPos = ReconstructViewPos(sUv, sDepth);
+                vec3 diff = sPos - viewPos;
+                float distSq = dot(diff, diff);
+                if (distSq < 1e-6) continue;
+
+                float dist = sqrt(distSq);
+                float falloff = clamp((dist - falloffStart) * invFalloffRange, 0.0, 1.0);
+                // Smooth horizon attenuation prevents dark foreground halos against distant walls
+                float hCos = dot(diff / dist, V);
+                // Minimal bias prevents grazing acne on curved columns without softening flat crevices
+                hCos = mix(hCos - 0.008, -1.0, falloff * falloff);
+                maxCos = max(maxCos, hCos);
+            }
+            if (side == 0) maxCos1 = maxCos;
+            else maxCos2 = maxCos;
+        }
+
+        float h1 = -FastAcos(clamp(maxCos1, -1.0, 1.0));
+        float h2 =  FastAcos(clamp(maxCos2, -1.0, 1.0));
+        h1 = nAngle + max(h1 - nAngle, -HALF_PI);
+        h2 = nAngle + min(h2 - nAngle,  HALF_PI);
+
+        float sinN = sin(nAngle);
+        float sliceAo = 0.25 * (
+            (-cos(2.0 * h1 - nAngle) + cosN + 2.0 * h1 * sinN) +
+            (-cos(2.0 * h2 - nAngle) + cosN + 2.0 * h2 * sinN)
+        );
+        // Exact analytical unoccluded slice integral (= cos(n) + n*sin(n), up to PI/2 at grazing angles).
+        // Do NOT clamp sliceAo to 1.0! Normalizing by weighted unoccluded sum gives exact 1.000
+        // visibility with zero grazing darkening and zero 2-slice azimuthal variance on flat planes.
+        float unoccludedSlice = max(cosN + nAngle * sinN, 1e-4);
+        visibility += projNLen * max(sliceAo, 0.0);
+        weightSum  += projNLen * unoccludedSlice;
+    }
+
+    visibility = clamp(visibility / max(weightSum, 1e-4), 0.0, 1.0);
+    float ao = pow(visibility, max(uGtao.params.y, 0.1));
+    imageStore(uRawAo, px, vec4(clamp(ao, 0.04, 1.0)));
+}

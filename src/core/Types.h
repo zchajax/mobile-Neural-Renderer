@@ -33,7 +33,8 @@ enum class DebugViewMode : int {
     MotionVectors = 6,
     Depth = 7,
     ErrorHeatmap = 8,      // |Neural - Baseline| amplified heatmap
-    IndirectGiOnly = 9     // Isolated indirect GI irradiance (for Neural GI verification)
+    IndirectGiOnly = 9,    // Isolated indirect GI irradiance (for Neural GI verification)
+    AmbientOcclusion = 10  // Mobile GTAO horizon-based contact visibility buffer
 };
 
 enum class GiMode : int {
@@ -70,6 +71,9 @@ struct RenderSettings {
     bool enableShadows = true;
     int shadowResolution = 1024; // 512 / 1024 / 2048
     float shadowBias = 0.0025f;
+    bool enableGtao = true;      // Mobile Horizon-Based GTAO (modulates indirect GI + crevices)
+    float gtaoRadius = 0.55f;    // World-space contact AO radius in meters
+    float gtaoIntensity = 1.15f; // Perceptual AO strength exponent
     bool enableTranslucency = true;
     bool enableTaa = false;      // Standalone Mobile TAA (active when NeuralMode != TemporalUpscale)
     bool enablePostProcess = true;

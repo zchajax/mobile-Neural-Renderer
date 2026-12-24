@@ -1,0 +1,139 @@
+#version 450
+#include "common/scene_common.glsl"
+
+// Mobile TBDR Edge-Aware 5x5 LDS Bilateral + Motion-Reprojected Temporal Denoise for GTAO:
+// - Cooperative 12x12 shared-memory (LDS) tile (2.8 KB) loads Depth/Normal/RawAo ONCE per workgroup,
+//   cutting DRAM texture fetches by 11x on Adreno/Mali/Apple GPUs (6.75 vs 75 fetches/px!).
+// - Variance-clamped temporal reprojection with Halton jitter compensation removes sub-pixel edge flicker
+//   with zero ghosting, even when NSS and TAA are disabled.
+// - When NeuralGiPass is inactive (Studio/AnalyticAmbient/glTF), applies subtle Multi-Bounce AO directly.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform GtaoUBO {
+    mat4 view;
+    vec4 projUnproj;        // xy = 2/p00, 2/p11; zw = (-1+p20)/p00, (-1+p21)/p11
+    vec4 depthUnproj;       // x = p32, y = p22, zw = currJitterUv - prevJitterUv
+    vec4 renderSizeInvSize; // xy = renderExtent, zw = 1 / renderExtent
+    vec4 params;            // x = worldRadius, y = intensityPower, z = projScaleY, w = reserved
+    vec4 flags;             // x = applyToSceneColorDirect, y = historyValid, zw = unused
+} uGtao;
+
+layout(set = 0, binding = 1) uniform sampler2D uRawAo;
+layout(set = 0, binding = 2) uniform sampler2D uDepth;
+layout(set = 0, binding = 3) uniform sampler2D uNormalRoughness;
+layout(set = 0, binding = 4) uniform sampler2D uAlbedo;
+layout(r8, set = 0, binding = 5) uniform writeonly image2D uAoOut;
+layout(rgba16f, set = 0, binding = 6) uniform image2D uSceneColor;
+layout(set = 0, binding = 7) uniform sampler2D uAoHistory;
+layout(set = 0, binding = 8) uniform sampler2D uMotionVectors;
+
+// 12x12 cooperative workgroup tile (8x8 output + 2px apron on each side = 144 texels, 2.8 KB LDS)
+shared float sAo[144];
+shared float sZ[144];
+shared vec3  sN[144];
+
+float LinearizeDepth(float depth) {
+    return max(uGtao.depthUnproj.x / max(depth + uGtao.depthUnproj.y, 1e-6), 0.05);
+}
+
+void main() {
+    int rw = int(uGtao.renderSizeInvSize.x + 0.5);
+    int rh = int(uGtao.renderSizeInvSize.y + 0.5);
+    ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
+    uint localIdx = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
+
+    // 1. Cooperative tile load into on-chip LDS (2-3 texels/thread -> 11x lower mobile DRAM bandwidth!)
+    for (uint idx = localIdx; idx < 144u; idx += 64u) {
+        int tx = int(idx % 12u);
+        int ty = int(idx / 12u);
+        ivec2 sp = clamp(tileOrigin + ivec2(tx, ty), ivec2(0), ivec2(rw - 1, rh - 1));
+        float d = texelFetch(uDepth, sp, 0).r;
+        if (d <= 1e-5) {
+            sZ[idx] = -1.0;
+            sAo[idx] = 1.0;
+            sN[idx] = vec3(0.0);
+        } else {
+            sZ[idx] = LinearizeDepth(d);
+            sAo[idx] = texelFetch(uRawAo, sp, 0).r;
+            sN[idx] = normalize(texelFetch(uNormalRoughness, sp, 0).xyz + vec3(1e-6));
+        }
+    }
+    barrier();
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= rw || px.y >= rh) return;
+
+    int cx = int(gl_LocalInvocationID.x) + 2;
+    int cy = int(gl_LocalInvocationID.y) + 2;
+    int cIdx = cy * 12 + cx;
+    float zC = sZ[cIdx];
+    if (zC < 0.0) {
+        imageStore(uAoOut, px, vec4(1.0));
+        return;
+    }
+    vec3 nC = sN[cIdx];
+
+    // 2. Pure on-chip LDS 5x5 depth+normal bilateral spatial filter (0 VRAM fetches in loop!)
+    float aoSum = 0.0;
+    float aoSqSum = 0.0;
+    float wSum = 0.0;
+    float invDepthSigma = 1.0 / max(zC * 0.06, 0.03);
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        int rowBase = (cy + dy) * 12 + cx;
+        for (int dx = -2; dx <= 2; ++dx) {
+            int qIdx = rowBase + dx;
+            float zQ = sZ[qIdx];
+            if (zQ < 0.0) continue;
+
+            float relDepthDiff = abs(zC - zQ) * invDepthSigma;
+            float wDepth = exp(-relDepthDiff * relDepthDiff);
+            float wNorm = pow(max(dot(nC, sN[qIdx]), 0.0), 12.0);
+            float wSpatial = exp(-float(dx * dx + dy * dy) * 0.14);
+            float w = wSpatial * wDepth * wNorm;
+
+            float aoQ = sAo[qIdx];
+            aoSum += aoQ * w;
+            aoSqSum += aoQ * aoQ * w;
+            wSum += w;
+        }
+    }
+
+    float aoSpatial = (wSum > 1e-5) ? clamp(aoSum / wSum, 0.04, 1.0) : sAo[cIdx];
+    float aoVar = (wSum > 1e-5) ? max(aoSqSum / wSum - aoSpatial * aoSpatial, 0.0) : 0.0;
+    float aoStd = sqrt(aoVar);
+
+    // 3. Motion-vector + jitter-compensated temporal reprojection with variance clamping
+    float ao = aoSpatial;
+    if (uGtao.flags.y > 0.5) {
+        vec2 uvC = (vec2(px) + 0.5) * uGtao.renderSizeInvSize.zw;
+        vec2 motion = texelFetch(uMotionVectors, px, 0).rg;
+        vec2 prevUv = uvC + motion + uGtao.depthUnproj.zw;
+        if (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0 &&
+            abs(motion.x) < 1.5 && abs(motion.y) < 1.5) {
+            float aoPrev = texture(uAoHistory, prevUv).r;
+            float motionPx = length(motion * uGtao.renderSizeInvSize.xy);
+            float motionFactor = clamp(motionPx * 0.30, 0.0, 1.0);
+
+            float halfRange = max(mix(2.0, 1.0, motionFactor) * aoStd, mix(0.035, 0.015, motionFactor));
+            float aoPrevClamped = clamp(aoPrev, max(0.04, aoSpatial - halfRange), min(1.0, aoSpatial + halfRange));
+
+            float diffDisocc = clamp((abs(aoPrev - aoSpatial) - 0.15) * 4.0, 0.0, 1.0) * motionFactor;
+            float histWeight = mix(0.86, 0.50, motionFactor) * (1.0 - 0.75 * diffDisocc);
+            ao = mix(aoSpatial, aoPrevClamped, histWeight);
+        }
+    }
+
+    ao = clamp(ao, 0.04, 1.0);
+    imageStore(uAoOut, px, vec4(ao));
+
+    // On non-Neural-GI scenes (Studio / AnalyticAmbient / glTF), apply subtle multi-bounce crevice AO
+    if (uGtao.flags.x > 0.5) {
+        vec4 directRgba = imageLoad(uSceneColor, px);
+        vec3 albedo = texelFetch(uAlbedo, px, 0).rgb;
+        vec3 mbAo = MultiBounceAO(ao, albedo);
+        vec3 factor = mix(vec3(1.0), mbAo, 0.55);
+        imageStore(uSceneColor, px, vec4(directRgba.rgb * factor, directRgba.a));
+    }
+}

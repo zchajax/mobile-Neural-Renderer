@@ -44,6 +44,7 @@ public:
     const glm::vec3& GetTarget() const { return mPivot; }
     const glm::mat4& GetView() const { return mView; }
     const glm::mat4& GetProjUnjittered() const { return mProjUnjittered; }
+    const glm::mat4& GetProjJittered() const { return mProjJittered; }
     const glm::mat4& GetViewProjUnjittered() const { return mViewProjUnjittered; }
     const glm::mat4& GetViewProjJittered() const { return mViewProjJittered; }
     const glm::mat4& GetPrevViewProjUnjittered() const { return mPrevViewProjUnjittered; }
@@ -78,6 +79,7 @@ private:
 
     glm::mat4 mView{1.0f};
     glm::mat4 mProjUnjittered{1.0f};
+    glm::mat4 mProjJittered{1.0f};
     glm::mat4 mViewProjUnjittered{1.0f};
     glm::mat4 mViewProjJittered{1.0f};
     glm::mat4 mPrevViewProjUnjittered{1.0f};

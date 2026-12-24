@@ -44,6 +44,7 @@ set(MNR_CORE_SOURCES
     src/neural/MobileNpuBackends.cpp
     src/passes/ShadowMapPass.cpp
     src/passes/GBufferPbrPass.cpp
+    src/passes/GtaoPass.cpp
     src/passes/NeuralFeaturePass.cpp
     src/passes/NeuralGiPass.cpp
     src/passes/TranslucentPass.cpp

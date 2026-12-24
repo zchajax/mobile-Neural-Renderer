@@ -22,6 +22,7 @@ namespace mnr {
 
 class ShadowMapPass;
 class GBufferPbrPass;
+class GtaoPass;
 class NeuralGiPass;
 class TranslucentPass;
 class NeuralUpscalePass;
@@ -65,6 +66,7 @@ public:
     void ResetCameraToSceneDefault();
 
     Camera& GetCamera() { return mCamera; }
+    const Scene& GetScene() const { return mScene; }
     float GetLastDeltaSeconds() const { return mTimer.GetDeltaSeconds(); }
     RenderSettings& GetSettings() { return mSettings; }
     ImGuiOverlay& GetUi() { return mUi; }
@@ -97,6 +99,7 @@ private:
     // Direct pointers to default passes (owned by mGraph)
     ShadowMapPass* mShadowPass = nullptr;
     GBufferPbrPass* mGBufferPass = nullptr;
+    GtaoPass* mGtaoPass = nullptr;
     NeuralGiPass* mGiPass = nullptr;
     TranslucentPass* mTranslucentPass = nullptr;
     NeuralUpscalePass* mUpscalePass = nullptr;
@@ -116,6 +119,7 @@ private:
     float mAppliedRenderScale = 0.5f;
     NeuralMode mLastNeuralMode = NeuralMode::TemporalUpscale;
     bool mLastTaaEnabled = false;
+    bool mLastViewUsedJitter = true;
     VkExtent2D mPendingExtent{1280, 720};
     bool mPendingResize = false;
     bool mVsync = true;

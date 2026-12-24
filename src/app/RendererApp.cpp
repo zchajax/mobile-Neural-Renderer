@@ -4,6 +4,7 @@
 #include "passes/BloomPass.h"
 #include "passes/CompositePass.h"
 #include "passes/GBufferPbrPass.h"
+#include "passes/GtaoPass.h"
 #include "passes/NeuralGiPass.h"
 #include "passes/NeuralMaterialMlpPass.h"
 #include "passes/NeuralUpscalePass.h"
@@ -97,6 +98,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     // Build UE RDG-inspired default research pipeline
     mShadowPass = mGraph.AddPass<ShadowMapPass>();
     mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
+    mGtaoPass = mGraph.AddPass<GtaoPass>();
     mGiPass = mGraph.AddPass<NeuralGiPass>();
     mTranslucentPass = mGraph.AddPass<TranslucentPass>();
     mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
@@ -214,10 +216,13 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
     mTargets.indirectGi = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_IndirectGI");
     mTargets.albedo = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R8G8B8A8_UNORM, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_Albedo");
     mTargets.normalRoughness = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_NormalRoughness");
-    mTargets.motionVectors = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_MotionVectors");
+    mTargets.motionVectors = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_MotionVectorsUv2");
     mTargets.depth = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_D32_SFLOAT,
                                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                         VK_IMAGE_ASPECT_DEPTH_BIT, "RT_Depth");
+    mTargets.aoRaw = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R8_UNORM, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_GtaoRaw");
+    mTargets.aoBuffer = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R8_UNORM, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_GtaoDenoised");
+    mTargets.aoHistory = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R8_UNORM, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_GtaoHistory");
 
     // Mobile Directional Shadow Map (D16_UNORM: half memory & bandwidth on Adreno/Mali/Apple)
     uint32_t shadowRes = static_cast<uint32_t>(std::clamp(mSettings.shadowResolution, 512, 2048));
@@ -262,12 +267,23 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                  VK_ACCESS_SHADER_READ_BIT);
         }
+        VkClearColorValue white{{1.0f, 1.0f, 1.0f, 1.0f}};
+        GpuImage* aoImgs[3] = {&mTargets.aoRaw, &mTargets.aoBuffer, &mTargets.aoHistory};
+        for (auto* im : aoImgs) {
+            rhi::TransitionImage(cmd, *im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            vkCmdClearColorImage(cmd, im->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &range);
+            rhi::TransitionImage(cmd, *im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 VK_ACCESS_SHADER_READ_BIT);
+        }
         rhi::TransitionImage(cmd, mTargets.shadowMap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     });
 
     mTargets.historyIndex = 0;
     mTargets.historyValid = false;
+    mTargets.aoHistoryValid = false;
 }
 
 void RendererApp::DestroyRenderTargets() {
@@ -277,6 +293,9 @@ void RendererApp::DestroyRenderTargets() {
     rhi::DestroyImage(mCtx, mTargets.normalRoughness);
     rhi::DestroyImage(mCtx, mTargets.motionVectors);
     rhi::DestroyImage(mCtx, mTargets.depth);
+    rhi::DestroyImage(mCtx, mTargets.aoRaw);
+    rhi::DestroyImage(mCtx, mTargets.aoBuffer);
+    rhi::DestroyImage(mCtx, mTargets.aoHistory);
     rhi::DestroyImage(mCtx, mTargets.shadowMap);
     rhi::DestroyImage(mCtx, mTargets.bloomPing);
     rhi::DestroyImage(mCtx, mTargets.bloomPong);
@@ -351,6 +370,7 @@ void RendererApp::RenderFrame() {
         mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
                           mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
         mTargets.historyValid = false;
+        mTargets.aoHistoryValid = false;
         mStatusBanner = "Switched scene to: " + mScene.GetName();
     }
 
@@ -412,8 +432,20 @@ void RendererApp::RenderFrame() {
     mSettings.todHour = std::clamp(mSettings.todHour, 5.0f, 20.0f);
     ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
 
-    bool useJitter = mSettings.enableJitter &&
+    // Suppress Halton(2,3) sub-pixel camera jitter on non-temporally-resolved debug views
+    // (Indirect GI, Ambient Occlusion, raw G-Buffer) so debug inspection never flickers at 60Hz,
+    // while keeping jitter active for Final Composite / Split Compare / Error Heatmap (UE5 standard).
+    const bool viewUsesTemporalResolve =
+        (mSettings.debugView == DebugViewMode::FinalComposite) ||
+        (mSettings.debugView == DebugViewMode::SplitCompare) ||
+        (mSettings.debugView == DebugViewMode::ErrorHeatmap);
+    bool useJitter = mSettings.enableJitter && viewUsesTemporalResolve &&
                      (mSettings.neuralMode == NeuralMode::TemporalUpscale || mSettings.enableTaa);
+    if (useJitter != mLastViewUsedJitter) {
+        mLastViewUsedJitter = useJitter;
+        mTargets.historyValid = false;
+        mTargets.aoHistoryValid = false;
+    }
     mCamera.PrepareFrame(mFrameNumber, mTargets.renderExtent, useJitter);
 
     uint32_t imageIndex = 0;
@@ -448,6 +480,8 @@ void RendererApp::RenderFrame() {
         if (mGiPass) {
             tel.giStats = mGiPass->GetFeatureStats();
             tel.giSceneSupported = NeuralGiPass::SceneHasGiModel(mScene.GetPreset());
+            tel.giHasUv2Lightmap = mGiPass->HasUv2Lightmap();
+            tel.giLightmapRes = mGiPass->GetLightmapRes();
         }
         tel.runtimeProbes = mNeuralRuntime.GetProbeReport();
 
@@ -596,6 +630,7 @@ void RendererApp::ResetCameraToSceneDefault() {
     mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
                       mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
     mTargets.historyValid = false;
+    mTargets.aoHistoryValid = false;
 }
 
 void RendererApp::StartBenchmark(uint32_t frames, const std::string& outputDir) {

@@ -22,8 +22,11 @@ struct RenderTargets {
     GpuImage indirectGi;       // R16G16B16A16_SFLOAT (Upsampled indirect GI irradiance for debug & A/B split)
     GpuImage albedo;           // R8G8B8A8_UNORM      (BaseColor + Metallic in A)
     GpuImage normalRoughness;  // R16G16B16A16_SFLOAT (WorldNormal.xyz + Roughness in A)
-    GpuImage motionVectors;    // R16G16_SFLOAT       (Screen-space UV velocity: prevUV - currUV)
+    GpuImage motionVectors;    // R16G16B16A16_SFLOAT (.xy = prevUV - currUV, .zw = Lightmap UV2 or (-1,-1))
     GpuImage depth;            // D32_SFLOAT          (Reversed-Z: 1.0 near, 0.0 far)
+    GpuImage aoRaw;            // R8_UNORM            (Raw 2-slice Mobile GTAO visibility)
+    GpuImage aoBuffer;         // R8_UNORM            (Spatio-temporally denoised Mobile GTAO visibility)
+    GpuImage aoHistory;        // R8_UNORM            (Previous-frame GTAO history for zero-flicker reprojection)
 
     // Full display resolution targets (e.g., 1080p)
     VkExtent2D displayExtent{1280, 720};
@@ -52,8 +55,9 @@ struct RenderTargets {
     VkSampler repeatSampler = VK_NULL_HANDLE;
     VkSampler shadowSampler = VK_NULL_HANDLE; // Hardware PCF compare sampler (sampler2DShadow)
 
-    uint32_t historyIndex = 0; // Toggles 0/1 each frame
-    bool historyValid = false; // Reset on resize / camera cut / mode switch
+    uint32_t historyIndex = 0;  // Toggles 0/1 each frame
+    bool historyValid = false;  // Reset on resize / camera cut / mode switch
+    bool aoHistoryValid = false; // Independent GTAO history flag (works even when NSS & TAA are off!)
 
     GpuImage& CurrentHistoryWrite() { return neuralHistory[historyIndex]; }
     GpuImage& CurrentHistoryRead() { return neuralHistory[1 - historyIndex]; }
