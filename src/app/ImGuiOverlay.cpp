@@ -1,0 +1,261 @@
+#include "app/ImGuiOverlay.h"
+#include "core/Log.h"
+#include "neural/NeuralWeightBank.h"
+
+#if defined(MNR_ENABLE_IMGUI)
+#include <imgui.h>
+#include <imgui_impl_vulkan.h>
+#if defined(MNR_PLATFORM_DESKTOP)
+#include <imgui_impl_glfw.h>
+#include <GLFW/glfw3.h>
+#elif defined(MNR_PLATFORM_ANDROID)
+#include <imgui_impl_android.h>
+#endif
+#endif
+
+namespace mnr {
+
+#if defined(MNR_ENABLE_IMGUI)
+static PFN_vkVoidFunction VolkImGuiLoader(const char* name, void* userData) {
+    VkInstance instance = static_cast<VkInstance>(userData);
+    return vkGetInstanceProcAddr(instance, name);
+}
+#endif
+
+bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint32_t imageCount,
+                              void* nativeWindowHandle, bool isMobileUi) {
+#if !defined(MNR_ENABLE_IMGUI)
+    (void)ctx; (void)renderPass; (void)imageCount; (void)nativeWindowHandle; (void)isMobileUi;
+    return false;
+#else
+    if (ctx.IsHeadless()) return false;
+
+    VkDescriptorPoolSize poolSizes[] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64}
+    };
+    VkDescriptorPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    pci.maxSets = 64;
+    pci.poolSizeCount = 1;
+    pci.pPoolSizes = poolSizes;
+    MNR_VK_CHECK(vkCreateDescriptorPool(ctx.GetDevice(), &pci, nullptr, &mPool));
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ImGui::StyleColorsDark();
+
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 6.0f;
+    style.FrameRounding = 4.0f;
+    style.Colors[ImGuiCol_WindowBg].w = 0.88f;
+    if (isMobileUi) {
+        style.ScaleAllSizes(2.0f);
+        io.FontGlobalScale = 2.0f;
+    }
+
+#if defined(MNR_PLATFORM_DESKTOP)
+    if (nativeWindowHandle) {
+        ImGui_ImplGlfw_InitForVulkan(static_cast<GLFWwindow*>(nativeWindowHandle), true);
+        mHasPlatformBackend = true;
+    }
+#elif defined(MNR_PLATFORM_ANDROID)
+    if (nativeWindowHandle) {
+        ImGui_ImplAndroid_Init(static_cast<ANativeWindow*>(nativeWindowHandle));
+        mHasPlatformBackend = true;
+    }
+#endif
+
+    ImGui_ImplVulkan_LoadFunctions(VolkImGuiLoader, ctx.GetInstance());
+
+    ImGui_ImplVulkan_InitInfo initInfo{};
+    initInfo.Instance = ctx.GetInstance();
+    initInfo.PhysicalDevice = ctx.GetPhysicalDevice();
+    initInfo.Device = ctx.GetDevice();
+    initInfo.QueueFamily = ctx.GetGraphicsQueueFamily();
+    initInfo.Queue = ctx.GetGraphicsQueue();
+    initInfo.DescriptorPool = mPool;
+    initInfo.RenderPass = renderPass;
+    initInfo.MinImageCount = imageCount > 1 ? imageCount : 2;
+    initInfo.ImageCount = imageCount > 1 ? imageCount : 2;
+    initInfo.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+
+    ImGui_ImplVulkan_Init(&initInfo);
+    mInitialized = true;
+    return true;
+#endif
+}
+
+void ImGuiOverlay::Shutdown(VulkanContext& ctx) {
+#if defined(MNR_ENABLE_IMGUI)
+    if (!mInitialized) return;
+    ctx.WaitIdle();
+    ImGui_ImplVulkan_Shutdown();
+    if (mHasPlatformBackend) {
+#if defined(MNR_PLATFORM_DESKTOP)
+        ImGui_ImplGlfw_Shutdown();
+#elif defined(MNR_PLATFORM_ANDROID)
+        ImGui_ImplAndroid_Shutdown();
+#endif
+    }
+    ImGui::DestroyContext();
+    if (mPool != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(ctx.GetDevice(), mPool, nullptr);
+        mPool = VK_NULL_HANDLE;
+    }
+    mInitialized = false;
+#else
+    (void)ctx;
+#endif
+}
+
+void ImGuiOverlay::BeginFrame(VkExtent2D displayExtent, float dt) {
+#if defined(MNR_ENABLE_IMGUI)
+    if (!mInitialized) return;
+    ImGui_ImplVulkan_NewFrame();
+    if (mHasPlatformBackend) {
+#if defined(MNR_PLATFORM_DESKTOP)
+        ImGui_ImplGlfw_NewFrame();
+#elif defined(MNR_PLATFORM_ANDROID)
+        ImGui_ImplAndroid_NewFrame();
+#endif
+    } else {
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(static_cast<float>(displayExtent.width), static_cast<float>(displayExtent.height));
+        io.DeltaTime = dt > 0.0f ? dt : (1.0f / 60.0f);
+    }
+    ImGui::NewFrame();
+#else
+    (void)displayExtent; (void)dt;
+#endif
+}
+
+void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& settings,
+                                      const NeuralWeightBank& weights, const UiTelemetry& t) {
+#if defined(MNR_ENABLE_IMGUI)
+    if (!mInitialized || !settings.showImGui) return;
+
+    ImGui::SetNextWindowPos(ImVec2(14, 14), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(370, 580), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin("Mobile Neural Renderer (MNR Lab)", nullptr, ImGuiWindowFlags_NoCollapse)) {
+        const auto& caps = ctx.GetCaps();
+        ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "%s", caps.deviceName.c_str());
+        ImGui::Text("Vendor: %s | TBDR: %s", caps.vendorName.c_str(), caps.isMobileTileBased ? "YES" : "NO");
+        ImGui::Text("ML Exts: FP16=%d INT8=%d CoopMat=%d ARM_Graph=%d",
+                    caps.supportsFloat16, caps.supportsInt8,
+                    caps.supportsCooperativeMatrix, caps.supportsArmDataGraph);
+        ImGui::Separator();
+
+        ImGui::Text("FPS: %.1f (CPU %.2f ms | GPU %.2f ms)", t.fps, t.cpuFrameMs, t.gpuTotalMs);
+        ImGui::Text("Internal: %ux%u -> Display: %ux%u (%.2fx)",
+                    t.renderExtent.width, t.renderExtent.height,
+                    t.displayExtent.width, t.displayExtent.height, settings.renderScale);
+
+        if (ImGui::CollapsingHeader("Per-Pass GPU Timings", ImGuiTreeNodeFlags_DefaultOpen)) {
+            for (const auto& p : t.passTimings) {
+                ImGui::Text("  %-28s : %.3f ms", p.name.c_str(), p.avgGpuMs);
+            }
+        }
+
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.25f, 1.0f), "Neural Rendering Pipeline");
+
+        const char* neuralModes[] = {
+            "Off (Bilinear Baseline)",
+            "Temporal Neural Upscale (NSS MLP)",
+            "Inline Material/GI MLP (3-Layer)"
+        };
+        int nMode = static_cast<int>(settings.neuralMode);
+        if (ImGui::Combo("Neural Pass", &nMode, neuralModes, 3)) {
+            settings.neuralMode = static_cast<NeuralMode>(nMode);
+        }
+
+        ImGui::SliderFloat("Render Scale", &settings.renderScale, 0.33f, 1.0f, "%.2fx");
+        ImGui::Checkbox("Halton(2,3) Sub-Pixel Jitter", &settings.enableJitter);
+        ImGui::SliderFloat("Neural Strength", &settings.neuralStrength, 0.0f, 2.0f);
+        ImGui::SliderFloat("Temporal Blend", &settings.temporalBlend, 0.0f, 0.96f);
+        ImGui::SliderFloat("Exposure", &settings.exposure, 0.25f, 2.5f);
+
+        const char* activeWeightSrc = (settings.neuralMode == NeuralMode::InlineMaterialMlp)
+                                          ? weights.GetInlineMlpSource().c_str()
+                                          : weights.GetUpscalerSource().c_str();
+        ImGui::TextWrapped("Weights: %s", activeWeightSrc);
+        if (ImGui::Button("Hot-Reload .mnrw Weights")) {
+            settings.requestWeightReload = true;
+        }
+
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.55f, 1.0f), "Inspection & Debug View");
+        const char* debugViews[] = {
+            "Final Composite",
+            "A/B Split (Baseline | Neural)",
+            "Low-Res Scene Color",
+            "G-Buffer: Albedo",
+            "G-Buffer: World Normal",
+            "G-Buffer: Roughness",
+            "G-Buffer: Motion Vectors",
+            "G-Buffer: Reversed-Z Depth",
+            "Error Heatmap (|Neural - Base|)"
+        };
+        int dView = static_cast<int>(settings.debugView);
+        if (ImGui::Combo("Debug View", &dView, debugViews, 9)) {
+            settings.debugView = static_cast<DebugViewMode>(dView);
+        }
+        if (settings.debugView == DebugViewMode::SplitCompare) {
+            ImGui::SliderFloat("Split Wipe", &settings.splitPosition, 0.0f, 1.0f);
+        }
+
+        ImGui::Separator();
+        ImGui::Checkbox("Animate Scene", &settings.animateScene);
+        ImGui::SameLine();
+        ImGui::Checkbox("Auto-Orbit", &settings.autoOrbitCamera);
+
+        if (ImGui::Button("Dump G-Buffer Dataset (PyTorch)")) {
+            settings.requestDatasetDump = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Screenshot PNG")) {
+            settings.requestScreenshot = true;
+        }
+
+        if (!t.statusBanner.empty()) {
+            ImGui::Separator();
+            ImGui::TextWrapped("%s", t.statusBanner.c_str());
+        }
+    }
+    ImGui::End();
+#else
+    (void)ctx; (void)settings; (void)weights; (void)t;
+#endif
+}
+
+void ImGuiOverlay::EndFrameAndRender(VkCommandBuffer cmd) {
+#if defined(MNR_ENABLE_IMGUI)
+    if (!mInitialized) return;
+    ImGui::Render();
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+#else
+    (void)cmd;
+#endif
+}
+
+bool ImGuiOverlay::WantCaptureMouse() const {
+#if defined(MNR_ENABLE_IMGUI)
+    return mInitialized && ImGui::GetIO().WantCaptureMouse;
+#else
+    return false;
+#endif
+}
+
+bool ImGuiOverlay::WantCaptureKeyboard() const {
+#if defined(MNR_ENABLE_IMGUI)
+    return mInitialized && ImGui::GetIO().WantCaptureKeyboard;
+#else
+    return false;
+#endif
+}
+
+} // namespace mnr

@@ -1,0 +1,219 @@
+#include "app/RendererApp.h"
+#include "core/FileSystem.h"
+#include "core/Log.h"
+
+#include <GLFW/glfw3.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace {
+
+struct DesktopInputState {
+    mnr::RendererApp* app = nullptr;
+    bool leftDragging = false;
+    bool rightDragging = false;
+    double lastX = 0.0;
+    double lastY = 0.0;
+};
+
+void PrintHelp() {
+    MNR_LOG_INFO(
+        "MobileNeuralRenderer Desktop CLI:\n"
+        "  --width <px>            Display width (default 1280)\n"
+        "  --height <px>           Display height (default 720)\n"
+        "  --scale <0.25..1.0>     Internal render scale (default 0.5)\n"
+        "  --gltf <path>           Load custom glTF 2.0 / .glb scene\n"
+        "  --mode <off|upscale|mlp>Neural pass mode (default upscale)\n"
+        "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error>\n"
+        "  --weights-upscaler <f>  Load .mnrw upscaler weights\n"
+        "  --weights-mlp <f>       Load .mnrw inline MLP weights\n"
+        "  --headless              Run offscreen without a window\n"
+        "  --frames <N>            Run N frames then exit (default 16 in headless)\n"
+        "  --benchmark <dir>       Run deterministic benchmark & save CSV/JSON\n"
+        "  --dump-dataset <dir>    Dump G-Buffer + Neural dataset on final frame\n"
+        "  --screenshot <png>      Save PNG screenshot on final frame\n"
+        "  --no-vsync              Disable VSync for uncapped FPS measurement");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    // Set executable directory as base search path for shaders/assets
+    std::string exePath = (argc > 0 && argv[0]) ? argv[0] : ".";
+    size_t slash = exePath.find_last_of("/\\");
+    std::string exeDir = (slash != std::string::npos) ? exePath.substr(0, slash) : ".";
+    mnr::FileSystem::SetBaseDir(exeDir);
+    mnr::FileSystem::SetWritableDir(".");
+
+    mnr::AppConfig cfg{};
+    uint32_t maxFrames = 0;
+    std::string benchmarkDir;
+    std::string dumpDatasetDir;
+    std::string screenshotPath;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto nextArg = [&]() -> std::string {
+            return (i + 1 < argc) ? std::string(argv[++i]) : std::string();
+        };
+        if (a == "--help" || a == "-h") { PrintHelp(); return 0; }
+        else if (a == "--width") cfg.width = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
+        else if (a == "--height") cfg.height = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
+        else if (a == "--scale") cfg.initialSettings.renderScale = static_cast<float>(std::atof(nextArg().c_str()));
+        else if (a == "--gltf") cfg.gltfPath = nextArg();
+        else if (a == "--weights-upscaler") cfg.upscalerWeightsPath = nextArg();
+        else if (a == "--weights-mlp") cfg.inlineMlpWeightsPath = nextArg();
+        else if (a == "--headless") cfg.headless = true;
+        else if (a == "--no-vsync") cfg.vsync = false;
+        else if (a == "--frames") maxFrames = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
+        else if (a == "--benchmark") benchmarkDir = nextArg();
+        else if (a == "--dump-dataset") dumpDatasetDir = nextArg();
+        else if (a == "--screenshot") screenshotPath = nextArg();
+        else if (a == "--mode") {
+            std::string m = nextArg();
+            if (m == "off") cfg.initialSettings.neuralMode = mnr::NeuralMode::Off;
+            else if (m == "upscale") cfg.initialSettings.neuralMode = mnr::NeuralMode::TemporalUpscale;
+            else if (m == "mlp") cfg.initialSettings.neuralMode = mnr::NeuralMode::InlineMaterialMlp;
+        } else if (a == "--view") {
+            std::string v = nextArg();
+            if (v == "final") cfg.initialSettings.debugView = mnr::DebugViewMode::FinalComposite;
+            else if (v == "split") cfg.initialSettings.debugView = mnr::DebugViewMode::SplitCompare;
+            else if (v == "lowres") cfg.initialSettings.debugView = mnr::DebugViewMode::SceneColorLowRes;
+            else if (v == "albedo") cfg.initialSettings.debugView = mnr::DebugViewMode::Albedo;
+            else if (v == "normal") cfg.initialSettings.debugView = mnr::DebugViewMode::WorldNormal;
+            else if (v == "roughness") cfg.initialSettings.debugView = mnr::DebugViewMode::Roughness;
+            else if (v == "motion") cfg.initialSettings.debugView = mnr::DebugViewMode::MotionVectors;
+            else if (v == "depth") cfg.initialSettings.debugView = mnr::DebugViewMode::Depth;
+            else if (v == "error") cfg.initialSettings.debugView = mnr::DebugViewMode::ErrorHeatmap;
+        }
+    }
+
+    if (cfg.headless && maxFrames == 0) {
+        maxFrames = benchmarkDir.empty() ? 16 : 120;
+    }
+
+    GLFWwindow* window = nullptr;
+    if (!cfg.headless) {
+        if (!glfwInit()) {
+            MNR_LOG_ERROR("glfwInit failed.");
+            return 1;
+        }
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+        window = glfwCreateWindow(static_cast<int>(cfg.width), static_cast<int>(cfg.height),
+                                  "Mobile Neural Renderer (Vulkan Desktop / Mobile Testbed)", nullptr, nullptr);
+        if (!window) {
+            MNR_LOG_ERROR("glfwCreateWindow failed.");
+            glfwTerminate();
+            return 1;
+        }
+
+        uint32_t extCount = 0;
+        const char** exts = glfwGetRequiredInstanceExtensions(&extCount);
+        for (uint32_t i = 0; i < extCount; ++i) {
+            cfg.extraInstanceExtensions.push_back(exts[i]);
+        }
+        cfg.createSurfaceFn = [window](VkInstance inst) -> VkSurfaceKHR {
+            VkSurfaceKHR surf = VK_NULL_HANDLE;
+            if (glfwCreateWindowSurface(inst, window, nullptr, &surf) != VK_SUCCESS) return VK_NULL_HANDLE;
+            return surf;
+        };
+        cfg.nativeWindowHandle = window;
+    }
+
+    mnr::RendererApp app;
+    if (!app.Initialize(cfg)) {
+        MNR_LOG_ERROR("RendererApp initialization failed.");
+        if (window) { glfwDestroyWindow(window); glfwTerminate(); }
+        return 1;
+    }
+
+    DesktopInputState input{};
+    input.app = &app;
+
+    if (window) {
+        glfwSetWindowUserPointer(window, &input);
+        glfwSetFramebufferSizeCallback(window, [](GLFWwindow* w, int width, int height) {
+            auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
+            if (st && st->app && width > 0 && height > 0) {
+                st->app->OnWindowResized(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+            }
+        });
+        glfwSetMouseButtonCallback(window, [](GLFWwindow* w, int button, int action, int /*mods*/) {
+            auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
+            if (!st || !st->app) return;
+            if (st->app->GetUi().WantCaptureMouse()) {
+                st->leftDragging = st->rightDragging = false;
+                return;
+            }
+            if (button == GLFW_MOUSE_BUTTON_LEFT) st->leftDragging = (action == GLFW_PRESS);
+            if (button == GLFW_MOUSE_BUTTON_RIGHT) st->rightDragging = (action == GLFW_PRESS);
+            glfwGetCursorPos(w, &st->lastX, &st->lastY);
+        });
+        glfwSetCursorPosCallback(window, [](GLFWwindow* w, double x, double y) {
+            auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
+            if (!st || !st->app) return;
+            double dx = x - st->lastX;
+            double dy = y - st->lastY;
+            st->lastX = x;
+            st->lastY = y;
+            if (st->app->GetUi().WantCaptureMouse()) return;
+            if (st->leftDragging) {
+                st->app->GetCamera().Orbit(static_cast<float>(-dx * 0.28), static_cast<float>(dy * 0.25));
+            } else if (st->rightDragging) {
+                st->app->GetCamera().Pan(static_cast<float>(dx), static_cast<float>(dy));
+            }
+        });
+        glfwSetScrollCallback(window, [](GLFWwindow* w, double /*xoff*/, double yoff) {
+            auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
+            if (!st || !st->app || st->app->GetUi().WantCaptureMouse()) return;
+            st->app->GetCamera().Zoom(static_cast<float>(yoff));
+        });
+    }
+
+    if (!benchmarkDir.empty()) {
+        app.StartBenchmark(maxFrames > 0 ? maxFrames : 120, benchmarkDir);
+    }
+
+    uint32_t renderedFrames = 0;
+    while (true) {
+        if (window) {
+            glfwPollEvents();
+            if (glfwWindowShouldClose(window)) break;
+            if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) break;
+
+            if (!app.GetUi().WantCaptureKeyboard()) {
+                float f = (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS ? 1.0f : 0.0f) -
+                          (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS ? 1.0f : 0.0f);
+                float r = (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS ? 1.0f : 0.0f) -
+                          (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS ? 1.0f : 0.0f);
+                float u = (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS ? 1.0f : 0.0f) -
+                          (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS ? 1.0f : 0.0f);
+                if (f != 0.0f || r != 0.0f || u != 0.0f) {
+                    app.GetCamera().MoveLocal(f, r, u, 1.0f / 60.0f);
+                }
+            }
+        }
+
+        app.RenderFrame();
+        ++renderedFrames;
+
+        if (!benchmarkDir.empty() && app.IsBenchmarkFinished()) break;
+        if (maxFrames > 0 && renderedFrames >= maxFrames) break;
+    }
+
+    if (!dumpDatasetDir.empty()) {
+        app.DumpDataset(dumpDatasetDir);
+    }
+    if (!screenshotPath.empty()) {
+        app.SaveScreenshot(screenshotPath);
+    }
+
+    app.Shutdown();
+    if (window) {
+        glfwDestroyWindow(window);
+        glfwTerminate();
+    }
+    return 0;
+}

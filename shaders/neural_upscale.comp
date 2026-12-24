@@ -1,0 +1,163 @@
+#version 450
+#include "common/scene_common.glsl"
+
+// Mobile-friendly 8x8 workgroup (64 threads = 1x Adreno/Mali wave or 2x 32-wide waves)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uLowResColor;
+layout(set = 0, binding = 1) uniform sampler2D uHistoryColor;
+layout(set = 0, binding = 2) uniform sampler2D uMotionVectors;
+layout(set = 0, binding = 3) uniform sampler2D uDepth;
+layout(set = 0, binding = 4) uniform sampler2D uNormalRoughness;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOutputColor;
+
+// Packed .mnrw Tiny Residual MLP weights: 12 -> 16 (ReLU) -> 4 (276 floats = 1.1 KB, stays in GPU L1 cache)
+layout(std430, set = 0, binding = 6) readonly buffer UpscalerWeights {
+    float W[];
+};
+
+layout(push_constant) uniform UpscalePush {
+    vec4 renderSizeInvSize;
+    vec4 displaySizeInvSize;
+    vec4 params; // x=historyValid, y=neuralStrength, z=temporalBlendMax, w=jitterX
+    vec4 jitterYPad; // x=jitterY
+} uPC;
+
+// Catmull-Rom 5-tap history filter (prevents temporal blur when reprojecting)
+vec3 SampleHistorySharp(vec2 uv) {
+    vec2 texSize = uPC.displaySizeInvSize.xy;
+    vec2 invTexSize = uPC.displaySizeInvSize.zw;
+    vec2 pos = uv * texSize;
+    vec2 tc1 = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - tc1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 tc0 = (tc1 - 1.0) * invTexSize;
+    vec2 tc3 = (tc1 + 2.0) * invTexSize;
+    vec2 tc12 = (tc1 + w2 / max(w12, vec2(1e-4))) * invTexSize;
+
+    vec3 res = vec3(0.0);
+    res += texture(uHistoryColor, vec2(tc12.x, tc0.y)).rgb  * (w12.x * w0.y);
+    res += texture(uHistoryColor, vec2(tc0.x,  tc12.y)).rgb * (w0.x  * w12.y);
+    res += texture(uHistoryColor, vec2(tc12.x, tc12.y)).rgb * (w12.x * w12.y);
+    res += texture(uHistoryColor, vec2(tc3.x,  tc12.y)).rgb * (w3.x  * w12.y);
+    res += texture(uHistoryColor, vec2(tc12.x, tc3.y)).rgb  * (w12.x * w3.y);
+
+    float norm = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(res / max(norm, 1e-4), vec3(0.0));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = ivec2(uPC.displaySizeInvSize.xy + 0.5);
+    if (px.x >= outSize.x || px.y >= outSize.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * uPC.displaySizeInvSize.zw;
+    vec2 invLow = uPC.renderSizeInvSize.zw;
+    // Compensate Halton sub-pixel jitter: P[2][0] shifts rasterized UV by -jitterUv, so read at (uv - jitterUv)
+    vec2 jitterUv = vec2(uPC.params.w, uPC.jitterYPad.x);
+    vec2 sampleUv = clamp(uv - jitterUv, vec2(0.0), vec2(1.0));
+
+    // 1. Sample 3x3 low-res neighborhood for variance clipping & spatial detail features
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 cMin = vec3(1e9);
+    vec3 cMax = vec3(-1e9);
+    vec3 centerCol = vec3(0.0);
+
+    // Closest depth dilated velocity (reduces edge ghosting, same principle as UE TSR / Arm NSS)
+    float bestDepth = -1.0;
+    vec2 bestMvUv = uv;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 sUv = clamp(sampleUv + vec2(dx, dy) * invLow, vec2(0.0), vec2(1.0));
+            vec3 c = max(texture(uLowResColor, sUv).rgb, vec3(0.0));
+            if (dx == 0 && dy == 0) centerCol = c;
+            m1 += c;
+            m2 += c * c;
+            cMin = min(cMin, c);
+            cMax = max(cMax, c);
+
+            vec2 dUv = clamp(uv + vec2(dx, dy) * invLow, vec2(0.0), vec2(1.0));
+            float d = texture(uDepth, dUv).r; // Reversed-Z: larger = closer
+            if (d > bestDepth) {
+                bestDepth = d;
+                bestMvUv = dUv;
+            }
+        }
+    }
+
+    vec3 meanCol = m1 / 9.0;
+    vec3 sigma = sqrt(max(m2 / 9.0 - meanCol * meanCol, vec3(0.0)));
+    vec3 clipMin = max(cMin, meanCol - 1.25 * sigma);
+    vec3 clipMax = min(cMax, meanCol + 1.25 * sigma);
+
+    // 2. Motion-reprojected history sample
+    vec2 motion = texture(uMotionVectors, bestMvUv).rg;
+    vec2 prevUv = uv + motion;
+    bool inBounds = (uPC.params.x > 0.5) &&
+                    prevUv.x >= 0.0 && prevUv.x <= 1.0 &&
+                    prevUv.y >= 0.0 && prevUv.y <= 1.0;
+
+    vec3 historyCol = inBounds ? SampleHistorySharp(prevUv) : centerCol;
+    vec3 clampedHist = clamp(historyCol, clipMin, clipMax);
+
+    // Normal/depth discontinuity cue for disocclusion awareness
+    vec3 nC = texture(uNormalRoughness, uv).xyz;
+    vec3 nR = texture(uNormalRoughness, clamp(uv + vec2(invLow.x, 0.0), vec2(0.0), vec2(1.0))).xyz;
+    vec3 nU = texture(uNormalRoughness, clamp(uv + vec2(0.0, invLow.y), vec2(0.0), vec2(1.0))).xyz;
+    float edgeCue = clamp(1.0 - min(dot(nC, nR), dot(nC, nU)), 0.0, 1.0);
+
+    // 3. Build 12-dim log-space feature vector for Tiny Residual MLP
+    vec3 currLog = log(vec3(1.0) + centerCol);
+    vec3 histLog = log(vec3(1.0) + clampedHist);
+    vec3 meanLog = log(vec3(1.0) + meanCol);
+    vec3 detailLog = currLog - meanLog;
+
+    float x[12];
+    x[0] = currLog.r;   x[1] = currLog.g;   x[2] = currLog.b;
+    x[3] = histLog.r;   x[4] = histLog.g;   x[5] = histLog.b;
+    x[6] = detailLog.r; x[7] = detailLog.g; x[8] = detailLog.b;
+    x[9] = clamp(Luminance(sigma) * 2.0, 0.0, 1.0);
+    x[10] = clamp(length(motion) * 32.0, 0.0, 1.0);
+    x[11] = edgeCue;
+
+    // Layer 1: 12 -> 16 + ReLU (W1 at 0..191, b1 at 192..207)
+    float h[16];
+    for (int o = 0; o < 16; ++o) {
+        float acc = W[192 + o];
+        int row = o * 12;
+        for (int i = 0; i < 12; ++i) {
+            acc += W[row + i] * x[i];
+        }
+        h[o] = max(acc, 0.0);
+    }
+
+    // Layer 2: 16 -> 4 (W2 at 208..271, b2 at 272..275)
+    float y[4];
+    for (int o = 0; o < 4; ++o) {
+        float acc = W[272 + o];
+        int row = 208 + o * 16;
+        for (int i = 0; i < 16; ++i) {
+            acc += W[row + i] * h[i];
+        }
+        y[o] = acc;
+    }
+
+    float learnedAlpha = 1.0 / (1.0 + exp(-y[3]));
+    float histWeight = inBounds ? clamp(learnedAlpha * uPC.params.z, 0.0, 0.96) : 0.0;
+
+    vec3 temporalLog = mix(currLog, histLog, histWeight);
+    vec3 neuralLog = temporalLog + uPC.params.y * clamp(vec3(y[0], y[1], y[2]), vec3(-0.35), vec3(0.35));
+    vec3 reconstructed = max(exp(neuralLog) - vec3(1.0), vec3(0.0));
+
+    imageStore(uOutputColor, px, vec4(reconstructed, 1.0));
+}

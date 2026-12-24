@@ -1,0 +1,52 @@
+# Build directories
+build/
+build-*/
+out/
+cmake-build-*/
+
+# Local downloaded tools (portable CMake/Ninja/etc.)
+.tools/
+
+# IDE & OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+.DS_Store
+Thumbs.db
+
+# Android Gradle
+android/.gradle/
+android/local.properties
+android/app/build/
+android/app/.cxx/
+android/build/
+*.apk
+*.aab
+
+# iOS Xcode
+ios/build/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+
+# Research outputs & dumps (keep repo lean)
+dumps/
+benchmarks/
+outputs/
+*.pfm
+*.exr
+*.mnrw
+!assets/weights/default_*.mnrw
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.pt
+*.pth
+*.onnx

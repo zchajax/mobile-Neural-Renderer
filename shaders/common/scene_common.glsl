@@ -1,0 +1,48 @@
+// Shared UBO & helper definitions for Mobile Neural Renderer (Vulkan 1.1 / GLSL 450)
+#ifndef MNR_SCENE_COMMON_GLSL
+#define MNR_SCENE_COMMON_GLSL
+
+struct FrameUniforms {
+    mat4 viewProjJittered;
+    mat4 viewProjUnjittered;
+    mat4 prevViewProjUnjittered;
+    vec4 cameraPosTime;      // xyz = camera world pos, w = elapsed time
+    vec4 renderSizeInvSize;  // xy = renderExtent, zw = 1 / renderExtent
+    vec4 displaySizeInvSize; // xy = displayExtent, zw = 1 / displayExtent
+    vec4 jitterParams;       // xy = jitterUv, zw = jitterPixels
+    vec4 sunDirIntensity;    // xyz = light dir (toward light), w = intensity
+};
+
+// ACES Filmic Tonemapping (Narkowicz approximation, matches UE look)
+vec3 AcesTonemap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+vec3 LinearToSrgb(vec3 c) {
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), c));
+}
+
+float Luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Fast Turbo-like heatmap for Error / Motion / Neural residual inspection
+vec3 HeatColor(float v) {
+    v = clamp(v, 0.0, 1.0);
+    vec3 c0 = vec3(0.08, 0.10, 0.35);
+    vec3 c1 = vec3(0.05, 0.70, 0.85);
+    vec3 c2 = vec3(0.95, 0.88, 0.15);
+    vec3 c3 = vec3(0.95, 0.18, 0.12);
+    if (v < 0.33) return mix(c0, c1, v / 0.33);
+    if (v < 0.66) return mix(c1, c2, (v - 0.33) / 0.33);
+    return mix(c2, c3, (v - 0.66) / 0.34);
+}
+
+#endif

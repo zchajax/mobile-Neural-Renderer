@@ -1,0 +1,104 @@
+#pragma once
+
+#include "app/ImGuiOverlay.h"
+#include "core/Timer.h"
+#include "core/Types.h"
+#include "neural/NeuralWeightBank.h"
+#include "render_graph/RenderGraph.h"
+#include "research/BenchmarkRunner.h"
+#include "rhi/GpuProfiler.h"
+#include "rhi/VulkanContext.h"
+#include "rhi/VulkanSwapchain.h"
+#include "scene/Camera.h"
+#include "scene/Scene.h"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace mnr {
+
+class GBufferPbrPass;
+class NeuralUpscalePass;
+class NeuralMaterialMlpPass;
+class CompositePass;
+
+struct AppConfig {
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    bool headless = false;
+    bool isMobileUi = false;
+    bool vsync = true;
+    std::string gltfPath;
+    std::string upscalerWeightsPath;
+    std::string inlineMlpWeightsPath;
+    RenderSettings initialSettings;
+    std::vector<const char*> extraInstanceExtensions;
+    std::function<VkSurfaceKHR(VkInstance)> createSurfaceFn;
+    void* nativeWindowHandle = nullptr;
+};
+
+class RendererApp {
+public:
+    bool Initialize(const AppConfig& config);
+    void Shutdown();
+
+    void OnWindowResized(uint32_t width, uint32_t height);
+    void RenderFrame();
+
+    // Research utilities callable from CLI or mobile triggers
+    void StartBenchmark(uint32_t frames, const std::string& outputDir);
+    bool IsBenchmarkFinished() const { return mBenchmark.IsFinished(); }
+    bool DumpDataset(const std::string& outputDir);
+    bool SaveScreenshot(const std::string& pngPath);
+
+    Camera& GetCamera() { return mCamera; }
+    RenderSettings& GetSettings() { return mSettings; }
+    ImGuiOverlay& GetUi() { return mUi; }
+    const VulkanContext& GetContext() const { return mCtx; }
+    RenderGraph& GetRenderGraph() { return mGraph; }
+
+private:
+    void CreateSyncObjects();
+    void DestroySyncObjects();
+    void CreateRenderTargets(VkExtent2D displayExtent, float renderScale);
+    void DestroyRenderTargets();
+    void HandlePendingResizeOrScaleChange();
+
+    VulkanContext mCtx;
+    VulkanSwapchain mSwapchain;
+    RenderTargets mTargets;
+    GpuProfiler mProfiler;
+    Scene mScene;
+    Camera mCamera;
+    NeuralWeightBank mWeights;
+    RenderGraph mGraph;
+    ImGuiOverlay mUi;
+    BenchmarkRunner mBenchmark;
+    FrameTimer mTimer;
+
+    // Direct pointers to default passes (owned by mGraph)
+    GBufferPbrPass* mGBufferPass = nullptr;
+    NeuralUpscalePass* mUpscalePass = nullptr;
+    NeuralMaterialMlpPass* mMlpPass = nullptr;
+    CompositePass* mCompositePass = nullptr;
+
+    VkCommandPool mCmdPool = VK_NULL_HANDLE;
+    VkCommandBuffer mCmdBuffers[kMaxFramesInFlight]{};
+    VkSemaphore mImageAvailableSems[kMaxFramesInFlight]{};
+    VkSemaphore mRenderFinishedSems[kMaxFramesInFlight]{};
+    VkFence mInFlightFences[kMaxFramesInFlight]{};
+
+    RenderSettings mSettings;
+    float mAppliedRenderScale = 0.5f;
+    NeuralMode mLastNeuralMode = NeuralMode::TemporalUpscale;
+    VkExtent2D mPendingExtent{1280, 720};
+    bool mPendingResize = false;
+    bool mVsync = true;
+    uint32_t mFrameIndex = 0;
+    uint64_t mFrameNumber = 0;
+    std::string mStatusBanner;
+    bool mInitialized = false;
+};
+
+} // namespace mnr

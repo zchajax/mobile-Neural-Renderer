@@ -1,0 +1,89 @@
+#version 450
+#include "common/scene_common.glsl"
+
+// Per-pixel 3-layer inline Tiny MLP Compute Shader (12 -> 16 -> 16 -> 3)
+// Clean research template for: NTC (Neural Texture Compression), Neural Material/BRDF,
+// Neural Radiance Cache (NRC), and learned Neural Post-Processing!
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSceneColor;
+layout(set = 0, binding = 1) uniform sampler2D uAlbedo;
+layout(set = 0, binding = 2) uniform sampler2D uNormalRoughness;
+layout(set = 0, binding = 3) uniform sampler2D uDepth;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uOutputColor;
+
+// Packed .mnrw weights: 531 floats (2.1 KB)
+// W1[16*12]=0..191, b1[16]=192..207, W2[16*16]=208..463, b2[16]=464..479, W3[3*16]=480..527, b3[3]=528..530
+layout(std430, set = 0, binding = 5) readonly buffer InlineMlpWeights {
+    float W[];
+};
+
+layout(push_constant) uniform MlpPush {
+    vec4 displaySizeInvSize;
+    vec4 params; // x = neuralStrength
+} uPC;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = ivec2(uPC.displaySizeInvSize.xy + 0.5);
+    if (px.x >= outSize.x || px.y >= outSize.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * uPC.displaySizeInvSize.zw;
+
+    vec3 baseColor = max(texture(uSceneColor, uv).rgb, vec3(0.0));
+    vec4 albMet = texture(uAlbedo, uv);
+    vec4 nrmRgh = texture(uNormalRoughness, uv);
+    float depth = texture(uDepth, uv).r;
+
+    // Skip neural surface shading on background sky pixels (Reversed-Z depth == 0)
+    if (depth <= 1e-5) {
+        imageStore(uOutputColor, px, vec4(baseColor, 1.0));
+        return;
+    }
+
+    vec3 logCol = log(vec3(1.0) + baseColor);
+
+    float x[12];
+    x[0] = logCol.r;      x[1] = logCol.g;      x[2] = logCol.b;
+    x[3] = albMet.r;      x[4] = albMet.g;      x[5] = albMet.b;
+    x[6] = nrmRgh.x;      x[7] = nrmRgh.y;      x[8] = nrmRgh.z;
+    x[9] = nrmRgh.w;      // roughness
+    x[10] = albMet.a;     // metallic
+    x[11] = depth;
+
+    // Layer 1: 12 -> 16 (ReLU)
+    float h1[16];
+    for (int o = 0; o < 16; ++o) {
+        float acc = W[192 + o];
+        int row = o * 12;
+        for (int i = 0; i < 12; ++i) {
+            acc += W[row + i] * x[i];
+        }
+        h1[o] = max(acc, 0.0);
+    }
+
+    // Layer 2: 16 -> 16 (ReLU)
+    float h2[16];
+    for (int o = 0; o < 16; ++o) {
+        float acc = W[464 + o];
+        int row = 208 + o * 16;
+        for (int i = 0; i < 16; ++i) {
+            acc += W[row + i] * h1[i];
+        }
+        h2[o] = max(acc, 0.0);
+    }
+
+    // Layer 3: 16 -> 3 (Residual HDR output)
+    vec3 residual;
+    for (int o = 0; o < 3; ++o) {
+        float acc = W[528 + o];
+        int row = 480 + o * 16;
+        for (int i = 0; i < 16; ++i) {
+            acc += W[row + i] * h2[i];
+        }
+        residual[o] = acc;
+    }
+
+    vec3 outCol = max(baseColor + uPC.params.x * residual, vec3(0.0));
+    imageStore(uOutputColor, px, vec4(outCol, 1.0));
+}

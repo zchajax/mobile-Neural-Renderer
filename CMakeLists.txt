@@ -1,0 +1,143 @@
+cmake_minimum_required(VERSION 3.20)
+project(MobileNeuralRenderer VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Platform detection
+if(ANDROID)
+    set(MNR_PLATFORM_ANDROID ON)
+    set(MNR_MOBILE ON)
+elseif(IOS)
+    set(MNR_PLATFORM_IOS ON)
+    set(MNR_MOBILE ON)
+else()
+    set(MNR_PLATFORM_DESKTOP ON)
+    set(MNR_MOBILE OFF)
+endif()
+
+option(MNR_ENABLE_VALIDATION "Enable Vulkan validation layers in Debug builds when available" ON)
+option(MNR_ENABLE_IMGUI "Enable ImGui research control overlay" ON)
+option(MNR_COMPILE_SHADERS "Compile GLSL shaders to SPIR-V at build time" ON)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+include(Dependencies)
+include(Shaders)
+
+# Core library shared across Desktop, Android, and iOS
+set(MNR_CORE_SOURCES
+    src/core/Log.cpp
+    src/core/FileSystem.cpp
+    src/rhi/VulkanContext.cpp
+    src/rhi/VulkanSwapchain.cpp
+    src/rhi/VulkanResources.cpp
+    src/rhi/VulkanPipeline.cpp
+    src/rhi/GpuProfiler.cpp
+    src/render_graph/RenderGraph.cpp
+    src/scene/Camera.cpp
+    src/scene/Scene.cpp
+    src/neural/NeuralWeightBank.cpp
+    src/passes/GBufferPbrPass.cpp
+    src/passes/NeuralUpscalePass.cpp
+    src/passes/NeuralMaterialMlpPass.cpp
+    src/passes/CompositePass.cpp
+    src/research/DatasetDumper.cpp
+    src/research/BenchmarkRunner.cpp
+    src/app/RendererApp.cpp
+)
+
+if(MNR_ENABLE_IMGUI)
+    list(APPEND MNR_CORE_SOURCES src/app/ImGuiOverlay.cpp)
+endif()
+
+add_library(mnr_core STATIC ${MNR_CORE_SOURCES})
+
+target_include_directories(mnr_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_compile_definitions(mnr_core PUBLIC
+    GLM_FORCE_RADIANS
+    GLM_FORCE_DEPTH_ZERO_TO_ONE
+    GLM_ENABLE_EXPERIMENTAL
+    VK_NO_PROTOTYPES
+    $<$<BOOL:${MNR_PLATFORM_DESKTOP}>:MNR_PLATFORM_DESKTOP=1>
+    $<$<BOOL:${MNR_PLATFORM_ANDROID}>:MNR_PLATFORM_ANDROID=1>
+    $<$<BOOL:${MNR_PLATFORM_IOS}>:MNR_PLATFORM_IOS=1>
+    $<$<BOOL:${MNR_MOBILE}>:MNR_MOBILE=1>
+    $<$<BOOL:${MNR_ENABLE_IMGUI}>:MNR_ENABLE_IMGUI=1>
+    $<$<BOOL:${MNR_ENABLE_VALIDATION}>:MNR_ENABLE_VALIDATION=1>
+)
+
+if(MSVC)
+    target_compile_options(mnr_core PRIVATE /W3 /MP /utf-8 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX)
+else()
+    target_compile_options(mnr_core PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+endif()
+
+target_link_libraries(mnr_core PUBLIC
+    Vulkan::Headers
+    volk_headers
+    vma_lib
+    glm::glm
+    cgltf_lib
+    stb_lib
+)
+
+if(MNR_ENABLE_IMGUI)
+    target_link_libraries(mnr_core PUBLIC imgui_lib)
+endif()
+
+if(MNR_PLATFORM_DESKTOP)
+    target_link_libraries(mnr_core PUBLIC glfw)
+elseif(MNR_PLATFORM_ANDROID)
+    find_library(ANDROID_LIB android REQUIRED)
+    find_library(LOG_LIB log REQUIRED)
+    target_link_libraries(mnr_core PUBLIC ${ANDROID_LIB} ${LOG_LIB})
+elseif(MNR_PLATFORM_IOS)
+    # MoltenVK is linked at the iOS app target level (ios/CMakeLists.txt)
+    target_compile_definitions(mnr_core PUBLIC VK_USE_PLATFORM_IOS_MVK=1 VK_USE_PLATFORM_METAL_EXT=1)
+endif()
+
+# Shader compilation target
+if(MNR_COMPILE_SHADERS)
+    mnr_add_shader_target(mnr_shaders
+        SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+        OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders_spv"
+    )
+    add_dependencies(mnr_core mnr_shaders)
+endif()
+
+# Platform entry targets
+if(MNR_PLATFORM_DESKTOP)
+    add_executable(MobileNeuralRenderer src/platform/desktop_main.cpp)
+    target_link_libraries(MobileNeuralRenderer PRIVATE mnr_core)
+    if(MSVC)
+        target_compile_options(MobileNeuralRenderer PRIVATE /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX)
+    endif()
+
+    # Copy compiled shaders next to executable
+    if(MNR_COMPILE_SHADERS)
+        add_custom_command(TARGET MobileNeuralRenderer POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MobileNeuralRenderer>/shaders"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_BINARY_DIR}/shaders_spv"
+                "$<TARGET_FILE_DIR:MobileNeuralRenderer>/shaders"
+            COMMENT "Copying compiled SPIR-V shaders to output directory"
+        )
+    endif()
+elseif(MNR_PLATFORM_ANDROID)
+    # Android NativeActivity shared library
+    set(ANDROID_NATIVE_APP_GLUE_DIR "${ANDROID_NDK}/sources/android/native_app_glue")
+    add_library(native_app_glue STATIC "${ANDROID_NATIVE_APP_GLUE_DIR}/android_native_app_glue.c")
+    target_include_directories(native_app_glue PUBLIC "${ANDROID_NATIVE_APP_GLUE_DIR}")
+
+    add_library(mnr_android SHARED src/platform/android_main.cpp)
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -u ANativeActivity_onCreate")
+    target_link_libraries(mnr_android PRIVATE mnr_core native_app_glue)
+elseif(MNR_PLATFORM_IOS)
+    add_library(mnr_ios STATIC src/platform/ios_bridge.cpp)
+    target_link_libraries(mnr_ios PUBLIC mnr_core)
+endif()

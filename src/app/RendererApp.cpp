@@ -1,0 +1,462 @@
+#include "app/RendererApp.h"
+#include "core/FileSystem.h"
+#include "core/Log.h"
+#include "passes/CompositePass.h"
+#include "passes/GBufferPbrPass.h"
+#include "passes/NeuralMaterialMlpPass.h"
+#include "passes/NeuralUpscalePass.h"
+#include "research/DatasetDumper.h"
+#include "rhi/VulkanResources.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace mnr {
+
+bool RendererApp::Initialize(const AppConfig& config) {
+    mSettings = config.initialSettings;
+    mAppliedRenderScale = std::clamp(mSettings.renderScale, 0.25f, 1.0f);
+    mLastNeuralMode = mSettings.neuralMode;
+    mVsync = config.vsync;
+    mPendingExtent = {config.width, config.height};
+
+    VulkanInitParams vkParams{};
+    vkParams.appName = "MobileNeuralRenderer";
+    vkParams.headless = config.headless;
+    vkParams.extraInstanceExtensions = config.extraInstanceExtensions;
+    vkParams.createSurfaceFn = config.createSurfaceFn;
+
+    if (!mCtx.Initialize(vkParams)) {
+        return false;
+    }
+
+    VkExtent2D displayExtent{config.width, config.height};
+    VkFormat outputFormat = VK_FORMAT_R8G8B8A8_UNORM;
+
+    if (!config.headless) {
+        if (!mSwapchain.Create(mCtx, config.width, config.height, mVsync)) {
+            return false;
+        }
+        displayExtent = mSwapchain.GetExtent();
+        outputFormat = mSwapchain.GetFormat();
+    }
+
+    CreateSyncObjects();
+    mProfiler.Initialize(mCtx);
+
+    // Create shared samplers once
+    mTargets.linearSampler = rhi::CreateSampler(mCtx, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    mTargets.nearestSampler = rhi::CreateSampler(mCtx, VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    mTargets.repeatSampler = rhi::CreateSampler(mCtx, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT);
+
+    CreateRenderTargets(displayExtent, mAppliedRenderScale);
+
+    // Load scene (custom glTF or built-in PBR showcase)
+    if (!config.gltfPath.empty()) {
+        if (!mScene.LoadGltf(mCtx, config.gltfPath)) {
+            mScene.BuildShowcaseScene(mCtx);
+        }
+    } else {
+        mScene.BuildShowcaseScene(mCtx);
+    }
+
+    mCamera.SetAspect(static_cast<float>(displayExtent.width) / static_cast<float>(displayExtent.height));
+    mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(), 22.0f, 18.0f);
+
+    // Initialize neural weights (.mnrw or analytic bootstrap)
+    mWeights.Initialize(mCtx);
+    if (!config.upscalerWeightsPath.empty()) {
+        mWeights.LoadUpscalerWeights(mCtx, config.upscalerWeightsPath);
+    }
+    if (!config.inlineMlpWeightsPath.empty()) {
+        mWeights.LoadInlineMlpWeights(mCtx, config.inlineMlpWeightsPath);
+    }
+
+    // Build UE RDG-inspired default research pipeline
+    mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
+    mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
+    mMlpPass = mGraph.AddPass<NeuralMaterialMlpPass>();
+    mCompositePass = mGraph.AddPass<CompositePass>();
+
+    mGraph.InitializeAll(mCtx, mTargets, outputFormat);
+
+    mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
+    mUpscalePass->BindWeightBuffer(mCtx, mWeights.GetUpscalerBuffer());
+    mMlpPass->BindWeightBuffer(mCtx, mWeights.GetInlineMlpBuffer());
+
+    if (config.headless) {
+        mCompositePass->SetOutputViews(mCtx, {mTargets.headlessColor.view}, displayExtent);
+    } else {
+        std::vector<VkImageView> views;
+        for (uint32_t i = 0; i < mSwapchain.GetImageCount(); ++i) {
+            views.push_back(mSwapchain.GetImageView(i));
+        }
+        mCompositePass->SetOutputViews(mCtx, views, displayExtent);
+        mUi.Initialize(mCtx, mCompositePass->GetRenderPass(), mSwapchain.GetImageCount(),
+                       config.nativeWindowHandle, config.isMobileUi);
+    }
+
+    mInitialized = true;
+    MNR_LOG_INFO("MobileNeuralRenderer initialized (%ux%u, renderScale=%.2f, headless=%d)",
+                 displayExtent.width, displayExtent.height, mAppliedRenderScale, config.headless ? 1 : 0);
+    return true;
+}
+
+void RendererApp::CreateSyncObjects() {
+    VkCommandPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = mCtx.GetGraphicsQueueFamily();
+    MNR_VK_CHECK(vkCreateCommandPool(mCtx.GetDevice(), &pci, nullptr, &mCmdPool));
+
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = mCmdPool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = kMaxFramesInFlight;
+    MNR_VK_CHECK(vkAllocateCommandBuffers(mCtx.GetDevice(), &ai, mCmdBuffers));
+
+    VkSemaphoreCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+
+    for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        MNR_VK_CHECK(vkCreateSemaphore(mCtx.GetDevice(), &sci, nullptr, &mImageAvailableSems[i]));
+        MNR_VK_CHECK(vkCreateSemaphore(mCtx.GetDevice(), &sci, nullptr, &mRenderFinishedSems[i]));
+        MNR_VK_CHECK(vkCreateFence(mCtx.GetDevice(), &fci, nullptr, &mInFlightFences[i]));
+    }
+}
+
+void RendererApp::DestroySyncObjects() {
+    VkDevice dev = mCtx.GetDevice();
+    for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        if (mImageAvailableSems[i]) vkDestroySemaphore(dev, mImageAvailableSems[i], nullptr);
+        if (mRenderFinishedSems[i]) vkDestroySemaphore(dev, mRenderFinishedSems[i], nullptr);
+        if (mInFlightFences[i]) vkDestroyFence(dev, mInFlightFences[i], nullptr);
+    }
+    if (mCmdPool) {
+        vkDestroyCommandPool(dev, mCmdPool, nullptr);
+        mCmdPool = VK_NULL_HANDLE;
+    }
+}
+
+void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScale) {
+    DestroyRenderTargets();
+
+    mTargets.displayExtent = displayExtent;
+    uint32_t rw = std::max(64u, static_cast<uint32_t>(std::round(displayExtent.width * renderScale)));
+    uint32_t rh = std::max(64u, static_cast<uint32_t>(std::round(displayExtent.height * renderScale)));
+    mTargets.renderExtent = {rw, rh};
+
+    VkImageUsageFlags colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageUsageFlags storageUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    mTargets.sceneColor = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_SceneColor");
+    mTargets.albedo = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R8G8B8A8_UNORM, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_Albedo");
+    mTargets.normalRoughness = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_NormalRoughness");
+    mTargets.motionVectors = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_MotionVectors");
+    mTargets.depth = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_D32_SFLOAT,
+                                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                        VK_IMAGE_ASPECT_DEPTH_BIT, "RT_Depth");
+
+    for (int i = 0; i < 2; ++i) {
+        mTargets.neuralHistory[i] = rhi::CreateImage2D(mCtx, displayExtent.width, displayExtent.height,
+                                                       VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage,
+                                                       VK_IMAGE_ASPECT_COLOR_BIT, i == 0 ? "RT_NeuralHist0" : "RT_NeuralHist1");
+    }
+    mTargets.neuralOutput = rhi::CreateImage2D(mCtx, displayExtent.width, displayExtent.height,
+                                               VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage,
+                                               VK_IMAGE_ASPECT_COLOR_BIT, "RT_NeuralOutput");
+
+    if (mCtx.IsHeadless()) {
+        mTargets.headlessColor = rhi::CreateImage2D(mCtx, displayExtent.width, displayExtent.height,
+                                                    VK_FORMAT_R8G8B8A8_UNORM, colorUsage,
+                                                    VK_IMAGE_ASPECT_COLOR_BIT, "RT_HeadlessColor");
+    }
+
+    // Clear initial history & neuralOutput to SHADER_READ_ONLY_OPTIMAL to avoid undefined layout reads on frame 0
+    mCtx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+        VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 1.0f}};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        GpuImage* imgs[3] = {&mTargets.neuralHistory[0], &mTargets.neuralHistory[1], &mTargets.neuralOutput};
+        for (auto* im : imgs) {
+            rhi::TransitionImage(cmd, *im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            vkCmdClearColorImage(cmd, im->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+            rhi::TransitionImage(cmd, *im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 VK_ACCESS_SHADER_READ_BIT);
+        }
+    });
+
+    mTargets.historyIndex = 0;
+    mTargets.historyValid = false;
+}
+
+void RendererApp::DestroyRenderTargets() {
+    rhi::DestroyImage(mCtx, mTargets.sceneColor);
+    rhi::DestroyImage(mCtx, mTargets.albedo);
+    rhi::DestroyImage(mCtx, mTargets.normalRoughness);
+    rhi::DestroyImage(mCtx, mTargets.motionVectors);
+    rhi::DestroyImage(mCtx, mTargets.depth);
+    rhi::DestroyImage(mCtx, mTargets.neuralHistory[0]);
+    rhi::DestroyImage(mCtx, mTargets.neuralHistory[1]);
+    rhi::DestroyImage(mCtx, mTargets.neuralOutput);
+    rhi::DestroyImage(mCtx, mTargets.headlessColor);
+}
+
+void RendererApp::OnWindowResized(uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0) return;
+    mPendingExtent = {width, height};
+    mPendingResize = true;
+}
+
+void RendererApp::HandlePendingResizeOrScaleChange() {
+    float desiredScale = std::clamp(mSettings.renderScale, 0.25f, 1.0f);
+    bool scaleChanged = std::abs(desiredScale - mAppliedRenderScale) > 0.005f;
+
+    if (!mPendingResize && !scaleChanged) return;
+    if (mPendingExtent.width == 0 || mPendingExtent.height == 0) return;
+
+    mCtx.WaitIdle();
+    mAppliedRenderScale = desiredScale;
+
+    VkExtent2D displayExtent = mTargets.displayExtent;
+    VkFormat outFmt = VK_FORMAT_R8G8B8A8_UNORM;
+
+    if (!mCtx.IsHeadless()) {
+        if (mPendingResize) {
+            if (!mSwapchain.Create(mCtx, mPendingExtent.width, mPendingExtent.height, mVsync)) {
+                return;
+            }
+        }
+        displayExtent = mSwapchain.GetExtent();
+        outFmt = mSwapchain.GetFormat();
+    } else if (mPendingResize) {
+        displayExtent = mPendingExtent;
+    }
+
+    CreateRenderTargets(displayExtent, mAppliedRenderScale);
+    mCamera.SetAspect(static_cast<float>(displayExtent.width) / static_cast<float>(displayExtent.height));
+    mGraph.ResizeAll(mCtx, mTargets, outFmt);
+
+    if (mCtx.IsHeadless()) {
+        mCompositePass->SetOutputViews(mCtx, {mTargets.headlessColor.view}, displayExtent);
+    } else {
+        std::vector<VkImageView> views;
+        for (uint32_t i = 0; i < mSwapchain.GetImageCount(); ++i) {
+            views.push_back(mSwapchain.GetImageView(i));
+        }
+        mCompositePass->SetOutputViews(mCtx, views, displayExtent);
+    }
+    mPendingResize = false;
+}
+
+void RendererApp::RenderFrame() {
+    if (!mInitialized) return;
+
+    // Handle one-shot research triggers
+    if (mSettings.requestWeightReload) {
+        mSettings.requestWeightReload = false;
+        mCtx.WaitIdle();
+        mWeights.Reload(mCtx);
+        mStatusBanner = "Reloaded .mnrw weights cleanly.";
+    }
+
+    if (mSettings.neuralMode != mLastNeuralMode) {
+        mLastNeuralMode = mSettings.neuralMode;
+        mTargets.historyValid = false;
+    }
+
+    HandlePendingResizeOrScaleChange();
+
+    const uint32_t fi = mFrameIndex;
+    MNR_VK_CHECK(vkWaitForFences(mCtx.GetDevice(), 1, &mInFlightFences[fi], VK_TRUE, UINT64_MAX));
+
+    // Resolve GPU timestamps from previous cycle of this frame slot
+    mProfiler.Resolve(mCtx, fi);
+
+    float dt = mCtx.IsHeadless() ? (1.0f / 60.0f) : mTimer.Tick();
+    if (mCtx.IsHeadless()) mTimer.Tick();
+    if (mBenchmark.IsActive()) {
+        mCamera.SetDeterministicFrame(mBenchmark.GetCurrentFrame(), mBenchmark.GetTotalFrames());
+        mScene.SetDeterministicTime(static_cast<float>(mBenchmark.GetCurrentFrame()) * (1.0f / 60.0f));
+    } else {
+        if (mSettings.autoOrbitCamera) {
+            mCamera.UpdateAutoOrbit(dt);
+        }
+        mScene.Update(dt, mSettings.animateScene);
+    }
+
+    bool useJitter = mSettings.enableJitter && (mSettings.neuralMode == NeuralMode::TemporalUpscale);
+    mCamera.PrepareFrame(mFrameNumber, mTargets.renderExtent, useJitter);
+
+    uint32_t imageIndex = 0;
+    if (!mCtx.IsHeadless()) {
+        VkResult acq = vkAcquireNextImageKHR(mCtx.GetDevice(), mSwapchain.GetHandle(), UINT64_MAX,
+                                             mImageAvailableSems[fi], VK_NULL_HANDLE, &imageIndex);
+        if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+            mPendingResize = true;
+            return;
+        }
+        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+            MNR_VK_CHECK(acq);
+        }
+    }
+
+    MNR_VK_CHECK(vkResetFences(mCtx.GetDevice(), 1, &mInFlightFences[fi]));
+    MNR_VK_CHECK(vkResetCommandBuffer(mCmdBuffers[fi], 0));
+
+    // Build ImGui frame before command recording
+    if (!mCtx.IsHeadless()) {
+        UiTelemetry tel{};
+        tel.fps = mTimer.GetFps();
+        tel.cpuFrameMs = mTimer.GetAvgFrameMs();
+        tel.gpuTotalMs = mProfiler.GetTotalGpuMs();
+        tel.renderExtent = mTargets.renderExtent;
+        tel.displayExtent = mTargets.displayExtent;
+        tel.sceneName = mScene.GetName();
+        tel.statusBanner = mStatusBanner;
+        tel.passTimings = mProfiler.GetTimings();
+
+        mUi.BeginFrame(mTargets.displayExtent, dt);
+        mUi.BuildResearchPanel(mCtx, mSettings, mWeights, tel);
+    }
+
+    VkCommandBuffer cmd = mCmdBuffers[fi];
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    MNR_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+
+    mProfiler.BeginFrame(cmd, fi);
+
+    FrameContext fc{};
+    fc.ctx = &mCtx;
+    fc.cmd = cmd;
+    fc.frameIndex = fi;
+    fc.frameNumber = mFrameNumber;
+    fc.swapchainImageIndex = imageIndex;
+    fc.outputFormat = mCtx.IsHeadless() ? mTargets.headlessColor.format : mSwapchain.GetFormat();
+    fc.targets = &mTargets;
+    fc.scene = &mScene;
+    fc.camera = &mCamera;
+    fc.settings = &mSettings;
+    fc.weights = &mWeights;
+    if (!mCtx.IsHeadless()) {
+        fc.swapchainImage = mSwapchain.GetImage(imageIndex);
+        fc.swapchainImageView = mSwapchain.GetImageView(imageIndex);
+        fc.drawUiFn = [this](VkCommandBuffer c) { mUi.EndFrameAndRender(c); };
+    }
+
+    mGraph.ExecuteAll(fc, mProfiler);
+
+    MNR_VK_CHECK(vkEndCommandBuffer(cmd));
+
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (!mCtx.IsHeadless()) {
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &mImageAvailableSems[fi];
+        si.pWaitDstStageMask = &waitStage;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &mRenderFinishedSems[fi];
+    }
+
+    MNR_VK_CHECK(vkQueueSubmit(mCtx.GetGraphicsQueue(), 1, &si, mInFlightFences[fi]));
+
+    if (!mCtx.IsHeadless()) {
+        VkSwapchainKHR sc = mSwapchain.GetHandle();
+        VkPresentInfoKHR pi{};
+        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &mRenderFinishedSems[fi];
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &sc;
+        pi.pImageIndices = &imageIndex;
+
+        VkResult pres = vkQueuePresentKHR(mCtx.GetGraphicsQueue(), &pi);
+        if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
+            mPendingResize = true;
+        }
+    } else {
+        // In headless mode wait immediately so readbacks/benchmarks are deterministic
+        MNR_VK_CHECK(vkWaitForFences(mCtx.GetDevice(), 1, &mInFlightFences[fi], VK_TRUE, UINT64_MAX));
+        mProfiler.Resolve(mCtx, fi);
+    }
+
+    // Flip temporal ping-pong slot AFTER frame submission
+    mTargets.historyIndex = 1 - mTargets.historyIndex;
+
+    if (mBenchmark.IsActive()) {
+        mBenchmark.RecordFrame(dt * 1000.0f, mProfiler.GetTotalGpuMs(), mProfiler.GetTimings());
+        if (mBenchmark.IsFinished()) {
+            mBenchmark.WriteReport(mCtx, mSettings, mTargets.renderExtent, mTargets.displayExtent);
+        }
+    }
+
+    if (mSettings.requestDatasetDump) {
+        mSettings.requestDatasetDump = false;
+        std::string dumpDir = FileSystem::JoinPath(FileSystem::GetWritableDir(), "dumps");
+        if (DumpDataset(dumpDir)) {
+            mStatusBanner = "Dumped G-Buffer + Neural dataset to " + dumpDir;
+        }
+    }
+
+    if (mSettings.requestScreenshot) {
+        mSettings.requestScreenshot = false;
+        char fname[96];
+        std::snprintf(fname, sizeof(fname), "outputs/screenshot_%06llu.png",
+                      static_cast<unsigned long long>(mFrameNumber));
+        std::string outPath = FileSystem::JoinPath(FileSystem::GetWritableDir(), fname);
+        if (SaveScreenshot(outPath)) {
+            mStatusBanner = "Saved screenshot: " + outPath;
+        }
+    }
+
+    mFrameIndex = (mFrameIndex + 1) % kMaxFramesInFlight;
+    ++mFrameNumber;
+}
+
+void RendererApp::StartBenchmark(uint32_t frames, const std::string& outputDir) {
+    mBenchmark.Begin(frames, outputDir);
+}
+
+bool RendererApp::DumpDataset(const std::string& outputDir) {
+    return DatasetDumper::DumpFrameBundle(mCtx, mTargets, mCamera, mSettings, mFrameNumber, outputDir);
+}
+
+bool RendererApp::SaveScreenshot(const std::string& pngPath) {
+    return DatasetDumper::SaveScreenshotPng(mCtx, mTargets, mSettings, pngPath);
+}
+
+void RendererApp::Shutdown() {
+    if (!mInitialized) return;
+    mCtx.WaitIdle();
+    mUi.Shutdown(mCtx);
+    mGraph.DestroyAll(mCtx);
+    mWeights.Destroy(mCtx);
+    mScene.Destroy(mCtx);
+    DestroyRenderTargets();
+
+    VkDevice dev = mCtx.GetDevice();
+    if (mTargets.linearSampler) vkDestroySampler(dev, mTargets.linearSampler, nullptr);
+    if (mTargets.nearestSampler) vkDestroySampler(dev, mTargets.nearestSampler, nullptr);
+    if (mTargets.repeatSampler) vkDestroySampler(dev, mTargets.repeatSampler, nullptr);
+    mTargets.linearSampler = mTargets.nearestSampler = mTargets.repeatSampler = VK_NULL_HANDLE;
+
+    mProfiler.Destroy(mCtx);
+    DestroySyncObjects();
+    mSwapchain.Destroy(mCtx);
+    mCtx.Shutdown();
+    mInitialized = false;
+}
+
+} // namespace mnr

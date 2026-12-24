@@ -1,0 +1,147 @@
+#version 450
+#include "common/scene_common.glsl"
+
+layout(location = 0) in vec3 inWorldPos;
+layout(location = 1) in vec3 inWorldNormal;
+layout(location = 2) in vec2 inUv;
+layout(location = 3) in vec4 inVertColor;
+layout(location = 4) in vec4 inCurrClipUnjittered;
+layout(location = 5) in vec4 inPrevClipUnjittered;
+layout(location = 6) flat in uint inObjectIndex;
+
+struct ObjectData {
+    mat4 model;
+    mat4 prevModel;
+    vec4 baseColor;
+    vec4 pbrParams; // x=roughness, y=metallic, z=emissive, w=textureIndex
+};
+
+layout(set = 0, binding = 0) uniform FrameUBO {
+    FrameUniforms uFrame;
+};
+
+layout(set = 0, binding = 1) uniform sampler2D uTextures[16];
+
+layout(std430, set = 0, binding = 2) readonly buffer ObjectSSBO {
+    ObjectData uObjects[];
+};
+
+// MRT outputs matching UE-style research G-Buffer
+layout(location = 0) out vec4 outSceneColor;      // Linear HDR lit color
+layout(location = 1) out vec4 outAlbedo;          // rgb = albedo, a = metallic
+layout(location = 2) out vec4 outNormalRoughness; // xyz = world normal, w = roughness
+layout(location = 3) out vec2 outMotionVector;    // prevUV - currUV (unjittered)
+
+const float PI = 3.14159265359;
+
+float DistributionGGX(float NdotH, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float d = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-5);
+}
+
+float GeometrySchlickGGX(float NdotV, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return NdotV / max(NdotV * (1.0 - k) + k, 1e-5);
+}
+
+float GeometrySmith(float NdotV, float NdotL, float roughness) {
+    return GeometrySchlickGGX(NdotV, roughness) * GeometrySchlickGGX(NdotL, roughness);
+}
+
+vec3 FresnelSchlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 EvalPbrLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float roughness, float metallic) {
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) return vec3(0.0);
+
+    vec3 H = normalize(V + L);
+    float NdotV = max(dot(N, V), 1e-4);
+    float NdotH = max(dot(N, H), 0.0);
+    float HdotV = max(dot(H, V), 0.0);
+
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    float D = DistributionGGX(NdotH, roughness);
+    float G = GeometrySmith(NdotV, NdotL, roughness);
+    vec3 F = FresnelSchlick(HdotV, F0);
+
+    vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kD * albedo / PI + spec) * radiance * NdotL;
+}
+
+vec4 SampleTexByIndex(int idx, vec2 uv) {
+    if (idx == 1) return texture(uTextures[1], uv);
+    if (idx == 2) return texture(uTextures[2], uv);
+    if (idx == 3) return texture(uTextures[3], uv);
+    if (idx == 4) return texture(uTextures[4], uv);
+    if (idx == 5) return texture(uTextures[5], uv);
+    if (idx == 6) return texture(uTextures[6], uv);
+    if (idx == 7) return texture(uTextures[7], uv);
+    if (idx == 8) return texture(uTextures[8], uv);
+    if (idx == 9) return texture(uTextures[9], uv);
+    if (idx == 10) return texture(uTextures[10], uv);
+    if (idx == 11) return texture(uTextures[11], uv);
+    if (idx == 12) return texture(uTextures[12], uv);
+    if (idx == 13) return texture(uTextures[13], uv);
+    if (idx == 14) return texture(uTextures[14], uv);
+    if (idx == 15) return texture(uTextures[15], uv);
+    return texture(uTextures[0], uv);
+}
+
+void main() {
+    ObjectData obj = uObjects[inObjectIndex];
+    int texIdx = int(obj.pbrParams.w + 0.5);
+    vec3 texCol = SampleTexByIndex(texIdx, inUv).rgb;
+    vec3 albedo = obj.baseColor.rgb * inVertColor.rgb * texCol;
+    float roughness = clamp(obj.pbrParams.x, 0.05, 1.0);
+    float metallic = clamp(obj.pbrParams.y, 0.0, 1.0);
+    float emissive = obj.pbrParams.z;
+
+    vec3 N = normalize(inWorldNormal);
+    vec3 V = normalize(uFrame.cameraPosTime.xyz - inWorldPos);
+
+    // 1. Directional key light
+    vec3 sunDir = normalize(uFrame.sunDirIntensity.xyz);
+    vec3 Lo = EvalPbrLight(N, V, sunDir, vec3(2.8, 2.65, 2.45) * uFrame.sunDirIntensity.w, albedo, roughness, metallic);
+
+    // 2. Dynamic warm & cool point lights
+    float t = uFrame.cameraPosTime.w;
+    vec3 pLight1 = vec3(3.2 * cos(t * 0.7), 3.4, 2.5 * sin(t * 0.7));
+    vec3 toL1 = pLight1 - inWorldPos;
+    float dist1 = length(toL1);
+    Lo += EvalPbrLight(N, V, toL1 / max(dist1, 1e-3), vec3(1.4, 0.85, 0.55) * (12.0 / (dist1 * dist1 + 1.0)), albedo, roughness, metallic);
+
+    vec3 pLight2 = vec3(-3.0, 2.8, 2.6);
+    vec3 toL2 = pLight2 - inWorldPos;
+    float dist2 = length(toL2);
+    Lo += EvalPbrLight(N, V, toL2 / max(dist2, 1e-3), vec3(0.45, 0.75, 1.35) * (10.0 / (dist2 * dist2 + 1.0)), albedo, roughness, metallic);
+
+    // 3. Analytical hemisphere IBL + Fresnel sky reflection
+    vec3 R = reflect(-V, N);
+    vec3 skyCol = vec3(0.28, 0.42, 0.68);
+    vec3 groundCol = vec3(0.14, 0.12, 0.11);
+    vec3 diffuseEnv = mix(groundCol, skyCol, N.y * 0.5 + 0.5);
+    vec3 specEnv = mix(groundCol, skyCol * 1.4, R.y * 0.5 + 0.5) * (1.0 - roughness * 0.75);
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F = FresnelSchlick(max(dot(N, V), 0.0), F0);
+    vec3 ambient = (1.0 - F) * (1.0 - metallic) * diffuseEnv * albedo + F * specEnv;
+
+    vec3 color = ambient + Lo + albedo * emissive;
+
+    // Exact unjittered screen-space motion vector (prevUV - currUV)
+    vec2 currNdc = inCurrClipUnjittered.xy / max(abs(inCurrClipUnjittered.w), 1e-5);
+    vec2 prevNdc = inPrevClipUnjittered.xy / max(abs(inPrevClipUnjittered.w), 1e-5);
+    vec2 currUv = currNdc * 0.5 + 0.5;
+    vec2 prevUv = prevNdc * 0.5 + 0.5;
+    vec2 motion = prevUv - currUv;
+
+    outSceneColor = vec4(color, 1.0);
+    outAlbedo = vec4(albedo, metallic);
+    outNormalRoughness = vec4(N, roughness);
+    outMotionVector = motion;
+}

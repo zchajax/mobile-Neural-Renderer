@@ -1,0 +1,54 @@
+#pragma once
+
+#include "render_graph/RenderPass.h"
+
+namespace mnr {
+
+class GBufferPbrPass : public IRenderPass {
+public:
+    static constexpr uint32_t kMaxObjects = 2048;
+
+    const char* GetName() const override { return "GBufferPbrPass"; }
+    glm::vec4 GetDebugColor() const override { return {0.20f, 0.75f, 0.45f, 1.0f}; }
+
+    void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
+    void OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
+    void Execute(FrameContext& fc) override;
+    void Destroy(VulkanContext& ctx) override;
+
+    void UpdateSceneTextures(VulkanContext& ctx, const Scene& scene, VkSampler repeatSampler);
+
+private:
+    struct FrameUniformsGpu {
+        glm::mat4 viewProjJittered;
+        glm::mat4 viewProjUnjittered;
+        glm::mat4 prevViewProjUnjittered;
+        glm::vec4 cameraPosTime;
+        glm::vec4 renderSizeInvSize;
+        glm::vec4 displaySizeInvSize;
+        glm::vec4 jitterParams;
+        glm::vec4 sunDirIntensity;
+    };
+
+    struct ObjectGpuData {
+        glm::mat4 model;
+        glm::mat4 prevModel;
+        glm::vec4 baseColor;
+        glm::vec4 pbrParams; // roughness, metallic, emissive, textureIndex
+    };
+
+    void CreateRenderPass(VulkanContext& ctx, const RenderTargets& targets);
+    void CreateFramebuffer(VulkanContext& ctx, const RenderTargets& targets);
+
+    VkRenderPass mRenderPass = VK_NULL_HANDLE;
+    VkFramebuffer mFramebuffer = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mDescLayout = VK_NULL_HANDLE;
+    VkDescriptorPool mDescPool = VK_NULL_HANDLE;
+    VkDescriptorSet mDescSets[kMaxFramesInFlight]{};
+    VkPipelineLayout mPipelineLayout = VK_NULL_HANDLE;
+    VkPipeline mPipeline = VK_NULL_HANDLE;
+    GpuBuffer mFrameUbos[kMaxFramesInFlight]{};
+    GpuBuffer mObjectSsbos[kMaxFramesInFlight]{};
+};
+
+} // namespace mnr

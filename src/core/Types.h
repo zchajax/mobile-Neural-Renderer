@@ -1,0 +1,93 @@
+#pragma once
+
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+
+#include <volk.h>
+
+#include "core/Log.h"
+
+namespace mnr {
+
+constexpr uint32_t kMaxFramesInFlight = 2;
+
+enum class NeuralMode : int {
+    Off = 0,               // Bilinear / traditional reference path
+    TemporalUpscale = 1,   // Temporal Neural Super-Sampling (Tiny Residual MLP Compute)
+    InlineMaterialMlp = 2  // Per-pixel inline 3-layer MLP (NTC / Neural Shading / PostFX template)
+};
+
+enum class DebugViewMode : int {
+    FinalComposite = 0,
+    SplitCompare = 1,      // Left: Baseline, Right: Neural Pass
+    SceneColorLowRes = 2,
+    Albedo = 3,
+    WorldNormal = 4,
+    Roughness = 5,
+    MotionVectors = 6,
+    Depth = 7,
+    ErrorHeatmap = 8       // |Neural - Baseline| amplified heatmap
+};
+
+struct RenderSettings {
+    float renderScale = 0.5f;  // Internal render scale (0.5x = 540p -> 1080p)
+    bool enableJitter = true;
+    NeuralMode neuralMode = NeuralMode::TemporalUpscale;
+    DebugViewMode debugView = DebugViewMode::SplitCompare;
+    float splitPosition = 0.5f;
+    float neuralStrength = 1.0f;
+    float temporalBlend = 0.88f;
+    float exposure = 1.0f;
+    bool animateScene = true;
+    bool autoOrbitCamera = false;
+    bool showImGui = true;
+    bool useFp16Hint = true;
+
+    // One-shot triggers (reset by app after execution)
+    bool requestDatasetDump = false;
+    bool requestWeightReload = false;
+    bool requestScreenshot = false;
+};
+
+struct PassTiming {
+    std::string name;
+    float gpuMs = 0.0f;
+    float avgGpuMs = 0.0f;
+};
+
+inline const char* VkResultToString(VkResult r) {
+    switch (r) {
+        case VK_SUCCESS: return "VK_SUCCESS";
+        case VK_NOT_READY: return "VK_NOT_READY";
+        case VK_TIMEOUT: return "VK_TIMEOUT";
+        case VK_SUBOPTIMAL_KHR: return "VK_SUBOPTIMAL_KHR";
+        case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+        case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
+        case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+        case VK_ERROR_EXTENSION_NOT_PRESENT: return "VK_ERROR_EXTENSION_NOT_PRESENT";
+        case VK_ERROR_FEATURE_NOT_PRESENT: return "VK_ERROR_FEATURE_NOT_PRESENT";
+        case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
+        case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR";
+        default: return "VK_RESULT_UNKNOWN";
+    }
+}
+
+} // namespace mnr
+
+#define MNR_VK_CHECK(expr)                                                                 \
+    do {                                                                                   \
+        VkResult _mnr_res = (expr);                                                        \
+        if (_mnr_res != VK_SUCCESS) {                                                      \
+            mnr::LogError("Vulkan error %s (%d) at %s:%d in %s",                           \
+                          mnr::VkResultToString(_mnr_res), static_cast<int>(_mnr_res),     \
+                          __FILE__, __LINE__, #expr);                                      \
+            std::abort();                                                                  \
+        }                                                                                  \
+    } while (0)
