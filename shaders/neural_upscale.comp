@@ -23,7 +23,7 @@ layout(push_constant) uniform UpscalePush {
     vec4 jitterYPad; // x=jitterY
 } uPC;
 
-// Reversible Karis luminance tonemapping (UE4/UE5 TAA & TSR standard - prevents bright specular fireflies)
+// Reversible Karis luminance tonemapping (UE5 TSR standard - prevents bright specular fireflies)
 vec3 KarisForward(vec3 c) {
     c = max(c, vec3(0.0));
     return c / (1.0 + Luminance(c));
@@ -34,7 +34,6 @@ vec3 KarisInverse(vec3 c) {
     return c / max(1.0 - Luminance(c), 0.005);
 }
 
-// YCoCg color space for tighter, chroma-artifact-free variance clipping
 vec3 RgbToYCoCg(vec3 c) {
     return vec3(
          0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
@@ -51,7 +50,6 @@ vec3 YCoCgToRgb(vec3 y) {
     ), vec3(0.0));
 }
 
-// Clip history toward AABB center in YCoCg space (smoother than hard box clamp)
 vec3 ClipAabb(vec3 aabbMin, vec3 aabbMax, vec3 history) {
     vec3 center = 0.5 * (aabbMax + aabbMin);
     vec3 extents = max(0.5 * (aabbMax - aabbMin), vec3(1e-4));
@@ -100,90 +98,116 @@ void main() {
     ivec2 outSize = ivec2(uPC.displaySizeInvSize.xy + 0.5);
     if (px.x >= outSize.x || px.y >= outSize.y) return;
 
+    ivec2 lowSize = ivec2(uPC.renderSizeInvSize.xy + 0.5);
     vec2 uv = (vec2(px) + 0.5) * uPC.displaySizeInvSize.zw;
-    vec2 invLow = uPC.renderSizeInvSize.zw;
-    // Compensate Halton sub-pixel jitter: P[2][0] shifts rasterized UV by -jitterUv, so read at (uv - jitterUv)
     vec2 jitterUv = vec2(uPC.params.w, uPC.jitterYPad.x);
-    vec2 sampleUv = clamp(uv - jitterUv, vec2(0.0), vec2(1.0));
 
-    // 1. Sample 3x3 low-res neighborhood in Karis-weighted YCoCg space
+    // Exact mapping of this display pixel into jittered low-res texel space
+    // Texel t has center (vec2(t) + 0.5); its unjittered sample landed on this display pixel when deltaLowPx == 0
+    vec2 lowCoord = clamp(uv - jitterUv, vec2(0.0), vec2(1.0)) * uPC.renderSizeInvSize.xy;
+    ivec2 baseTexel = clamp(ivec2(floor(lowCoord)), ivec2(0), lowSize - ivec2(1));
+
+    // 1. Sub-pixel distance-weighted reconstruction from UNBLURRED texelFetch samples (UE5 TSR / FSR2 / NSS principle)
+    //    Instead of blending blurry bilinear upsamples, harvest sharp point samples weighted by proximity to Halton hit!
     vec3 m1 = vec3(0.0);
     vec3 m2 = vec3(0.0);
     vec3 yMin = vec3(1e9);
     vec3 yMax = vec3(-1e9);
-    vec3 centerKaris = vec3(0.0);
 
-    // Closest-depth dilated velocity (reduces edge ghosting, UE TSR / Arm NSS convention)
+    vec3 sharpAccum = vec3(0.0);
+    float sharpWeightSum = 0.0;
+    float minDistSq = 1e9;
+    vec3 nearestKaris = vec3(0.0);
+
+    // Closest-depth dilated velocity
     float bestDepth = -1.0;
-    vec2 bestMvUv = sampleUv;
+    ivec2 bestMvTexel = baseTexel;
+
+    // Narrow Gaussian kernel in low-res pixel space: sigma ~= 0.35 low-res px
+    const float kKernelBeta = 4.2;
 
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            vec2 sUv = clamp(sampleUv + vec2(dx, dy) * invLow, vec2(0.0), vec2(1.0));
-            vec3 cKaris = KarisForward(texture(uLowResColor, sUv).rgb);
+            ivec2 t = clamp(baseTexel + ivec2(dx, dy), ivec2(0), lowSize - ivec2(1));
+            vec3 cKaris = KarisForward(texelFetch(uLowResColor, t, 0).rgb);
             vec3 cYcc = RgbToYCoCg(cKaris);
-            if (dx == 0 && dy == 0) centerKaris = cKaris;
+
             m1 += cYcc;
             m2 += cYcc * cYcc;
             yMin = min(yMin, cYcc);
             yMax = max(yMax, cYcc);
 
-            float d = texture(uDepth, sUv).r; // Reversed-Z: larger = closer
+            vec2 dLow = (vec2(t) + 0.5) - lowCoord;
+            float distSq = dot(dLow, dLow);
+            if (distSq < minDistSq) {
+                minDistSq = distSq;
+                nearestKaris = cKaris;
+            }
+            float w = exp(-kKernelBeta * distSq);
+            sharpAccum += cKaris * w;
+            sharpWeightSum += w;
+
+            float d = texelFetch(uDepth, t, 0).r; // Reversed-Z: larger = closer
             if (d > bestDepth) {
                 bestDepth = d;
-                bestMvUv = sUv;
+                bestMvTexel = t;
             }
         }
     }
 
+    vec3 currentKaris = sharpAccum / max(sharpWeightSum, 1e-5);
     vec3 meanYcc = m1 / 9.0;
     vec3 sigmaYcc = sqrt(max(m2 / 9.0 - meanYcc * meanYcc, vec3(0.0)));
 
+    // Sub-pixel hit confidence: 1.0 when this Halton frame landed directly on this display pixel, drops toward 0.12 when far
+    float subpixelHit = exp(-6.0 * minDistSq);
+    // Blend sharp nearest point sample when directly hit so sub-pixel resolution is preserved without bilinear smearing
+    vec3 sampleKaris = mix(currentKaris, nearestKaris, subpixelHit * 0.75);
+
     // 2. Motion-reprojected history sample
-    vec2 motion = texture(uMotionVectors, bestMvUv).rg;
+    vec2 motion = texelFetch(uMotionVectors, bestMvTexel, 0).rg;
     float motionPx = length(motion * uPC.displaySizeInvSize.xy);
     vec2 prevUv = uv + motion;
     bool inBounds = (uPC.params.x > 0.5) &&
                     prevUv.x >= 0.0 && prevUv.x <= 1.0 &&
                     prevUv.y >= 0.0 && prevUv.y <= 1.0;
 
-    // Stationary pixels read exact pixel-aligned history (eliminates Catmull-Rom filter oscillation on static edges)
     vec3 historyHdr = inBounds
                           ? ((motionPx < 0.05) ? max(texture(uHistoryColor, uv).rgb, vec3(0.0))
                                                : SampleHistorySharp(prevUv))
-                          : KarisInverse(centerKaris);
+                          : KarisInverse(sampleKaris);
     vec3 historyKaris = KarisForward(historyHdr);
     vec3 historyYcc = RgbToYCoCg(historyKaris);
 
-    // Motion-adaptive variance box:
-    // - Static pixels (motionPx ~= 0) allow wider gamma (2.2) so Halton sub-pixel history converges without clipping oscillation
-    // - Moving pixels tighten gamma toward 1.0 to eliminate ghosting trails
+    // Motion-adaptive variance clipping in YCoCg space
     float motionFactor = clamp(motionPx * 0.25, 0.0, 1.0);
-    float gamma = mix(2.2, 1.0, motionFactor);
+    float gamma = mix(2.4, 1.0, motionFactor);
     vec3 clipMin = mix(min(yMin, meanYcc - gamma * sigmaYcc), max(yMin, meanYcc - gamma * sigmaYcc), motionFactor);
     vec3 clipMax = mix(max(yMax, meanYcc + gamma * sigmaYcc), min(yMax, meanYcc + gamma * sigmaYcc), motionFactor);
 
     vec3 clippedHistKaris = YCoCgToRgb(ClipAabb(clipMin, clipMax, historyYcc));
     vec3 meanKaris = YCoCgToRgb(meanYcc);
 
-    // Normal discontinuity cue for disocclusion awareness
-    vec3 nC = texture(uNormalRoughness, sampleUv).xyz;
-    vec3 nR = texture(uNormalRoughness, clamp(sampleUv + vec2(invLow.x, 0.0), vec2(0.0), vec2(1.0))).xyz;
-    vec3 nU = texture(uNormalRoughness, clamp(sampleUv + vec2(0.0, invLow.y), vec2(0.0), vec2(1.0))).xyz;
+    // Normal discontinuity cue for disocclusion detection
+    vec3 nC = texelFetch(uNormalRoughness, baseTexel, 0).xyz;
+    vec3 nR = texelFetch(uNormalRoughness, clamp(baseTexel + ivec2(1, 0), ivec2(0), lowSize - ivec2(1)), 0).xyz;
+    vec3 nU = texelFetch(uNormalRoughness, clamp(baseTexel + ivec2(0, 1), ivec2(0), lowSize - ivec2(1)), 0).xyz;
     float edgeCue = clamp(1.0 - min(dot(nC, nR), dot(nC, nU)), 0.0, 1.0);
 
     // 3. Build 12-dim Karis-space feature vector for Tiny Residual MLP (12 -> 16 -> 4)
-    // Use temporally stabilized detail (blended preview - local mean) so static edges do not strobe with Halton jitter
-    vec3 previewKaris = inBounds ? mix(centerKaris, clippedHistKaris, 0.85 * (1.0 - 0.5 * motionFactor)) : centerKaris;
+    //    Sub-pixel aware accumulation: pixels directly hit by this Halton sample accept stronger update;
+    //    unhit display pixels retain their own converged sub-pixel history!
+    float baseHistWeight = inBounds ? mix(0.95, 0.72, subpixelHit) : 0.0;
+    vec3 previewKaris = inBounds ? mix(sampleKaris, clippedHistKaris, baseHistWeight * (1.0 - 0.5 * motionFactor)) : sampleKaris;
     vec3 detailFeat = previewKaris - meanKaris;
 
     float x[12];
-    x[0] = centerKaris.r;      x[1] = centerKaris.g;      x[2] = centerKaris.b;
+    x[0] = sampleKaris.r;      x[1] = sampleKaris.g;      x[2] = sampleKaris.b;
     x[3] = clippedHistKaris.r; x[4] = clippedHistKaris.g; x[5] = clippedHistKaris.b;
     x[6] = detailFeat.r;       x[7] = detailFeat.g;       x[8] = detailFeat.b;
     x[9] = clamp(sigmaYcc.x * 2.5, 0.0, 1.0);
     x[10] = clamp(length(motion) * 32.0, 0.0, 1.0);
-    x[11] = edgeCue * motionFactor; // Only treat edge discontinuity as disocclusion when moving
+    x[11] = edgeCue * motionFactor;
 
     // Layer 1: 12 -> 16 + ReLU (W1 at 0..191, b1 at 192..207)
     float h[16];
@@ -208,13 +232,17 @@ void main() {
     }
 
     float learnedAlpha = 1.0 / (1.0 + exp(-y[3]));
-    float histWeight = inBounds ? clamp(learnedAlpha * uPC.params.z, 0.0, 0.95) : 0.0;
+    // Combine learned motion-aware alpha with sub-pixel hit confidence:
+    // - When subpixelHit is high (~1.0), inject sharp new point sample (alpha ~ 0.16..0.28)
+    // - When subpixelHit is low (~0.1), retain history (~0.95..0.97) so adjacent display pixels stay distinct!
+    float subpixelRetention = mix(0.97, uPC.params.z, subpixelHit);
+    float histWeight = inBounds ? clamp(learnedAlpha * subpixelRetention, 0.0, 0.97) : 0.0;
 
-    // Accumulate in Karis space, add gentle stabilized neural detail residual, then invert Karis to linear HDR
-    vec3 temporalKaris = mix(centerKaris, clippedHistKaris, histWeight);
-    // Attenuate raw residual injection slightly on static converged pixels to prevent any feedback oscillation
-    float residualScale = uPC.params.y * mix(0.35, 0.65, motionFactor);
-    vec3 neuralKaris = clamp(temporalKaris + residualScale * clamp(vec3(y[0], y[1], y[2]), vec3(-0.18), vec3(0.18)),
+    vec3 temporalKaris = mix(sampleKaris, clippedHistKaris, histWeight);
+
+    // Gentle temporally-stabilized MLP micro-detail reconstruction
+    float residualScale = uPC.params.y * mix(0.55, 0.75, motionFactor);
+    vec3 neuralKaris = clamp(temporalKaris + residualScale * clamp(vec3(y[0], y[1], y[2]), vec3(-0.20), vec3(0.20)),
                              vec3(0.0), vec3(0.992));
     vec3 reconstructed = KarisInverse(neuralKaris);
 

@@ -238,7 +238,16 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
             settings.neuralMode = static_cast<NeuralMode>(nMode);
         }
 
-        ImGui::SliderFloat("Render Scale", &settings.renderScale, 0.33f, 1.0f, "%.2fx");
+        ImGui::SliderFloat("Render Scale", &settings.renderScale, 0.25f, 1.0f, "%.2fx");
+        if (ImGui::SmallButton("0.25x")) settings.renderScale = 0.25f;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("0.33x")) settings.renderScale = 0.33f;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("0.50x")) settings.renderScale = 0.50f;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("0.67x")) settings.renderScale = 0.67f;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("1.00x")) settings.renderScale = 1.00f;
         ImGui::Checkbox("Halton(2,3) Sub-Pixel Jitter", &settings.enableJitter);
         ImGui::Checkbox("Negative Mip Bias (log2 scale)", &settings.enableNegativeMipBias);
         ImGui::SliderFloat("Neural Strength", &settings.neuralStrength, 0.0f, 2.0f);
