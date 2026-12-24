@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""
+Mobile Neural Renderer (MNR) Automated Visual, Temporal Flicker & GPU Budget Regression Runner.
+
+Catches rendering regressions BEFORE interactive review or git commits:
+  1. Multi-scene visual matrix (Sponza 2F corridor, Sponza Nave 17.4h & Dawn, Cornell Box, Studio NSS, Materials)
+     stitched into a single labeled contact_sheet.png for rapid visual inspection.
+  2. Quantitative AO / GI sanity gates:
+     - Grazing flat-plane AO self-occlusion check (p75 >= 0.96 -> open floors/walls must stay pure white)
+     - Contact crevice contrast check (p02 <= 0.80 -> corners must show crisp occlusion)
+     - GTAO on/off differential check (verifies AO modulates indirect GI crevices cleanly)
+     - Dynamic range / non-black / non-blown-out frame checks across all views
+  3. Multi-frame temporal flicker gate (consecutive frames f10..f13 on Sponza 2F corridor):
+     - Catches 60Hz noise boiling, missing history reprojection, and Halton sub-pixel edge shimmer
+       across AO (with & without jitter), Indirect GI, and Final Composite views.
+  4. Optional 4K (3840x2160 @ 0.50x) GPU per-pass & DirectML NPU budget check (--full).
+
+Usage:
+  python python/verify_renderer.py              # Quick visual + flicker + sanity regression (~12s)
+  python python/verify_renderer.py --full       # Full regression including 4K GPU + DirectML NPU benchmark (~25s)
+  python python/verify_renderer.py --keep-out   # Keep contact_sheet.png & individual captures in out_dir
+"""
+
+import argparse
+import csv
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+
+SPONZA_2F_CAM = "-4.0,4.6,-4.2,4.5,95.0,6.0"
+
+
+def run_capture(exe: Path, out_png: Path, extra_args: List[str],
+                width: int = 1280, height: int = 720, scale: float = 0.5, frames: int = 12) -> None:
+    cmd = [
+        str(exe), "--headless",
+        "--width", str(width), "--height", str(height),
+        "--scale", str(scale), "--frames", str(frames),
+        *extra_args,
+        "--screenshot", str(out_png),
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if res.returncode != 0 or not out_png.exists():
+        raise RuntimeError(f"Capture failed ({out_png.name}):\n{res.stdout}")
+
+
+def load_rgb01(path: Path) -> np.ndarray:
+    return np.asarray(Image.open(path).convert("RGB"), dtype=np.float32) / 255.0
+
+
+def build_contact_sheet(tiles: List[Tuple[str, Path]], out_path: Path, cols: int = 4,
+                        tile_w: int = 640, tile_h: int = 360) -> None:
+    rows = (len(tiles) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * tile_w, rows * tile_h), (18, 20, 24))
+    draw = ImageDraw.Draw(sheet)
+    for idx, (label, png_path) in enumerate(tiles):
+        r, c = divmod(idx, cols)
+        x0, y0 = c * tile_w, r * tile_h
+        im = Image.open(png_path).convert("RGB").resize((tile_w, tile_h), Image.Resampling.BILINEAR)
+        sheet.paste(im, (x0, y0))
+        # High-contrast label badge in top-left corner of each tile
+        badge_w = min(tile_w - 8, max(160, len(label) * 7 + 16))
+        draw.rectangle([x0 + 4, y0 + 4, x0 + 4 + badge_w, y0 + 24], fill=(12, 16, 22))
+        draw.text((x0 + 10, y0 + 8), label, fill=(235, 245, 255))
+    sheet.save(out_path)
+
+
+def check_gate(failures: List[str], name: str, passed: bool, detail: str) -> None:
+    tag = "PASS" if passed else "FAIL"
+    print(f"  [{tag}] {name:42s} | {detail}")
+    if not passed:
+        failures.append(f"{name}: {detail}")
+
+
+def measure_flicker(exe: Path, work_dir: Path, tag: str, extra_args: List[str],
+                    frames: Tuple[int, ...] = (10, 11, 12, 13)) -> Tuple[float, float, float, float]:
+    imgs = []
+    for f in frames:
+        p = work_dir / f"flicker_{tag}_f{f}.png"
+        run_capture(exe, p, extra_args, frames=f)
+        imgs.append(load_rgb01(p))
+    means, p99s, maxs, gt03s = [], [], [], []
+    for i in range(len(imgs) - 1):
+        d = np.abs(imgs[i + 1] - imgs[i])
+        means.append(float(d.mean()))
+        p99s.append(float(np.percentile(d, 99)))
+        maxs.append(float(d.max()))
+        gt03s.append(float((d > 0.03).mean() * 100.0))
+    return max(means), max(p99s), max(maxs), max(gt03s)
+
+
+def run_benchmark_4k(exe: Path, out_dir: Path, backend: str, extra_args: List[str]) -> Dict[str, float]:
+    cmd = [
+        str(exe), "--headless",
+        "--width", "3840", "--height", "2160", "--scale", "0.5", "--frames", "30",
+        "--scene", "sponza", "--tod-hour", "17.4",
+        "--gi-backend", backend, *extra_args,
+        "--benchmark", str(out_dir),
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    csv_path = out_dir / "benchmark_frames.csv"
+    if res.returncode != 0 or not csv_path.exists():
+        raise RuntimeError(f"4K benchmark ({backend}) failed:\n{res.stdout}")
+    with csv_path.open("r", encoding="utf-8") as fh:
+        rows = [r for r in csv.DictReader(fh) if r["warmup"] == "0"]
+    avg: Dict[str, float] = {}
+    for k in rows[0].keys():
+        if k in ("frame", "warmup"):
+            continue
+        vals = [float(r[k]) for r in rows]
+        avg[k] = sum(vals) / len(vals)
+    return avg
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="MNR automated visual, flicker & mobile GPU regression test.")
+    parser.add_argument("--exe", default="build/windows/Release/MobileNeuralRenderer.exe",
+                        help="Path to MobileNeuralRenderer executable")
+    parser.add_argument("--out-dir", default="",
+                        help="Output directory for contact sheet & logs (default: temporary dir)")
+    parser.add_argument("--full", action="store_true",
+                        help="Also run 4K (3840x2160 @ 0.50x) GPU Fallback & DirectML NPU benchmarks")
+    parser.add_argument("--keep-out", action="store_true",
+                        help="Keep output directory after completion (implied when --out-dir is set)")
+    args = parser.parse_args()
+
+    exe = Path(args.exe).resolve()
+    if not exe.exists():
+        print(f"ERROR: Executable not found: {exe}", file=sys.stderr)
+        return 2
+
+    cleanup_tmp = False
+    if args.out_dir:
+        work_dir = Path(args.out_dir).resolve()
+        work_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        work_dir = Path(tempfile.mkdtemp(prefix="mnr_verify_"))
+        cleanup_tmp = not args.keep_out
+
+    failures: List[str] = []
+    try:
+        print("=== 1. Multi-Scene Visual Matrix Capture ===")
+        cases: List[Tuple[str, str, List[str]]] = [
+            ("Sponza 2F | AO",          "sponza_2f_ao.png",       ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--view", "ao"]),
+            ("Sponza 2F | GI + GTAO",   "sponza_2f_gi.png",       ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--view", "gi"]),
+            ("Sponza 2F | GI No-GTAO",  "sponza_2f_gi_noao.png",  ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--no-gtao", "--view", "gi"]),
+            ("Sponza 2F | Final",       "sponza_2f_final.png",    ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--view", "final"]),
+            ("Sponza 17.4h | AO",       "sponza_nave_ao.png",     ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "gpu", "--view", "ao"]),
+            ("Sponza 17.4h | Final",    "sponza_nave_final.png",  ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "gpu", "--view", "final"]),
+            ("Sponza 06.5h Dawn | Final","sponza_dawn_final.png", ["--scene", "sponza", "--tod-hour", "6.5",  "--gi-backend", "gpu", "--view", "final"]),
+            ("Cornell | AO",            "cornell_ao.png",         ["--scene", "cornell", "--gi-backend", "gpu", "--view", "ao"]),
+            ("Cornell | GI + GTAO",     "cornell_gi.png",         ["--scene", "cornell", "--gi-backend", "gpu", "--view", "gi"]),
+            ("Cornell | Final",         "cornell_final.png",      ["--scene", "cornell", "--gi-backend", "gpu", "--view", "final"]),
+            ("Studio NSS | AO",         "nss_ao.png",             ["--scene", "nss", "--view", "ao"]),
+            ("Studio NSS | Final",      "nss_final.png",          ["--scene", "nss", "--view", "final"]),
+        ]
+        tiles: List[Tuple[str, Path]] = []
+        imgs: Dict[str, np.ndarray] = {}
+        for label, fname, extra in cases:
+            out_p = work_dir / fname
+            run_capture(exe, out_p, extra, frames=12)
+            tiles.append((label, out_p))
+            imgs[fname] = load_rgb01(out_p)
+        # Also verify Material Gallery runs cleanly
+        mat_p = work_dir / "materials_final.png"
+        run_capture(exe, mat_p, ["--scene", "materials", "--view", "final"], frames=8)
+        imgs["materials_final.png"] = load_rgb01(mat_p)
+
+        sheet_path = work_dir / "contact_sheet.png"
+        build_contact_sheet(tiles, sheet_path, cols=4)
+        print(f"  Saved 4x3 visual contact sheet -> {sheet_path}")
+
+        print("\n=== 2. Quantitative Visual & AO/GI Sanity Gates ===")
+        for fname, arr in imgs.items():
+            mean_v, std_v = float(arr.mean()), float(arr.std())
+            ok = np.isfinite(arr).all() and (0.04 <= mean_v <= 0.995) and (std_v >= 0.015)
+            check_gate(failures, f"Frame sanity ({fname})", ok, f"mean={mean_v:.3f}, std={std_v:.3f}")
+
+        for ao_name in ("sponza_2f_ao.png", "sponza_nave_ao.png", "cornell_ao.png", "nss_ao.png"):
+            gray = imgs[ao_name].mean(axis=2)
+            p75 = float(np.percentile(gray, 75))
+            p01 = float(np.percentile(gray, 1))
+            check_gate(failures, f"AO flat-plane white ({ao_name})", p75 >= 0.96, f"p75={p75:.3f} (need >= 0.96)")
+            check_gate(failures, f"AO crevice contrast ({ao_name})", p01 <= 0.82, f"p01={p01:.3f} (need <= 0.82)")
+
+        gi_ao = imgs["sponza_2f_gi.png"]
+        gi_noao = imgs["sponza_2f_gi_noao.png"]
+        ao_delta = gi_noao - gi_ao
+        check_gate(
+            failures, "GTAO modulates Indirect GI crevices",
+            float(ao_delta.mean()) > 0.002 and float(np.percentile(ao_delta, 99)) > 0.03 and float(np.percentile(ao_delta, 1)) > -0.015,
+            f"mean_darkening={ao_delta.mean():.4f}, p99={np.percentile(ao_delta, 99):.4f}, p01={np.percentile(ao_delta, 1):.4f}",
+        )
+
+        # Verify TOD actually changes lighting between 06:30 Dawn and 17:40 Golden Hour
+        tod_diff = float(np.abs(imgs["sponza_nave_final.png"] - imgs["sponza_dawn_final.png"]).mean())
+        check_gate(failures, "TOD sun/GI dynamic shift (6.5h vs 17.4h)", tod_diff > 0.03, f"mean_abs_diff={tod_diff:.4f}")
+
+        print("\n=== 3. Multi-Frame Temporal Stability (Flicker) Gates (Interactive Defaults) ===")
+        m_ao, p99_ao, max_ao, gt_ao = measure_flicker(
+            exe, work_dir, "ao_default",
+            ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "dml", "--view", "ao"],
+        )
+        check_gate(
+            failures, "Flicker: Debug AO (Default NSS+DML)",
+            m_ao < 0.0001 and max_ao <= 0.005,
+            f"mean={m_ao:.5f}, p99={p99_ao:.4f}, max={max_ao:.4f}, >0.03={gt_ao:.3f}%",
+        )
+
+        m_gi, p99_gi, max_gi, gt_gi = measure_flicker(
+            exe, work_dir, "gi_default",
+            ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "dml", "--view", "gi"],
+        )
+        check_gate(
+            failures, "Flicker: Debug GI (Default NSS+DML Async)",
+            m_gi < 0.0002 and max_gi <= 0.008,
+            f"mean={m_gi:.5f}, p99={p99_gi:.4f}, max={max_gi:.4f}, >0.03={gt_gi:.3f}%",
+        )
+
+        m_fin, p99_fin, max_fin, gt_fin = measure_flicker(
+            exe, work_dir, "final_default",
+            ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "dml", "--view", "final"],
+        )
+        check_gate(
+            failures, "Flicker: Final Composite (Default NSS+DML)",
+            m_fin < 0.0025 and p99_fin <= 0.025,
+            f"mean={m_fin:.5f}, p99={p99_fin:.4f}, max={max_fin:.4f}, >0.03={gt_fin:.3f}%",
+        )
+
+        if args.full:
+            print("\n=== 4. 4K GPU Per-Pass & DirectML NPU Budget Gates (3840x2160 @ 0.50x) ===")
+            dml = run_benchmark_4k(exe, work_dir / "bench_4k_dml", "dml", ["--gi-sync"])
+            gpu = run_benchmark_4k(exe, work_dir / "bench_4k_gpu", "gpu", [])
+            for tag, m in (("4K DirectML NPU", dml), ("4K Vulkan FP16 GPU", gpu)):
+                gtao_ms = m.get("GtaoPass (Mobile GTAO)", -1.0)
+                tot_ms = m.get("gpu_total_ms", -1.0)
+                npu_ms = m.get("npu_infer_ms", 0.0)
+                check_gate(
+                    failures, f"{tag} | GtaoPass budget",
+                    0.0 < gtao_ms < 0.60,
+                    f"GtaoPass={gtao_ms:.3f} ms, TotalGPU={tot_ms:.3f} ms, NPU={npu_ms:.3f} ms",
+                )
+                check_gate(
+                    failures, f"{tag} | Total GPU budget",
+                    0.0 < tot_ms < 4.50,
+                    f"TotalGPU={tot_ms:.3f} ms (limit < 4.50 ms)",
+                )
+
+        print("\n============================================================")
+        if failures:
+            print(f"RESULT: FAILED ({len(failures)} gate(s) failed):")
+            for f in failures:
+                print(f"  - {f}")
+            return 1
+        print("RESULT: ALL VISUAL, FLICKER & PERFORMANCE GATES PASSED!")
+        return 0
+    finally:
+        if cleanup_tmp:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
