@@ -37,6 +37,7 @@ DerivedData/
 dumps/
 benchmarks/
 outputs/
+captures/
 *.pfm
 *.exr
 *.mnrw
@@ -50,3 +51,4 @@ venv/
 *.pt
 *.pth
 *.onnx
+!assets/weights/default_*.onnx

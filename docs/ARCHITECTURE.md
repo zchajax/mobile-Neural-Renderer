@@ -1,42 +1,58 @@
-# Architecture & UE5 RDG Porting Guide
+# Architecture, NPU Offload Framework & UE5 RDG/NNE Porting Guide
 
-## 1. Frame Pipeline Overview
+## 1. Frame Pipeline Overview (Zero-Intrusion NPU Sidecar Design)
 
 ```text
 RenderTargets (Shared Blackboard)
+  ├── Mobile Shadow Map:       ShadowMap (D16_UNORM, 512/1024/2048)
   ├── Scaled Internal Res (e.g. 540p @ 0.5x):
-  │     SceneColor (RGBA16F) | Albedo+Met (RGBA8) | Normal+Rough (RGBA16F) | MotionVectors (RG16F) | Reversed-Z Depth (D32F)
+  │     SceneColor (RGBA16F, Storage+Color) | IndirectGI (RGBA16F)
+  │     Albedo+Met (RGBA8) | Normal+Rough (RGBA16F) | MotionVectors (RG16F) | Reversed-Z Depth (D32F)
+  ├── Quarter-Res Post:        BloomPing / BloomPong (RGBA16F)
   └── Full Display Res (e.g. 1080p):
         NeuralHistory[0..1] (RGBA16F ping-pong) | NeuralOutput (RGBA16F) | Swapchain / Headless (RGBA8)
 
 Execution Graph (RenderGraph):
-  [1] GBufferPbrPass        -> Writes MRT G-Buffer + Linear HDR Color + exact unjittered Motion Vectors
-  [2] NeuralUpscalePass     -> (When mode == TemporalUpscale) 8x8 Compute Tiny Residual MLP + History Warp
-      OR
-      NeuralMaterialMlpPass -> (When mode == InlineMaterialMlp) 8x8 Compute 3-layer inline MLP per pixel
-  [3] CompositePass         -> Fullscreen triangle (ACES + sRGB + A/B split + G-Buffer/Error debug) + ImGui overlay
+  [1] ShadowMapPass         -> Mobile D16_UNORM directional shadow depth (5-tap rotated hardware PCF)
+  [2] GBufferPbrPass        -> MRT G-Buffer + Direct Linear HDR Color (ambient decoupled) + Motion Vectors
+  [3] NeuralGiPass          -> Inherits NeuralFeaturePass (NPU-first + automatic Vulkan Compute fallback):
+                                 Pack (WorldPos + Normal + sin/cos + 3x64x64 FP16 Tri-Plane -> NCHW 24ch)
+                                 -> NPU/ONNX (3-slot Async Pipelined OR 0-frame Sync) OR GPU Fallback MLP
+                                 -> 3x3 Coplanar 3D Bilateral Upsample + On-Demand Disocclusion Infill -> SceneColor
+  [4] TranslucentPass       -> Back-to-front sorted Forward glass over GI-lit opaque SceneColor
+  [5] NeuralUpscalePass     -> (When mode == TemporalUpscale) Sub-pixel distance-weighted NSS MLP
+      OR NeuralMaterialMlpPass / TaaPass (Mobile YCoCg + Karis TAA)
+  [6] BloomPass             -> Quarter-res Karis prefilter + 5-tap separable H/V blur
+  [7] CompositePass         -> Fullscreen triangle (ACES/Neutral/Reinhard + sRGB + A/B split + Loupe + GI view) + ImGui
 ```
 
-## 2. Mobile TBDR & Cross-Vendor Constraints Built In
+## 2. Pluggable NPU Runtime & Fallback Architecture (`src/neural/`)
+
+To keep the core Vulkan rendering graph clean and make future NPU features (Denoiser, Super-Sampling, Relighting, Style Transfer) trivial to add, all accelerator logic is isolated behind three interfaces:
+
+1. **`INeuralRuntime` + `NeuralRuntimeManager`**:
+   - Auto-discovery priority chain: **Qualcomm QNN HTP (`MNR_ENABLE_QNN`)** / **MediaTek NeuroPilot (`MNR_ENABLE_NEUROPILOT`)** / **Apple CoreML ANE (`MNR_ENABLE_COREML`)** → **Desktop ONNX Runtime DirectML (`MNR_ENABLE_DIRECTML`)** → **ONNX Runtime CPU** → **`VulkanComputeFallback`** (always available!).
+   - If a device lacks an NPU, fails model load, or hits a runtime op error, it logs the exact reason and falls back seamlessly to Vulkan Compute running lockstep `.mnrw` weights from the same PyTorch training run.
+2. **`NeuralJobScheduler`**:
+   - Dedicated background worker thread running 3-slot lock-free ping-pong jobs (`AsyncPipelined`) so GPU rendering and NPU inference execute truly in parallel with **zero `VkCommandBuffer` splits** and **zero pipeline bubbles**.
+   - Also supports `SyncZeroFrame` (deterministic 0-frame host sync) via `RenderGraph`'s generic `NeedsHostSync()` hook for headless verification and A/B accuracy inspection.
+3. **`NeuralFeaturePass : public IRenderPass`** (Reusable Feature Template):
+   - Any new NPU effect only subclasses `NeuralFeaturePass` and implements `RecordGpuPack`, `RecordGpuFallbackInfer`, and `RecordGpuApply` — all tensor slot management, async scheduling, reprojection view-projection tracking, fallback switching, and UI telemetry are inherited automatically.
+
+## 3. Mobile TBDR & Cross-Vendor Constraints Built In
 
 - **Push Constants <= 128 bytes** across every pass (Qualcomm Adreno Vulkan 1.1 hardware limit).
-- **Per-object transform/material SSBO** (`ObjectSSBO`) instead of large push constants or per-draw UBO updates.
-- **Zero extra fullscreen copy**: `NeuralUpscalePass` ping-pongs directly between `neuralHistory[0]` and `neuralHistory[1]`, and `CompositePass` binds pre-allocated descriptor sets without copying to a separate staging texture.
+- **Zero HashGrid Gather on NPU (Hybrid GPU Tri-Plane + NPU Conv1x1)**: 3 compact `64×64 RGBA16F` Tri-Plane local spatial feature textures (`96 KB` total, hardware bilinear filtered in mobile GPU texture cache) are sampled in `gi_pack.comp` alongside `pos + normal + sin/cos(πp)`, keeping the NPU graph strictly pure `Conv2d(1x1) + ReLU + Add` (`24 KB`, 100% native FP16/INT8 acceleration on HTP/APU/ANE/DirectML with zero Gather fallback).
+- **Resolution-capped GI grid (`<= 320px` wide) + Joint Bilateral Upsample**: Keeps NPU/GPU GI cost constant (~0.2–1.5 ms) from 720p mobile up to 4K desktop while preserving sharp geometric silhouettes.
 - **ImGui merged into `CompositePass`** single RenderPass to avoid an extra mobile TBDR tile load/store round-trip.
-- **No non-uniform descriptor indexing** in baseline shaders, ensuring 100% compatibility on older Adreno 6xx, Mali-G76+, and iOS MoltenVK.
+- **No non-uniform descriptor indexing** in baseline shaders, ensuring 100% compatibility on Adreno 6xx+, Mali-G76+, and iOS MoltenVK.
 
-## 3. Mapping Experiments from MNR to Unreal Engine 5
+## 4. Mapping Experiments from MNR to Unreal Engine 5
 
 | MNR Concept | UE5 Equivalent | Notes |
 | :--- | :--- | :--- |
-| `IRenderPass` | `RDG_EVENT_SCOPE` + `GraphBuilder.AddPass(...)` | Keep shaders pure HLSL/GLSL compute with explicit SRV/UAV bindings |
-| `RenderTargets` | `FSceneTextures` (`SceneColor`, `GBufferA/B/C`, `SceneVelocity`, `SceneDepthZ`) | MNR already uses **Reversed-Z** and unjittered screen-space velocity |
+| `IRenderPass` | `RDG_EVENT_SCOPE` + `GraphBuilder.AddPass(...)` | Pure compute/graphics passes with explicit SRV/UAV bindings |
+| `INeuralRuntime` + `NeuralFeaturePass` | **UE5 NNE (`UNNEModelData` / `IModelInstanceGPU` / `IModelInstanceNPU`)** | Direct 1:1 architectural match for migrating NPU prototypes to UE Mobile |
+| `RenderTargets` | `FSceneTextures` (`SceneColor`, `GBufferA/B/C`, `SceneVelocity`, `SceneDepthZ`) | Matches UE **Reversed-Z** and unjittered screen-space velocity |
 | `Camera::Halton` | `FViewInfo::TemporalJitterPixels` | 16-sample Halton(2,3) sequence matches UE TSR convention |
-| `NeuralWeightBank (.mnrw)` | `FRDGBuffer` (`StructuredBuffer<float>` / `half`) or `UNNEModelData` | Keep tiny MLPs <= 4 KB to stay resident in mobile GPU L1 cache |
-| `NeuralBackendKind` | UE NNE / Arm NGDK UE Plugin / Metal 4 Shader ML | Prototype algorithm in Compute FP32/FP16 first, then swap backend |
-
-## 4. Roadmap for Advanced Mobile Neural Extensions
-
-1. **FP16 Compute Path (`VK_KHR_shader_float16_int8` + `VK_KHR_16bit_storage`)**: Auto-probed in `VulkanContext::GetCaps()`, add `#extension GL_EXT_shader_explicit_arithmetic_types_float16` shader variants to benchmark 2x ALU throughput on Adreno / Mali / Apple.
-2. **Arm Neural Graphics (`VK_ARM_tensors` + `VK_ARM_data_graph`)**: Enable `VK_LAYER_ARM_NG` on Windows desktop to prototype VGF graph models (NSS / NFRU / custom TOSA graphs) before deploying to Mali G2-Ultra / Immortalis devices.
-3. **Cooperative Vectors (`VK_NV_cooperative_vector` / `VK_KHR_cooperative_vector`)**: Replace manual inner loops in `neural_tonemap_mlp.comp` with cooperative vector matrix-vector ops for NTC / Neural Material / NRC.
+| `NeuralModelPackage (.onnx + .mnrw)` | `UNNEModelData` + `FRDGBuffer` GPU Fallback | Single PyTorch script exports lockstep NPU & GPU fallback artifacts |

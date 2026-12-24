@@ -17,10 +17,11 @@
 3. **类 UE5 RDG 的可插拔 Render Graph + 每 Pass GPU 计时**
    - 所有特性实现为独立 `IRenderPass`，内置 `VkQueryPool` GPU Timestamp 逐 Pass 毫秒级 profiling。
    - 默认管线直接匹配 UE5 约定：**Reversed-Z 深度**、**Halton(2,3) 亚像素抖动**、**无抖动精确屏幕空间 Motion Vectors**、**可变内部渲染倍率（Render Scale 0.33x~1.0x）**。
-4. **内置两个真实可运行的 GPU 神经渲染 Compute Pass + `.mnrw` 权重闭环**
-   - **`NeuralUpscalePass (NSS)`**：`12 -> 16 (ReLU) -> 4` 极轻量时域残差超分 MLP（276 floats = 1.1KB，常驻移动端 GPU L1 Cache），融合 3x3 方差裁剪、最近深度膨胀速度场、Catmull-Rom 历史重投影与神经网络自适应残差/混合权重。
-   - **`NeuralMaterialMlpPass`**：`12 -> 16 -> 16 -> 3` 逐像素内联 3 层 MLP（531 floats = 2.1KB），作为 **NTC（神经纹理压缩）/ 神经材质 / 神经 GI（NRC）** 的现成代码模板。
-   - 配套 `python/` PyTorch 训练与 `.mnrw` 二进制权重导出脚本，支持在 UI 中一键 **Hot-Reload `.mnrw`**。
+4. **非侵入式 NPU 神经执行底座 + 自动回退（`INeuralRuntime` + `NeuralFeaturePass`）与内置神经特性**
+   - **`NeuralGiPass`（NPU 加速混合三平面神经全局光照 + GPU 自动回退）**：采用 **GPU 硬件双线性三平面（3×64×64 FP16 = 96 KB）+ NPU 100% 满血友好的 `24 -> 48 -> 48 -> 48 -> 3` Residual `Conv1x1` 解码网络（24 KB）**，支持 **3-Slot 异步零气泡并行模式**（GPU 与 NPU 帧间并行 + 3D 共面双边重投影 + 按需解遮挡精确补全）和 **0-Frame 同步调试模式**，在 `CornellBox_GI` 与 `SponzaAtrium` 上呈现真实 4 弹射路径追踪色溢与间接阴影；无 NPU 机型自动无感降级到 `VulkanComputeFallback`（同源 `.mnrw` 权重，`MAE < 0.0001/255` 像素对齐）。
+   - **可扩展多端后端链**：Android 高通 `QNN HTP` / 联发科 `NeuroPilot` / iOS `CoreML ANE` 插件槽位 + Windows PC 端 **ONNX Runtime DirectML / CPU** 实时预览 + 全平台 `VulkanComputeFallback`。
+   - **`NeuralUpscalePass (NSS)`** 与 **`NeuralMaterialMlpPass`**：极轻量时域超分 MLP 与逐像素内联 MLP 模板，支持 UI 一键热重载 `.onnx` / `.mnrw`。
+   - 配套 `python/train_neural_gi.py`（PyTorch CUDA 向量化 4 弹射路径追踪器 + 训练 + FP32/FP16/INT8 量化评估 + 双格式 `.onnx`/`.mnrw` 导出）。
 5. **研究专用工具链**
    - 实时 **A/B 分屏滑块**、G-Buffer 各通道可视化（Albedo / Normal / Roughness / Motion Vectors / Reversed-Z Depth）与 **误差热力图**。
    - 一键 **Dump PyTorch 训练数据集**（无损 Float32 `.pfm` HDR Color/Normal/Motion/Depth + `.png` 预览 + `meta.json`）。
@@ -39,31 +40,29 @@
 # 交互模式运行（内置 4 套经典图形学测试场，可按 1-4 键或面板下拉切换）
 .\build\windows\Release\MobileNeuralRenderer.exe
 
-# 指定经典测试场运行（nss / cornell / sponza / materials）
-.\build\windows\Release\MobileNeuralRenderer.exe --scene cornell --mode mlp
-.\build\windows\Release\MobileNeuralRenderer.exe --scene sponza --scale 0.5
+# 指定经典测试场运行（nss / cornell / sponza / materials）并体验 NPU Neural GI
+.\build\windows\Release\MobileNeuralRenderer.exe --scene cornell --gi neural --gi-split
+.\build\windows\Release\MobileNeuralRenderer.exe --scene sponza --gi neural --gi-backend dml
 .\build\windows\Release\MobileNeuralRenderer.exe --scene materials --scale 0.5
 
 # 加载自定义 glTF 2.0 / .glb 场景（如 Khronos Sponza / Bistro / DamagedHelmet）
 .\build\windows\Release\MobileNeuralRenderer.exe --gltf path\to\Sponza.glb --scale 0.5
 
-# 无头确定性基准测试 + 导出 G-Buffer 数据集 + 截图
-.\build\windows\Release\MobileNeuralRenderer.exe --headless --width 1280 --height 720 --scale 0.33 `
-    --scene nss --mode upscale --view split --loupe --frames 30 `
-    --benchmark benchmarks\win_rtx --dump-dataset dumps\sample --screenshot outputs\preview_split.png
+# 无头确定性基准测试 + 对比 ONNX DirectML (NPU预览) vs Vulkan Compute (GPU回退)
+.\build\windows\Release\MobileNeuralRenderer.exe --headless --width 1280 --height 720 --scale 0.5 `
+    --scene cornell --gi neural --gi-backend dml --gi-split --frames 12 --screenshot outputs\cornell_gi_split.png
 ```
 
-交互快捷键：鼠标左键拖拽旋转视角、右键平移、滚轮缩放、`WASD`/`QE` 移动、**`1-4` 切换经典测试场景**、**`V` 开关 A/B 分屏**、**`Z` 开关 4× 对比放大镜**、**`H` 隐藏/显示面板**、`ESC` 退出。
+交互快捷键（UE5 Viewport 风格）：鼠标右键/左键拖拽原地旋转视角、`WASD`+`QE` 3D 飞行（`Shift` 加速）、**右键+滚轮**调飞行速度、`Alt+左键` 绕焦点公转、`Alt+右键` 平滑缩放、中键平移、**`F` 聚焦重置视角**、**`1-4` 切换经典测试场景**、**`V` 开关 A/B 分屏**、**`Z` 开关 4× 对比放大镜**、**`H` 隐藏/显示面板**、`ESC` 退出。
 
-### 2. PyTorch 训练 → 导出 `.mnrw` → Vulkan 实时推理闭环
+### 2. PyTorch CUDA 路径追踪真值 → 导出 `.onnx` + `.mnrw` → 实时推理闭环
 
 ```powershell
-# 1) 在渲染器中点击 "Dump G-Buffer Dataset" 或命令行加 --dump-dataset dumps
-# 2) 使用 PyTorch 训练微型超分网络并导出 .mnrw 权重
-python python\train_neural_upscaler.py --dataset dumps --out assets\weights\upscaler.mnrw --steps 500
+# 使用 RTX GPU 4 弹射路径追踪采样本 + 训练 Neural GI + 量化评测 + 同源导出 .onnx / .mnrw
+.\.venv\Scripts\python.exe python\train_neural_gi.py --scene all --samples 160000 --spp 512 --epochs 100
 
-# 3) 启动渲染器（自动加载 assets/weights/upscaler.mnrw）或在运行中点击 "Hot-Reload .mnrw Weights"
-.\build\windows\Release\MobileNeuralRenderer.exe --weights-upscaler assets\weights\upscaler.mnrw
+# 启动渲染器（自动加载 assets/weights/default_*_gi.onnx 与 .mnrw），或在 Neural 面板一键热重载
+.\build\windows\Release\MobileNeuralRenderer.exe --scene cornell --gi neural
 ```
 
 ### 3. Android 真机编译（高通 Adreno / 联发科 Mali）
