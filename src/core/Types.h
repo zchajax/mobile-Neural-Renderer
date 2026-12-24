@@ -50,13 +50,13 @@ enum class TonemapMode : int {
 };
 
 enum class CameraMode : int {
-    Orbit = 0,
-    FreeWalk = 1
+    UEFreeFly = 0, // UE5 Viewport default: RMB/LMB in-place look, WASD+QE 3D fly, Alt+LMB orbit, MMB pan
+    Orbit = 1      // Turntable orbit around focus target (LMB orbit, RMB look, MMB pan)
 };
 
 struct RenderSettings {
     ScenePreset scenePreset = ScenePreset::SubPixelStress_NSS;
-    CameraMode cameraMode = CameraMode::Orbit;
+    CameraMode cameraMode = CameraMode::UEFreeFly;
 
     // General mobile rendering feature toggles (UE5 Mobile / Unity URP style)
     bool enableShadows = true;

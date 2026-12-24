@@ -22,7 +22,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mSettings = config.initialSettings;
     mIsMobileUi = config.isMobileUi;
     if (mIsMobileUi) {
-        mSettings.cameraMode = CameraMode::FreeWalk;
+        mSettings.cameraMode = CameraMode::UEFreeFly;
         mSettings.loupeFollowMouse = false;
         mJoystickVis.showRestingPad = true;
     }
@@ -385,7 +385,7 @@ void RendererApp::RenderFrame() {
         tel.statusBanner = mStatusBanner;
         tel.passTimings = mProfiler.GetTimings();
         tel.joystick = mJoystickVis;
-        tel.joystick.showRestingPad = mIsMobileUi && (mSettings.cameraMode == CameraMode::FreeWalk);
+        tel.joystick.showRestingPad = mIsMobileUi && (mSettings.cameraMode == CameraMode::UEFreeFly);
 
         mUi.BeginFrame(mTargets.displayExtent, dt);
         mUi.BuildResearchPanel(mCtx, mSettings, mWeights, tel);
@@ -499,10 +499,11 @@ void RendererApp::SetVirtualJoystick(bool active, glm::vec2 originPx, glm::vec2 
 }
 
 void RendererApp::HandleMobileLookDrag(float deltaX, float deltaY) {
-    if (mSettings.cameraMode == CameraMode::FreeWalk) {
-        mCamera.RotateLook(-deltaX * 0.18f, -deltaY * 0.15f);
+    // Consistent UE look convention: drag right -> turn right (+dx), drag down -> look down (-dy)
+    if (mSettings.cameraMode == CameraMode::UEFreeFly) {
+        mCamera.RotateLook(deltaX * 0.18f, -deltaY * 0.15f);
     } else {
-        mCamera.Orbit(-deltaX * 0.22f, deltaY * 0.20f);
+        mCamera.Orbit(deltaX * 0.22f, -deltaY * 0.20f);
     }
 }
 

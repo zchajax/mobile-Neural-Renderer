@@ -14,6 +14,7 @@ struct DesktopInputState {
     mnr::RendererApp* app = nullptr;
     bool leftDragging = false;
     bool rightDragging = false;
+    bool middleDragging = false;
     double lastX = 0.0;
     double lastY = 0.0;
 };
@@ -133,15 +134,27 @@ int main(int argc, char** argv) {
                 st->app->OnWindowResized(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
             }
         });
+        glfwSetWindowFocusCallback(window, [](GLFWwindow* w, int focused) {
+            if (!focused) {
+                auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
+                if (st) st->leftDragging = st->rightDragging = st->middleDragging = false;
+            }
+        });
         glfwSetMouseButtonCallback(window, [](GLFWwindow* w, int button, int action, int /*mods*/) {
             auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
             if (!st || !st->app) return;
-            if (st->app->GetUi().WantCaptureMouse()) {
-                st->leftDragging = st->rightDragging = false;
+            if (action == GLFW_RELEASE) {
+                if (button == GLFW_MOUSE_BUTTON_LEFT) st->leftDragging = false;
+                if (button == GLFW_MOUSE_BUTTON_RIGHT) st->rightDragging = false;
+                if (button == GLFW_MOUSE_BUTTON_MIDDLE) st->middleDragging = false;
                 return;
             }
-            if (button == GLFW_MOUSE_BUTTON_LEFT) st->leftDragging = (action == GLFW_PRESS);
-            if (button == GLFW_MOUSE_BUTTON_RIGHT) st->rightDragging = (action == GLFW_PRESS);
+            if (st->app->GetUi().WantCaptureMouse()) {
+                return;
+            }
+            if (button == GLFW_MOUSE_BUTTON_LEFT) st->leftDragging = true;
+            if (button == GLFW_MOUSE_BUTTON_RIGHT) st->rightDragging = true;
+            if (button == GLFW_MOUSE_BUTTON_MIDDLE) st->middleDragging = true;
             glfwGetCursorPos(w, &st->lastX, &st->lastY);
         });
         glfwSetCursorPosCallback(window, [](GLFWwindow* w, double x, double y) {
@@ -151,11 +164,12 @@ int main(int argc, char** argv) {
             double dy = y - st->lastY;
             st->lastX = x;
             st->lastY = y;
-            if (st->app->GetUi().WantCaptureMouse()) {
-                st->leftDragging = st->rightDragging = false;
+
+            const bool anyDrag = st->leftDragging || st->rightDragging || st->middleDragging;
+            if (!anyDrag && st->app->GetUi().WantCaptureMouse()) {
                 return;
             }
-            if (st->app->GetSettings().enableLoupe && st->app->GetSettings().loupeFollowMouse) {
+            if (!anyDrag && st->app->GetSettings().enableLoupe && st->app->GetSettings().loupeFollowMouse) {
                 int winW = 1, winH = 1;
                 glfwGetWindowSize(w, &winW, &winH);
                 if (winW > 0 && winH > 0) {
@@ -165,20 +179,43 @@ int main(int argc, char** argv) {
                     };
                 }
             }
-            if (st->leftDragging) {
-                if (st->app->GetSettings().cameraMode == mnr::CameraMode::FreeWalk) {
-                    st->app->GetCamera().RotateLook(static_cast<float>(-dx * 0.22), static_cast<float>(-dy * 0.18));
-                } else {
-                    st->app->GetCamera().Orbit(static_cast<float>(-dx * 0.28), static_cast<float>(dy * 0.25));
-                }
-            } else if (st->rightDragging) {
+
+            const bool altHeld = (glfwGetKey(w, GLFW_KEY_LEFT_ALT) == GLFW_PRESS) ||
+                                 (glfwGetKey(w, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS);
+            const float sens = 0.20f;
+
+            // Unreal Engine Viewport controls:
+            // - RMB drag: in-place Free-Look (+dx looks right, -dy looks up)
+            // - Alt + LMB drag (or LMB in Orbit mode): UE Orbit around focus pivot
+            // - Alt + RMB drag: UE Smooth Dolly/Zoom around focus pivot
+            // - Plain LMB drag in UEFreeFly mode: in-place Free-Look (consistent direction with RMB)
+            // - MMB drag (or LMB+RMB chord): Pan
+            if (st->middleDragging || (st->leftDragging && st->rightDragging)) {
                 st->app->GetCamera().Pan(static_cast<float>(dx), static_cast<float>(dy));
+            } else if (st->rightDragging) {
+                if (altHeld) {
+                    st->app->GetCamera().Dolly(static_cast<float>((dx + dy) * 0.03), true);
+                } else {
+                    st->app->GetCamera().RotateLook(static_cast<float>(dx * sens), static_cast<float>(-dy * sens));
+                }
+            } else if (st->leftDragging) {
+                if (altHeld || st->app->GetSettings().cameraMode == mnr::CameraMode::Orbit) {
+                    st->app->GetCamera().Orbit(static_cast<float>(dx * sens), static_cast<float>(-dy * sens));
+                } else {
+                    st->app->GetCamera().RotateLook(static_cast<float>(dx * sens), static_cast<float>(-dy * sens));
+                }
             }
         });
         glfwSetScrollCallback(window, [](GLFWwindow* w, double /*xoff*/, double yoff) {
             auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
             if (!st || !st->app || st->app->GetUi().WantCaptureMouse()) return;
-            st->app->GetCamera().Zoom(static_cast<float>(yoff));
+            if (st->rightDragging) {
+                // UE5 convention: RMB + Scroll Wheel adjusts camera fly speed
+                st->app->GetCamera().AdjustFlySpeed(static_cast<float>(yoff));
+            } else {
+                bool orbitMode = (st->app->GetSettings().cameraMode == mnr::CameraMode::Orbit);
+                st->app->GetCamera().Dolly(static_cast<float>(yoff), orbitMode);
+            }
         });
         glfwSetKeyCallback(window, [](GLFWwindow* w, int key, int /*scancode*/, int action, int /*mods*/) {
             if (action != GLFW_PRESS) return;
@@ -193,6 +230,8 @@ int main(int argc, char** argv) {
                 st->app->GetSettings().enableLoupe = !st->app->GetSettings().enableLoupe;
             } else if (key == GLFW_KEY_H) {
                 st->app->GetSettings().showImGui = !st->app->GetSettings().showImGui;
+            } else if (key == GLFW_KEY_F) {
+                st->app->GetSettings().requestCameraReset = true;
             } else if (key >= GLFW_KEY_1 && key <= GLFW_KEY_4) {
                 auto& s = st->app->GetSettings();
                 s.scenePreset = static_cast<mnr::ScenePreset>(key - GLFW_KEY_1);
@@ -246,12 +285,10 @@ int main(int argc, char** argv) {
                           (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS ? 1.0f : 0.0f);
                 float u = (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS ? 1.0f : 0.0f) -
                           (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS ? 1.0f : 0.0f);
+                bool boost = (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) ||
+                             (glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
                 if (f != 0.0f || r != 0.0f || u != 0.0f) {
-                    if (app.GetSettings().cameraMode == mnr::CameraMode::FreeWalk) {
-                        app.GetCamera().MoveWalk(f, r, u, 1.0f / 60.0f);
-                    } else {
-                        app.GetCamera().MoveLocal(f, r, u, 1.0f / 60.0f);
-                    }
+                    app.GetCamera().FlyMove(f, r, u, app.GetLastDeltaSeconds(), boost);
                 }
             }
         }

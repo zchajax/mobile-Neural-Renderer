@@ -4,20 +4,30 @@
 
 namespace mnr {
 
+// Unreal Engine Viewport-compatible camera:
+// - Right-handed world (+Y up, -Z forward at yaw=0, pitch=0, +X right)
+// - Consistent look convention: +deltaYaw turns RIGHT, +deltaPitch looks UP
+// - Supports seamless switching between UE FreeFly (RMB/LMB look + WASD/QE 3D fly)
+//   and UE Orbit (Alt+LMB orbit around focus pivot) without camera jumps
 class Camera {
 public:
     Camera();
 
     void SetAspect(float aspect);
-    void SetTarget(const glm::vec3& target, float distance, float yawDeg, float pitchDeg);
+    // Positions camera orbiting 'target' at 'distance' with initial spherical angles, then derives clean UE look angles
+    void SetTarget(const glm::vec3& target, float distance, float orbitYawDeg, float orbitPitchDeg);
 
-    // Interactive controls (Desktop mouse/keys & Mobile virtual joystick/swipe)
-    void Orbit(float deltaYawDeg, float deltaPitchDeg);
+    // UE Viewport controls (+deltaYaw = look/turn RIGHT, +deltaPitch = look UP)
     void RotateLook(float deltaYawDeg, float deltaPitchDeg);
-    void Zoom(float deltaDist);
+    void Orbit(float deltaYawDeg, float deltaPitchDeg);
     void Pan(float deltaX, float deltaY);
-    void MoveLocal(float forward, float right, float up, float dt);
-    void MoveWalk(float forward, float right, float up, float dt);
+    void Dolly(float scrollDelta, bool orbitMode);
+    void FlyMove(float forwardAmt, float rightAmt, float worldUpAmt, float dt, bool boost = false);
+    void MoveWalk(float forwardAmt, float rightAmt, float worldUpAmt, float dt);
+
+    void AdjustFlySpeed(float scrollDelta);
+    float GetFlySpeed() const { return mFlySpeed; }
+    void SetFlySpeed(float speed);
 
     // Deterministic trajectory for reproducible cross-device benchmarks & dataset capture
     void UpdateAutoOrbit(float dt, float speedDegPerSec = 18.0f);
@@ -26,8 +36,12 @@ public:
     // Must be called once per rendered frame before building UBO
     void PrepareFrame(uint64_t frameNumber, VkExtent2D renderExtent, bool enableJitter);
 
+    glm::vec3 GetForward() const;
+    glm::vec3 GetRight() const;
+    glm::vec3 GetUp() const;
+
     const glm::vec3& GetPosition() const { return mPosition; }
-    const glm::vec3& GetTarget() const { return mTarget; }
+    const glm::vec3& GetTarget() const { return mPivot; }
     const glm::mat4& GetView() const { return mView; }
     const glm::mat4& GetProjUnjittered() const { return mProjUnjittered; }
     const glm::mat4& GetViewProjUnjittered() const { return mViewProjUnjittered; }
@@ -42,17 +56,21 @@ public:
     static float Halton(uint32_t index, uint32_t base);
 
 private:
-    void RecomputePosition();
     glm::mat4 BuildReversedZProj() const;
 
-    glm::vec3 mTarget{0.0f, 1.0f, 0.0f};
     glm::vec3 mPosition{0.0f, 2.5f, 6.5f};
+    glm::vec3 mPivot{0.0f, 1.4f, 0.0f};
     float mDistance = 6.8f;
-    float mYawDeg = 22.0f;
-    float mPitchDeg = 18.0f;
-    float mBaseYawDeg = 22.0f;
-    float mBasePitchDeg = 18.0f;
 
+    // UE look angles: yaw=0 looks along -Z, +yaw turns RIGHT; +pitch looks UP
+    float mYawDeg = 0.0f;
+    float mPitchDeg = -12.0f;
+    float mBaseYawDeg = 0.0f;
+    float mBasePitchDeg = -12.0f;
+    glm::vec3 mBasePivot{0.0f, 1.4f, 0.0f};
+    float mBaseDistance = 6.8f;
+
+    float mFlySpeed = 4.5f;
     float mFovYDeg = 50.0f;
     float mAspect = 16.0f / 9.0f;
     float mNearPlane = 0.1f;

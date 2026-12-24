@@ -57,7 +57,7 @@ int32_t HandleInputEvent(android_app* androidApp, AInputEvent* event) {
         float y = AMotionEvent_getY(event, actionIdx);
 
         if (x < splitX && state->joyPointerId < 0 &&
-            state->app->GetSettings().cameraMode == mnr::CameraMode::FreeWalk) {
+            state->app->GetSettings().cameraMode == mnr::CameraMode::UEFreeFly) {
             state->joyPointerId = pid;
             state->joyOrigin = {x, y};
             state->app->SetVirtualJoystick(true, state->joyOrigin, state->joyOrigin, state->joyRadius, {0.0f, 0.0f});

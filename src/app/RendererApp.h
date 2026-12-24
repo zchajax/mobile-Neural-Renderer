@@ -62,6 +62,7 @@ public:
     void ResetCameraToSceneDefault();
 
     Camera& GetCamera() { return mCamera; }
+    float GetLastDeltaSeconds() const { return mTimer.GetDeltaSeconds(); }
     RenderSettings& GetSettings() { return mSettings; }
     ImGuiOverlay& GetUi() { return mUi; }
     const VulkanContext& GetContext() const { return mCtx; }

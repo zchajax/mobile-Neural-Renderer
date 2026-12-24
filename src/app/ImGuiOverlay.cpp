@@ -377,12 +377,12 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                     }
 
                     ImGui::Separator();
-                    const char* camModes[] = {"Orbit (Drag / Pinch)", "FreeWalk (Joystick / WASD)"};
+                    const char* camModes[] = {"UE FreeFly (RMB/LMB Look + WASD)", "Orbit (LMB Orbit / RMB Look)"};
                     int cMode = static_cast<int>(settings.cameraMode);
                     if (ImGui::Combo("Camera Mode", &cMode, camModes, 2)) {
                         settings.cameraMode = static_cast<CameraMode>(cMode);
                     }
-                    if (ImGui::Button("Reset Camera View")) {
+                    if (ImGui::Button("Reset / Focus View (F)")) {
                         settings.requestCameraReset = true;
                     }
                     ImGui::Checkbox("Animate Scene", &settings.animateScene);
@@ -391,10 +391,11 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
 
                     if (!mIsMobileUi) {
                         ImGui::Separator();
-                        ImGui::TextDisabled("Desktop Keys: 1-4 Scene | V Split | Z Loupe | H HUD | WASD Move");
+                        ImGui::TextWrapped("UE Controls: RMB/LMB Look | Alt+LMB Orbit | Alt+RMB Zoom | MMB Pan | WASD+QE Fly (Shift Fast) | RMB+Wheel Speed | F Focus");
+                        ImGui::TextDisabled("Hotkeys: 1-4 Scene | V Split | Z Loupe | H HUD");
                     } else {
                         ImGui::Separator();
-                        ImGui::TextDisabled("Touch: Left Pad = Move | Right Screen = Look");
+                        ImGui::TextDisabled("Touch: Left Pad = Walk | Right Screen = Look");
                     }
                     ImGui::EndTabItem();
                 }

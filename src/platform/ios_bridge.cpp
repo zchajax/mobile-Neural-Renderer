@@ -96,7 +96,7 @@ void mnr_ios_touch_event(void* handle, uint64_t pointerId, int action, float xPx
     // Non-UI multi-touch: Left half = Virtual Joystick, Right half = Look rotation
     if (action == 0) { // Began
         if (xPx < splitX && st->joyPointerId == 0 &&
-            st->app.GetSettings().cameraMode == mnr::CameraMode::FreeWalk) {
+            st->app.GetSettings().cameraMode == mnr::CameraMode::UEFreeFly) {
             st->joyPointerId = pointerId;
             st->joyOrigin = {xPx, yPx};
             st->app.SetVirtualJoystick(true, st->joyOrigin, st->joyOrigin, st->joyRadius, {0.0f, 0.0f});
