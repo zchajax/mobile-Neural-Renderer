@@ -1,0 +1,170 @@
+#version 450
+
+// Step 3b of NeuralFeaturePass (Sparse Indirect Disocclusion / Silhouette / TOD-Jump Infill — FP32):
+// Dispatched via vkCmdDispatchIndirect ONLY for the ~1-3% queued pixels flagged by gi_apply_bilateral.comp!
+// Uses ping-pong vec4 registers so VGPR pressure stays minimal even on mobile GPUs.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform GiParamsUBO {
+    mat4 invViewProj;
+    mat4 reprojViewProj;
+    vec4 sceneCenter;         // xyz = AABB center, w = giIntensity
+    vec4 sceneInvHalfExtent;  // xyz = 1 / AABB halfExtent, w = isAsyncMode
+    vec4 gridAndRenderSize;   // xy = giGridSize, zw = renderExtent
+    vec4 todSunDirSkyR;       // xyz = sunDir, w = skyRadiance.r
+    vec4 todSunRadSkyB;       // xyz = sunRadiance / 3.5, w = skyRadiance.b
+} uGi;
+
+layout(set = 0, binding = 1) uniform sampler2D uDepth;
+layout(set = 0, binding = 2) uniform sampler2D uNormalRoughness;
+layout(set = 0, binding = 3) uniform sampler2D uAlbedo;
+layout(set = 0, binding = 4) uniform sampler2D uTriXY;
+layout(set = 0, binding = 5) uniform sampler2D uTriXZ;
+layout(set = 0, binding = 6) uniform sampler2D uTriYZ;
+
+layout(std430, set = 0, binding = 7) readonly buffer GiWeightsSSBO {
+    float W[];
+};
+
+layout(std430, set = 0, binding = 8) readonly buffer InfillQueueSSBO {
+    uint dispatchX;
+    uint dispatchY;
+    uint dispatchZ;
+    uint pixelCount;
+    uint pixels[];
+} uInfill;
+
+layout(rgba16f, set = 0, binding = 9) uniform image2D uSceneColor;
+layout(rgba16f, set = 0, binding = 10) uniform image2D uIndirectGi;
+
+const float PI = 3.14159265359;
+const uint OFF_W1 = 0u;
+const uint OFF_B1 = 2048u;
+const uint OFF_W2 = 2112u;
+const uint OFF_B2 = 6208u;
+const uint OFF_W3 = 6272u;
+const uint OFF_B3 = 10368u;
+const uint OFF_W4 = 10432u;
+const uint OFF_B4 = 10624u;
+
+vec3 EvalExactGiPingPong(vec3 p, vec3 N) {
+    vec3 s1 = sin(PI * p);
+    vec3 c1 = cos(PI * p);
+    vec4 fXY = texture(uTriXY, p.xy * 0.5 + 0.5);
+    vec4 fXZ = texture(uTriXZ, p.xz * 0.5 + 0.5);
+    vec4 fYZ = texture(uTriYZ, p.yz * 0.5 + 0.5);
+
+    vec4 x[8];
+    x[0] = vec4(p, N.x);
+    x[1] = vec4(N.yz, s1.xy);
+    x[2] = vec4(s1.z, c1);
+    x[3] = fXY;
+    x[4] = fXZ;
+    x[5] = fYZ;
+    x[6] = vec4(uGi.todSunDirSkyR.xyz, uGi.todSunRadSkyB.x);
+    x[7] = vec4(uGi.todSunRadSkyB.yz, uGi.todSunDirSkyR.w, uGi.todSunRadSkyB.w);
+
+    vec4 hA[16];
+    vec4 hB[16];
+
+    for (uint og = 0u; og < 16u; ++og) {
+        vec4 out4;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint o = og * 4u + k;
+            float acc = W[OFF_B1 + o];
+            uint row = OFF_W1 + o * 32u;
+            for (uint ig = 0u; ig < 8u; ++ig) {
+                uint r = row + ig * 4u;
+                acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), x[ig]);
+            }
+            out4[k] = max(acc, 0.0);
+        }
+        hA[og] = out4;
+    }
+
+    for (uint og = 0u; og < 16u; ++og) {
+        vec4 out4;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint o = og * 4u + k;
+            float acc = W[OFF_B2 + o];
+            uint row = OFF_W2 + o * 64u;
+            for (uint ig = 0u; ig < 16u; ++ig) {
+                uint r = row + ig * 4u;
+                acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hA[ig]);
+            }
+            out4[k] = max(acc + hA[og][k], 0.0);
+        }
+        hB[og] = out4;
+    }
+
+    for (uint og = 0u; og < 16u; ++og) {
+        vec4 out4;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint o = og * 4u + k;
+            float acc = W[OFF_B3 + o];
+            uint row = OFF_W3 + o * 64u;
+            for (uint ig = 0u; ig < 16u; ++ig) {
+                uint r = row + ig * 4u;
+                acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hB[ig]);
+            }
+            out4[k] = max(acc + hB[og][k], 0.0);
+        }
+        hA[og] = out4;
+    }
+
+    vec3 outRgb;
+    for (uint o = 0u; o < 3u; ++o) {
+        float acc = W[OFF_B4 + o];
+        uint row = OFF_W4 + o * 64u;
+        for (uint ig = 0u; ig < 16u; ++ig) {
+            uint r = row + ig * 4u;
+            acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hA[ig]);
+        }
+        outRgb[o] = max(acc, 0.0);
+    }
+    return outRgb;
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    int rw = int(uGi.gridAndRenderSize.z + 0.5);
+    int rh = int(uGi.gridAndRenderSize.w + 0.5);
+    uint maxPixels = uint(rw) * uint(rh);
+    uint count = min(uInfill.pixelCount, maxPixels);
+    if (tid >= count) return;
+
+    uint packed = uInfill.pixels[tid];
+    ivec2 px = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
+    if (px.x >= rw || px.y >= rh) return;
+
+    float depth = texelFetch(uDepth, px, 0).r;
+    if (depth <= 1e-5) {
+        imageStore(uIndirectGi, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(float(rw), float(rh));
+    vec4 nr = texelFetch(uNormalRoughness, px, 0);
+    vec3 N = normalize(nr.xyz + vec3(1e-6));
+    float roughness = clamp(nr.w, 0.05, 1.0);
+    vec4 albMet = texelFetch(uAlbedo, px, 0);
+    vec3 albedo = albMet.rgb;
+    float metallic = clamp(albMet.a, 0.0, 1.0);
+
+    vec4 clipPos = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 worldH = uGi.invViewProj * clipPos;
+    vec3 worldPos = worldH.xyz / max(abs(worldH.w), 1e-5) * sign(worldH.w);
+    vec3 pCurr = clamp((worldPos - uGi.sceneCenter.xyz) * uGi.sceneInvHalfExtent.xyz, vec3(-1.0), vec3(1.0));
+
+    vec3 exactGi = EvalExactGiPingPong(pCurr, N);
+    vec4 pre = imageLoad(uIndirectGi, px); // pre.rgb = preliminary NPU GI, pre.a = trust
+    vec3 indirectIrradiance = max(mix(exactGi, pre.rgb, pre.a), vec3(0.0)) * uGi.sceneCenter.w;
+
+    imageStore(uIndirectGi, px, vec4(indirectIrradiance, 1.0));
+
+    vec4 directRgba = imageLoad(uSceneColor, px);
+    vec3 diffuseGi = indirectIrradiance * albedo * (1.0 - metallic);
+    vec3 metalSpecGi = indirectIrradiance * albedo * metallic * (0.30 + 0.55 * (1.0 - roughness));
+    imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi + metalSpecGi, directRgba.a));
+}

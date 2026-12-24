@@ -248,10 +248,10 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
             settings.enableLoupe = !settings.enableLoupe;
         }
         ImGui::SameLine();
-        const char* sceneShort[4] = {"NSS", "Cornell", "Sponza", "PBR"};
+        const char* sceneShort[5] = {"NSS", "Cornell", "Sponza", "PBR", "glTF"};
         int sIdx = static_cast<int>(settings.scenePreset);
         char sceneBtn[48];
-        std::snprintf(sceneBtn, sizeof(sceneBtn), "Scene: %s", sceneShort[sIdx % 4]);
+        std::snprintf(sceneBtn, sizeof(sceneBtn), "Scene: %s", sceneShort[(sIdx >= 0 && sIdx < 5) ? sIdx : 0]);
         if (ImGui::Button(sceneBtn)) {
             settings.scenePreset = static_cast<ScenePreset>((sIdx + 1) % 4);
             settings.requestSceneSwitch = true;
@@ -408,6 +408,9 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                             ImGui::Checkbox("Async Pipelined NPU", &settings.giAsyncPipelined);
                             ImGui::SameLine();
                             ImGui::Checkbox("A/B: Direct vs GI", &settings.giShowBaselineSplit);
+                            if (ctx.GetCaps().supportsFloat16) {
+                                ImGui::Checkbox("FP16 GPU Compute (f16vec4)", &settings.useFp16Hint);
+                            }
 
                             if (settings.scenePreset == ScenePreset::SponzaAtrium_MultiLight) {
                                 drawTodSection("NeuralTod", false);
@@ -466,10 +469,13 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         "3: Sponza Atrium (Multi-Light / Occlusion)",
                         "4: Material Gallery (5x5 PBR / NTC)"
                     };
-                    int sIdx = static_cast<int>(settings.scenePreset);
+                    int sIdx = std::clamp(static_cast<int>(settings.scenePreset), 0, 3);
                     if (ImGui::Combo("Scene Preset", &sIdx, scenePresets, 4)) {
                         settings.scenePreset = static_cast<ScenePreset>(sIdx);
                         settings.requestSceneSwitch = true;
+                    }
+                    if (settings.scenePreset == ScenePreset::CustomGltf) {
+                        ImGui::TextDisabled("Active Custom glTF: %s", t.sceneName.c_str());
                     }
 
                     ImGui::Separator();

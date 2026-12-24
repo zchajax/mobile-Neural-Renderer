@@ -1,9 +1,9 @@
 #version 450
 
-// Step 2 Fallback of NeuralFeaturePass (Vulkan Compute GPU Fallback):
-// Runs the EXACT same 32 -> 64 -> 64 -> 64 -> 3 Residual Pointwise Conv1x1 MLP as the
-// ONNX / NPU graph, using lockstep-exported .mnrw weights (10,627 floats = ~41.5 KB).
-// Guarantees bit-matched TOD Relightable GI on mobile/desktop GPUs without NPU support!
+// Step 2 Fallback of NeuralFeaturePass (FP32 Universal Vulkan Compute Fallback):
+// Runs the exact 32 -> 64 -> 64 -> 64 -> 3 Residual Conv1x1 MLP with:
+//   - Sky pixel early-out (zero wasted ALU on background pixels!)
+//   - Ping-pong vec4 register arrays (hA/hB) cutting VGPR pressure by 1/3 on mobile GPUs!
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -29,7 +29,6 @@ layout(std430, set = 0, binding = 3) writeonly buffer OutputTensorSSBO {
     float uOutTensor[]; // NCHW [1, 3, giH, giW]
 };
 
-// Exact .mnrw payload offsets matching python/train_neural_gi.py
 const uint OFF_W1 = 0u;      // [64, 32] = 2048
 const uint OFF_B1 = 2048u;   // [64]
 const uint OFF_W2 = 2112u;   // [64, 64] = 4096
@@ -49,50 +48,89 @@ void main() {
     uint stride = giW * giH;
     uint pixIdx = gy * giW + gx;
 
-    float x[32];
-    for (uint c = 0; c < 32; ++c) {
-        x[c] = uInTensor[c * stride + pixIdx];
+    // Sky early-out: gi_pack.comp writes N=(0,0,0) for depth<=1e-5 sky pixels
+    vec3 nCheck = vec3(
+        uInTensor[3u * stride + pixIdx],
+        uInTensor[4u * stride + pixIdx],
+        uInTensor[5u * stride + pixIdx]
+    );
+    if (dot(nCheck, nCheck) < 0.01) {
+        uOutTensor[0u * stride + pixIdx] = 0.0;
+        uOutTensor[1u * stride + pixIdx] = 0.0;
+        uOutTensor[2u * stride + pixIdx] = 0.0;
+        return;
     }
 
-    // Layer 1: 32 -> 64 + ReLU
-    float h1[64];
-    for (uint o = 0; o < 64; ++o) {
-        float acc = W[OFF_B1 + o];
-        uint row = OFF_W1 + o * 32u;
-        for (uint i = 0; i < 32; ++i) {
-            acc += W[row + i] * x[i];
+    vec4 x[8];
+    for (uint g = 0u; g < 8u; ++g) {
+        uint c0 = g * 4u;
+        x[g] = vec4(
+            uInTensor[(c0 + 0u) * stride + pixIdx],
+            uInTensor[(c0 + 1u) * stride + pixIdx],
+            uInTensor[(c0 + 2u) * stride + pixIdx],
+            uInTensor[(c0 + 3u) * stride + pixIdx]
+        );
+    }
+
+    // Ping-pong hidden activation buffers (16 x vec4 = 64 floats each -> 33% fewer VGPRs!)
+    vec4 hA[16];
+    vec4 hB[16];
+
+    // Layer 1: 32 -> 64 + ReLU (writes hA)
+    for (uint og = 0u; og < 16u; ++og) {
+        vec4 out4;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint o = og * 4u + k;
+            float acc = W[OFF_B1 + o];
+            uint row = OFF_W1 + o * 32u;
+            for (uint ig = 0u; ig < 8u; ++ig) {
+                uint r = row + ig * 4u;
+                acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), x[ig]);
+            }
+            out4[k] = max(acc, 0.0);
         }
-        h1[o] = max(acc, 0.0);
+        hA[og] = out4;
     }
 
-    // Layer 2: 64 -> 64 + Residual Skip + ReLU
-    float h2[64];
-    for (uint o = 0; o < 64; ++o) {
-        float acc = W[OFF_B2 + o];
-        uint row = OFF_W2 + o * 64u;
-        for (uint i = 0; i < 64; ++i) {
-            acc += W[row + i] * h1[i];
+    // Layer 2: 64 -> 64 + Residual Skip + ReLU (reads hA, writes hB)
+    for (uint og = 0u; og < 16u; ++og) {
+        vec4 out4;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint o = og * 4u + k;
+            float acc = W[OFF_B2 + o];
+            uint row = OFF_W2 + o * 64u;
+            for (uint ig = 0u; ig < 16u; ++ig) {
+                uint r = row + ig * 4u;
+                acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hA[ig]);
+            }
+            out4[k] = max(acc + hA[og][k], 0.0);
         }
-        h2[o] = max(acc + h1[o], 0.0);
+        hB[og] = out4;
     }
 
-    // Layer 3: 64 -> 64 + Residual Skip + ReLU
-    float h3[64];
-    for (uint o = 0; o < 64; ++o) {
-        float acc = W[OFF_B3 + o];
-        uint row = OFF_W3 + o * 64u;
-        for (uint i = 0; i < 64; ++i) {
-            acc += W[row + i] * h2[i];
+    // Layer 3: 64 -> 64 + Residual Skip + ReLU (reads hB, writes hA)
+    for (uint og = 0u; og < 16u; ++og) {
+        vec4 out4;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint o = og * 4u + k;
+            float acc = W[OFF_B3 + o];
+            uint row = OFF_W3 + o * 64u;
+            for (uint ig = 0u; ig < 16u; ++ig) {
+                uint r = row + ig * 4u;
+                acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hB[ig]);
+            }
+            out4[k] = max(acc + hB[og][k], 0.0);
         }
-        h3[o] = max(acc + h2[o], 0.0);
+        hA[og] = out4;
     }
 
-    // Layer 4: 64 -> 3 + ReLU (non-negative indirect irradiance / PI)
-    for (uint o = 0; o < 3; ++o) {
+    // Layer 4: 64 -> 3 + ReLU (reads hA)
+    for (uint o = 0u; o < 3u; ++o) {
         float acc = W[OFF_B4 + o];
         uint row = OFF_W4 + o * 64u;
-        for (uint i = 0; i < 64; ++i) {
-            acc += W[row + i] * h3[i];
+        for (uint ig = 0u; ig < 16u; ++ig) {
+            uint r = row + ig * 4u;
+            acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hA[ig]);
         }
         uOutTensor[o * stride + pixIdx] = max(acc, 0.0);
     }

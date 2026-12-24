@@ -31,6 +31,7 @@ void PrintHelp() {
         "  --gi-backend <auto|gpu|dml|cpu>         Select Neural GI runtime backend\n"
         "  --gi-sync                               Force 0-frame synchronous NPU mode\n"
         "  --gi-split                              A/B split compares Direct vs Neural GI\n"
+        "  --no-fp16                               Force FP32 GPU compute shaders instead of FP16 f16vec4\n"
         "  --tod                                   Enable dynamic Time-Of-Day (Sun + Shadows + GI)\n"
         "  --tod-hour <5.0..20.0>                  Enable TOD at exact solar hour (e.g. 6.4, 12.0, 17.4, 19.5)\n"
         "  --tod-auto                              Enable automatic Time-Of-Day progression\n"
@@ -107,6 +108,8 @@ int main(int argc, char** argv) {
         } else if (a == "--gi-split") {
             cfg.initialSettings.giShowBaselineSplit = true;
             cfg.initialSettings.debugView = mnr::DebugViewMode::SplitCompare;
+        } else if (a == "--no-fp16") {
+            cfg.initialSettings.useFp16Hint = false;
         } else if (a == "--tod") {
             cfg.initialSettings.enableTod = true;
         } else if (a == "--tod-hour") {

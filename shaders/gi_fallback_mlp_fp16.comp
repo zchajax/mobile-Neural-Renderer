@@ -1,0 +1,141 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Step 2 Fallback of NeuralFeaturePass (Mobile FP16 f16vec4 Accelerated Compute Fallback):
+// Uses native 16-bit floating-point f16vec4 registers & FMA (2x ALU throughput & 50% VGPRs on
+// Qualcomm Adreno, MediaTek Mali/Immortalis, Apple Silicon, and RTX GPUs!) + ping-pong + sky early-out.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform GiParamsUBO {
+    mat4 invViewProj;
+    mat4 reprojViewProj;
+    vec4 sceneCenter;
+    vec4 sceneInvHalfExtent;
+    vec4 gridAndRenderSize;
+    vec4 todSunDirSkyR;
+    vec4 todSunRadSkyB;
+} uGi;
+
+layout(std430, set = 0, binding = 1) readonly buffer InputTensorSSBO {
+    float uInTensor[]; // NCHW [1, 32, giH, giW]
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer GiWeightsSSBO {
+    float W[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutputTensorSSBO {
+    float uOutTensor[]; // NCHW [1, 3, giH, giW]
+};
+
+const uint OFF_W1 = 0u;
+const uint OFF_B1 = 2048u;
+const uint OFF_W2 = 2112u;
+const uint OFF_B2 = 6208u;
+const uint OFF_W3 = 6272u;
+const uint OFF_B3 = 10368u;
+const uint OFF_W4 = 10432u;
+const uint OFF_B4 = 10624u;
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint giW = uint(uGi.gridAndRenderSize.x + 0.5);
+    uint giH = uint(uGi.gridAndRenderSize.y + 0.5);
+    if (gx >= giW || gy >= giH) return;
+
+    uint stride = giW * giH;
+    uint pixIdx = gy * giW + gx;
+
+    // Sky early-out
+    vec3 nCheck = vec3(
+        uInTensor[3u * stride + pixIdx],
+        uInTensor[4u * stride + pixIdx],
+        uInTensor[5u * stride + pixIdx]
+    );
+    if (dot(nCheck, nCheck) < 0.01) {
+        uOutTensor[0u * stride + pixIdx] = 0.0;
+        uOutTensor[1u * stride + pixIdx] = 0.0;
+        uOutTensor[2u * stride + pixIdx] = 0.0;
+        return;
+    }
+
+    f16vec4 x[8];
+    for (uint g = 0u; g < 8u; ++g) {
+        uint c0 = g * 4u;
+        x[g] = f16vec4(
+            float16_t(uInTensor[(c0 + 0u) * stride + pixIdx]),
+            float16_t(uInTensor[(c0 + 1u) * stride + pixIdx]),
+            float16_t(uInTensor[(c0 + 2u) * stride + pixIdx]),
+            float16_t(uInTensor[(c0 + 3u) * stride + pixIdx])
+        );
+    }
+
+    f16vec4 hA[16];
+    f16vec4 hB[16];
+    const float16_t ZERO_H = float16_t(0.0);
+
+    // Layer 1: 32 -> 64 + ReLU (hA)
+    for (uint og = 0u; og < 16u; ++og) {
+        f16vec4 out4;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint o = og * 4u + k;
+            float16_t acc = float16_t(W[OFF_B1 + o]);
+            uint row = OFF_W1 + o * 32u;
+            for (uint ig = 0u; ig < 8u; ++ig) {
+                uint r = row + ig * 4u;
+                f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
+                acc += dot(w4, x[ig]);
+            }
+            out4[k] = max(acc, ZERO_H);
+        }
+        hA[og] = out4;
+    }
+
+    // Layer 2: 64 -> 64 + Residual Skip + ReLU (hA -> hB)
+    for (uint og = 0u; og < 16u; ++og) {
+        f16vec4 out4;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint o = og * 4u + k;
+            float16_t acc = float16_t(W[OFF_B2 + o]);
+            uint row = OFF_W2 + o * 64u;
+            for (uint ig = 0u; ig < 16u; ++ig) {
+                uint r = row + ig * 4u;
+                f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
+                acc += dot(w4, hA[ig]);
+            }
+            out4[k] = max(acc + hA[og][k], ZERO_H);
+        }
+        hB[og] = out4;
+    }
+
+    // Layer 3: 64 -> 64 + Residual Skip + ReLU (hB -> hA)
+    for (uint og = 0u; og < 16u; ++og) {
+        f16vec4 out4;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint o = og * 4u + k;
+            float16_t acc = float16_t(W[OFF_B3 + o]);
+            uint row = OFF_W3 + o * 64u;
+            for (uint ig = 0u; ig < 16u; ++ig) {
+                uint r = row + ig * 4u;
+                f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
+                acc += dot(w4, hB[ig]);
+            }
+            out4[k] = max(acc + hB[og][k], ZERO_H);
+        }
+        hA[og] = out4;
+    }
+
+    // Layer 4: 64 -> 3 + ReLU (hA -> FP32 output tensor)
+    for (uint o = 0u; o < 3u; ++o) {
+        float16_t acc = float16_t(W[OFF_B4 + o]);
+        uint row = OFF_W4 + o * 64u;
+        for (uint ig = 0u; ig < 16u; ++ig) {
+            uint r = row + ig * 4u;
+            f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
+            acc += dot(w4, hA[ig]);
+        }
+        uOutTensor[o * stride + pixIdx] = max(float(acc), 0.0);
+    }
+}

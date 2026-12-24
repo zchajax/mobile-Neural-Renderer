@@ -58,30 +58,40 @@ private:
         glm::vec4 todSunRadSkyB;      // xyz = sunRadiance / 3.5, w = skyRadiance.b
     };
 
-    void UpdateStaticImageDescriptors(VulkanContext& ctx, const RenderTargets& targets);
+    void RecreateInfillQueueBuffer(VulkanContext& ctx, VkExtent2D renderExtent);
+    void UpdateStaticDescriptors(VulkanContext& ctx, const RenderTargets& targets);
     void UploadFallbackBootstrapWeights(VulkanContext& ctx, ScenePreset preset);
     void GetSceneBounds(ScenePreset preset, glm::vec3& outCenter, glm::vec3& outHalfExtent) const;
 
-    // 3 lightweight compute stages: Pack -> (NPU or Fallback MLP) -> Joint Bilateral Apply
+    // 4 lightweight compute stages:
+    //   Pack -> (NPU or Fallback MLP FP32/FP16) -> Lean Bilateral Apply -> Sparse Indirect Infill MLP (FP32/FP16)
     VkDescriptorSetLayout mPackDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout mFallbackDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout mApplyDescLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mInfillDescLayout = VK_NULL_HANDLE;
     VkDescriptorPool mDescPool = VK_NULL_HANDLE;
 
     std::array<VkDescriptorSet, kSlotCount> mPackSets{};
     std::array<VkDescriptorSet, kSlotCount> mFallbackSets{};
     std::array<VkDescriptorSet, kSlotCount> mApplySets{};
+    std::array<VkDescriptorSet, kSlotCount> mInfillSets{};
 
     VkPipelineLayout mPackPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout mFallbackPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout mApplyPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout mInfillPipeLayout = VK_NULL_HANDLE;
+
     VkPipeline mPackPipeline = VK_NULL_HANDLE;
     VkPipeline mFallbackPipeline = VK_NULL_HANDLE;
+    VkPipeline mFallbackPipelineFp16 = VK_NULL_HANDLE;
     VkPipeline mApplyPipeline = VK_NULL_HANDLE;
+    VkPipeline mInfillPipeline = VK_NULL_HANDLE;
+    VkPipeline mInfillPipelineFp16 = VK_NULL_HANDLE;
 
     std::array<GpuBuffer, kSlotCount> mParamsUbos{};
     std::array<GpuBuffer, kSlotCount> mApplyUbos{}; // Separate UBO so Apply & Pack never overwrite each other in same cmd!
     GpuBuffer mFallbackWeightsBuf;
+    GpuBuffer mInfillQueueBuf;            // [16B VkDispatchIndirectCommand+count | packed uint32 pixels[]]
     std::array<GpuImage, 3> mTriPlanes{}; // XY, XZ, YZ 64x64 RGBA16F local spatial feature planes
     ScenePreset mActiveScenePreset = ScenePreset::CornellBox_GI;
 };
