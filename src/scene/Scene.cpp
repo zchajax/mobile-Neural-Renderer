@@ -264,6 +264,11 @@ void Scene::LoadPreset(VulkanContext& ctx, ScenePreset preset) {
         case ScenePreset::MaterialGallery_NTC:
             BuildMaterialGalleryScene(ctx);
             break;
+        case ScenePreset::CustomGltf:
+        default:
+            mPreset = ScenePreset::SubPixelStress_NSS;
+            BuildSubPixelStressScene(ctx);
+            break;
     }
 }
 
@@ -773,6 +778,7 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
     }
 
     Destroy(ctx);
+    mPreset = ScenePreset::CustomGltf;
     mSceneName = gltfPath;
     mLightingProfile = 0.0f;
     CreateDefaultTextures(ctx);

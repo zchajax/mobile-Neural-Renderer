@@ -24,6 +24,7 @@ public:
 
     const std::vector<PassTiming>& GetTimings() const { return mLastTimings; }
     float GetTotalGpuMs() const { return mTotalGpuMs; }
+    float GetLastFrameGpuMs() const { return mLastFrameGpuMs; }
 
 private:
     struct FrameData {
@@ -39,6 +40,7 @@ private:
     std::vector<PassTiming> mLastTimings;
     std::unordered_map<std::string, float> mEmaMs;
     float mTotalGpuMs = 0.0f;
+    float mLastFrameGpuMs = 0.0f;
 };
 
 } // namespace mnr

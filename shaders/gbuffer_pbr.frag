@@ -219,12 +219,15 @@ void main() {
     ambient *= uFrame.shadowTexelSize.w;
     vec3 color = ambient + Lo + albedo * emissive;
 
-    // Exact unjittered screen-space motion vector (prevUV - currUV)
-    vec2 currNdc = inCurrClipUnjittered.xy / max(abs(inCurrClipUnjittered.w), 1e-5);
-    vec2 prevNdc = inPrevClipUnjittered.xy / max(abs(inPrevClipUnjittered.w), 1e-5);
-    vec2 currUv = currNdc * 0.5 + 0.5;
-    vec2 prevUv = prevNdc * 0.5 + 0.5;
-    vec2 motion = prevUv - currUv;
+    // Exact unjittered screen-space motion vector (prevUV - currUV) with behind-camera w<=0 protection
+    vec2 motion = vec2(2.0, 2.0); // Out-of-bounds sentinel rejects invalid history when vertex crosses near plane
+    if (inCurrClipUnjittered.w > 1e-4 && inPrevClipUnjittered.w > 1e-4) {
+        vec2 currNdc = inCurrClipUnjittered.xy / inCurrClipUnjittered.w;
+        vec2 prevNdc = inPrevClipUnjittered.xy / inPrevClipUnjittered.w;
+        vec2 currUv = currNdc * 0.5 + 0.5;
+        vec2 prevUv = prevNdc * 0.5 + 0.5;
+        motion = prevUv - currUv;
+    }
 
     outSceneColor = vec4(color, 1.0);
     outAlbedo = vec4(albedo, metallic);

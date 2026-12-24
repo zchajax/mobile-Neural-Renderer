@@ -25,7 +25,7 @@ void NeuralFeaturePass::OnResize(VulkanContext& ctx, const RenderTargets& target
         reallocated = true;
     }
     mPassFrameCounter = 0;
-    mSlotHasOutput.fill(false);
+    for (auto& f : mSlotHasOutput) f.store(false, std::memory_order_release);
     mSlotJobTokens.fill(0);
     OnFeatureResize(ctx, targets);
     if (reallocated) {
@@ -80,7 +80,7 @@ void NeuralFeaturePass::AllocateTensorSlots(VulkanContext& ctx, VkExtent2D gridE
             vmaFlushAllocation(ctx.GetAllocator(), mOutputSlots[i].gpuBuffer.allocation, 0, outBytes);
         }
         mSlotJobTokens[i] = 0;
-        mSlotHasOutput[i] = false;
+        mSlotHasOutput[i].store(false, std::memory_order_release);
     }
 
     mStats.gridWidth = gridExtent.width;
@@ -92,7 +92,7 @@ void NeuralFeaturePass::DestroyTensorSlots(VulkanContext& ctx) {
         rhi::DestroyBuffer(ctx, mInputSlots[i].gpuBuffer);
         rhi::DestroyBuffer(ctx, mOutputSlots[i].gpuBuffer);
         mSlotJobTokens[i] = 0;
-        mSlotHasOutput[i] = false;
+        mSlotHasOutput[i].store(false, std::memory_order_release);
     }
 }
 
@@ -102,7 +102,14 @@ void NeuralFeaturePass::ResetAsyncPipeline(NeuralJobScheduler* scheduler) {
     }
     mPassFrameCounter = 0;
     mSlotJobTokens.fill(0);
-    mSlotHasOutput.fill(false);
+    for (auto& f : mSlotHasOutput) f.store(false, std::memory_order_release);
+}
+
+NeuralFeatureStats NeuralFeaturePass::GetFeatureStats() const {
+    NeuralFeatureStats s = mStats;
+    s.lastInferMs = mAtomicLastInferMs.load(std::memory_order_relaxed);
+    s.avgInferMs = mAtomicAvgInferMs.load(std::memory_order_relaxed);
+    return s;
 }
 
 void NeuralFeaturePass::ApplyRuntimePackage(VulkanContext& ctx,
@@ -115,8 +122,13 @@ void NeuralFeaturePass::ApplyRuntimePackage(VulkanContext& ctx,
         mRuntime->Unload();
         mRuntime.reset();
     }
-    mAsyncRuntimeError.store(false);
-    mAsyncErrorText.clear();
+    mAsyncRuntimeError.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mAsyncErrMutex);
+        mAsyncErrorText.clear();
+    }
+    mAtomicLastInferMs.store(0.0f, std::memory_order_relaxed);
+    mAtomicAvgInferMs.store(0.0f, std::memory_order_relaxed);
 
     mLoadedFeatureId = pkg.featureId;
     mAppliedPreference = preference;
@@ -160,9 +172,14 @@ void NeuralFeaturePass::EnsureRuntimeMatchesRequest(FrameContext& fc) {
                       (pkg.featureId != mLoadedFeatureId) ||
                       (desiredPref != mAppliedPreference);
 
-    if (mAsyncRuntimeError.exchange(false)) {
+    if (mAsyncRuntimeError.exchange(false, std::memory_order_acq_rel)) {
+        std::string errCopy;
+        {
+            std::lock_guard<std::mutex> lock(mAsyncErrMutex);
+            errCopy = mAsyncErrorText;
+        }
         MNR_LOG_WARN("Async NPU runtime error in '%s' (%s) -> auto-falling back to Vulkan Compute!",
-                     GetName(), mAsyncErrorText.c_str());
+                     GetName(), errCopy.c_str());
         ResetAsyncPipeline(fc.neuralScheduler);
         if (mRuntime) {
             mRuntime->Unload();
@@ -170,7 +187,7 @@ void NeuralFeaturePass::EnsureRuntimeMatchesRequest(FrameContext& fc) {
         }
         mStats.activeBackend = NeuralBackendKind::VulkanComputeFallback;
         mStats.usingNpuPath = false;
-        mStats.fallbackReason = "Runtime error -> GPU Fallback: " + mAsyncErrorText;
+        mStats.fallbackReason = "Runtime error -> GPU Fallback: " + errCopy;
         return;
     }
 
@@ -195,10 +212,21 @@ void NeuralFeaturePass::InsertComputeBufferBarrier(VkCommandBuffer cmd, VkBuffer
 }
 
 void NeuralFeaturePass::OnPreFrame(FrameContext& fc) {
-    if (!IsEnabled(fc)) return;
+    if (!IsEnabled(fc)) {
+        if (mWasEnabledLastFrame) {
+            ResetAsyncPipeline(fc.neuralScheduler);
+            mWasEnabledLastFrame = false;
+        }
+        return;
+    }
 
     EnsureRuntimeMatchesRequest(fc);
     NeuralExecMode mode = GetRequestedExecMode(fc);
+    if (!mWasEnabledLastFrame || mode != mLastExecMode) {
+        ResetAsyncPipeline(fc.neuralScheduler);
+        mLastExecMode = mode;
+        mWasEnabledLastFrame = true;
+    }
     mStats.execMode = mode;
 
     if (!mRuntime || !mRuntime->IsModelLoaded()) {
@@ -225,7 +253,7 @@ void NeuralFeaturePass::OnPreFrame(FrameContext& fc) {
         fc.neuralScheduler->WaitJob(mSlotJobTokens[gpuSlot]);
         mSlotJobTokens[gpuSlot] = 0;
     }
-    if (mSlotHasOutput[gpuSlot]) {
+    if (mSlotHasOutput[gpuSlot].load(std::memory_order_acquire)) {
         vmaFlushAllocation(fc.ctx->GetAllocator(), mOutputSlots[gpuSlot].gpuBuffer.allocation,
                            0, mOutputSlots[gpuSlot].gpuBuffer.size);
     }
@@ -250,12 +278,17 @@ void NeuralFeaturePass::OnPreFrame(FrameContext& fc) {
             std::string err;
             float ms = rt->InferSync(inPtr, inDesc, outPtr, outDesc, err);
             if (ms < 0.0f) {
-                mAsyncErrorText = err;
-                mAsyncRuntimeError.store(true);
+                {
+                    std::lock_guard<std::mutex> lock(mAsyncErrMutex);
+                    mAsyncErrorText = err;
+                }
+                mAsyncRuntimeError.store(true, std::memory_order_release);
             } else {
-                mStats.lastInferMs = ms;
-                mStats.avgInferMs = (mStats.avgInferMs <= 0.0001f) ? ms : (mStats.avgInferMs * 0.9f + ms * 0.1f);
-                mSlotHasOutput[npuSlot] = true;
+                mAtomicLastInferMs.store(ms, std::memory_order_relaxed);
+                float prevAvg = mAtomicAvgInferMs.load(std::memory_order_relaxed);
+                float nextAvg = (prevAvg <= 0.0001f) ? ms : (prevAvg * 0.9f + ms * 0.1f);
+                mAtomicAvgInferMs.store(nextAvg, std::memory_order_relaxed);
+                mSlotHasOutput[npuSlot].store(true, std::memory_order_release);
             }
         });
     }
@@ -291,11 +324,13 @@ void NeuralFeaturePass::ExecuteHostSync(FrameContext& fc) {
         mStats.usingNpuPath = false;
         mStats.fallbackReason = err;
     } else {
-        mStats.lastInferMs = ms;
-        mStats.avgInferMs = (mStats.avgInferMs <= 0.0001f) ? ms : (mStats.avgInferMs * 0.9f + ms * 0.1f);
+        mAtomicLastInferMs.store(ms, std::memory_order_relaxed);
+        float prevAvg = mAtomicAvgInferMs.load(std::memory_order_relaxed);
+        float nextAvg = (prevAvg <= 0.0001f) ? ms : (prevAvg * 0.9f + ms * 0.1f);
+        mAtomicAvgInferMs.store(nextAvg, std::memory_order_relaxed);
         vmaFlushAllocation(fc.ctx->GetAllocator(), mOutputSlots[s].gpuBuffer.allocation,
                            0, mOutputSlots[s].gpuBuffer.size);
-        mSlotHasOutput[s] = true;
+        mSlotHasOutput[s].store(true, std::memory_order_release);
     }
 }
 
@@ -321,7 +356,7 @@ void NeuralFeaturePass::Execute(FrameContext& fc) {
     const uint32_t s = mCurrentGpuSlot;
     const glm::mat4 currVp = fc.camera ? fc.camera->GetViewProjJittered() : glm::mat4(1.0f);
 
-    if (mUseGpuFallbackThisFrame || !mSlotHasOutput[s]) {
+    if (mUseGpuFallbackThisFrame || !mSlotHasOutput[s].load(std::memory_order_acquire)) {
         // Pure GPU Compute fallback path (also cleanly warms up the first 3 frames of AsyncPipelined mode!)
         RecordGpuPack(fc, s, mInputSlots[s], mGridExtent);
         InsertComputeBufferBarrier(fc.cmd, mInputSlots[s].gpuBuffer.handle, mInputSlots[s].gpuBuffer.size,

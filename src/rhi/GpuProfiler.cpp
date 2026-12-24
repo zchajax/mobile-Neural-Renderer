@@ -71,6 +71,7 @@ void GpuProfiler::Resolve(VulkanContext& ctx, uint32_t frameIndex) {
 
     mLastTimings.clear();
     mTotalGpuMs = 0.0f;
+    mLastFrameGpuMs = 0.0f;
 
     for (size_t i = 0; i < f.scopeNames.size(); ++i) {
         uint64_t t0 = timestamps[i * 2];
@@ -82,6 +83,7 @@ void GpuProfiler::Resolve(VulkanContext& ctx, uint32_t frameIndex) {
         mEmaMs[f.scopeNames[i]] = avg;
 
         mLastTimings.push_back({f.scopeNames[i], ms, avg});
+        mLastFrameGpuMs += ms;
         mTotalGpuMs += avg;
     }
 }

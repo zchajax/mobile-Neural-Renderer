@@ -46,7 +46,8 @@ enum class ScenePreset : int {
     SubPixelStress_NSS = 0,     // Optical Siemens Star + thin grates + grazing checkerboard + moving occluders
     CornellBox_GI = 1,          // Classic closed Cornell Box (red/green walls, area light, rotated tall/short blocks)
     SponzaAtrium_MultiLight = 2,// Two-story Sponza-inspired colonnade courtyard with banners & multi-light occlusion
-    MaterialGallery_NTC = 3     // 5x5 Roughness/Metallic PBR sphere matrix + high-freq texture calibration panels
+    MaterialGallery_NTC = 3,    // 5x5 Roughness/Metallic PBR sphere matrix + high-freq texture calibration panels
+    CustomGltf = 4              // External user-loaded glTF 2.0 / .glb scene
 };
 
 enum class TonemapMode : int {

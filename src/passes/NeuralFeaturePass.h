@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace mnr {
@@ -42,7 +43,7 @@ public:
     void ReloadRuntime(VulkanContext& ctx, const NeuralRuntimeManager* runtimeMgr,
                        NeuralJobScheduler* scheduler, NeuralBackendKind preference);
 
-    const NeuralFeatureStats& GetFeatureStats() const { return mStats; }
+    NeuralFeatureStats GetFeatureStats() const;
 
 protected:
     // Subclass lifecycle & contract hooks
@@ -87,14 +88,21 @@ private:
     std::array<NeuralTensorBuffer, kSlotCount> mInputSlots;
     std::array<NeuralTensorBuffer, kSlotCount> mOutputSlots;
     std::array<uint64_t, kSlotCount> mSlotJobTokens{0, 0, 0};
-    std::array<bool, kSlotCount> mSlotHasOutput{false, false, false};
+    std::array<std::atomic<bool>, kSlotCount> mSlotHasOutput{};
     std::array<glm::mat4, kSlotCount> mSlotViewProj{glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f)};
 
     std::unique_ptr<INeuralRuntime> mRuntime;
     std::string mLoadedFeatureId;
     NeuralBackendKind mAppliedPreference = NeuralBackendKind::Auto;
+    NeuralExecMode mLastExecMode = NeuralExecMode::AsyncPipelined;
+    bool mWasEnabledLastFrame = false;
     bool mRuntimeInitialized = false;
+
+    // Atomic worker-thread telemetry & error handoff (race-free on ARM weak memory models)
+    std::atomic<float> mAtomicLastInferMs{0.0f};
+    std::atomic<float> mAtomicAvgInferMs{0.0f};
     std::atomic<bool> mAsyncRuntimeError{false};
+    mutable std::mutex mAsyncErrMutex;
     std::string mAsyncErrorText;
 
     uint64_t mPassFrameCounter = 0;

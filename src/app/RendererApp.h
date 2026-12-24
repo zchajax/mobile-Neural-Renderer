@@ -74,6 +74,8 @@ public:
 private:
     void CreateSyncObjects();
     void DestroySyncObjects();
+    void RecreateRenderFinishedSemaphores();
+    void DestroyRenderFinishedSemaphores();
     void CreateRenderTargets(VkExtent2D displayExtent, float renderScale);
     void DestroyRenderTargets();
     void HandlePendingResizeOrScaleChange();
@@ -106,7 +108,7 @@ private:
     VkCommandPool mCmdPool = VK_NULL_HANDLE;
     VkCommandBuffer mCmdBuffers[kMaxFramesInFlight]{};
     VkSemaphore mImageAvailableSems[kMaxFramesInFlight]{};
-    VkSemaphore mRenderFinishedSems[kMaxFramesInFlight]{};
+    std::vector<VkSemaphore> mRenderFinishedSems; // Indexed by swapchainImageIndex per Vulkan present spec!
     VkFence mInFlightFences[kMaxFramesInFlight]{};
     VkFence mHostSyncFence = VK_NULL_HANDLE;
 

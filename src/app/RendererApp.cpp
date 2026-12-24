@@ -66,7 +66,9 @@ bool RendererApp::Initialize(const AppConfig& config) {
 
     // Load scene (custom glTF or chosen classic benchmark preset)
     if (!config.gltfPath.empty()) {
-        if (!mScene.LoadGltf(mCtx, config.gltfPath)) {
+        if (mScene.LoadGltf(mCtx, config.gltfPath)) {
+            mSettings.scenePreset = ScenePreset::CustomGltf;
+        } else {
             mScene.LoadPreset(mCtx, mSettings.scenePreset);
         }
     } else {
@@ -122,6 +124,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     }
 
     mInitialized = true;
+    mTimer.Tick(); // Reset timer baseline after initialization so first benchmark frame excludes startup time
     MNR_LOG_INFO("MobileNeuralRenderer initialized (%ux%u, renderScale=%.2f, headless=%d)",
                  displayExtent.width, displayExtent.height, mAppliedRenderScale, config.headless ? 1 : 0);
     return true;
@@ -149,23 +152,44 @@ void RendererApp::CreateSyncObjects() {
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         MNR_VK_CHECK(vkCreateSemaphore(mCtx.GetDevice(), &sci, nullptr, &mImageAvailableSems[i]));
-        MNR_VK_CHECK(vkCreateSemaphore(mCtx.GetDevice(), &sci, nullptr, &mRenderFinishedSems[i]));
         MNR_VK_CHECK(vkCreateFence(mCtx.GetDevice(), &fci, nullptr, &mInFlightFences[i]));
     }
+    RecreateRenderFinishedSemaphores();
     VkFenceCreateInfo syncFci{};
     syncFci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     MNR_VK_CHECK(vkCreateFence(mCtx.GetDevice(), &syncFci, nullptr, &mHostSyncFence));
 }
 
+void RendererApp::RecreateRenderFinishedSemaphores() {
+    DestroyRenderFinishedSemaphores();
+    if (mCtx.IsHeadless()) return;
+    uint32_t count = std::max<uint32_t>(mSwapchain.GetImageCount(), kMaxFramesInFlight);
+    mRenderFinishedSems.resize(count, VK_NULL_HANDLE);
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
+    for (uint32_t i = 0; i < count; ++i) {
+        MNR_VK_CHECK(vkCreateSemaphore(mCtx.GetDevice(), &sci, nullptr, &mRenderFinishedSems[i]));
+    }
+}
+
+void RendererApp::DestroyRenderFinishedSemaphores() {
+    VkDevice dev = mCtx.GetDevice();
+    for (VkSemaphore sem : mRenderFinishedSems) {
+        if (sem != VK_NULL_HANDLE) {
+            vkDestroySemaphore(dev, sem, nullptr);
+        }
+    }
+    mRenderFinishedSems.clear();
+}
+
 void RendererApp::DestroySyncObjects() {
     VkDevice dev = mCtx.GetDevice();
+    DestroyRenderFinishedSemaphores();
     if (mHostSyncFence) {
         vkDestroyFence(dev, mHostSyncFence, nullptr);
         mHostSyncFence = VK_NULL_HANDLE;
     }
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (mImageAvailableSems[i]) vkDestroySemaphore(dev, mImageAvailableSems[i], nullptr);
-        if (mRenderFinishedSems[i]) vkDestroySemaphore(dev, mRenderFinishedSems[i], nullptr);
         if (mInFlightFences[i]) vkDestroyFence(dev, mInFlightFences[i], nullptr);
     }
     if (mCmdPool) {
@@ -289,6 +313,7 @@ void RendererApp::HandlePendingResizeOrScaleChange() {
             if (!mSwapchain.Create(mCtx, mPendingExtent.width, mPendingExtent.height, mVsync)) {
                 return;
             }
+            RecreateRenderFinishedSemaphores();
         }
         displayExtent = mSwapchain.GetExtent();
         outFmt = mSwapchain.GetFormat();
@@ -360,8 +385,9 @@ void RendererApp::RenderFrame() {
     // Resolve GPU timestamps from previous cycle of this frame slot
     mProfiler.Resolve(mCtx, fi);
 
-    float dt = mCtx.IsHeadless() ? (1.0f / 60.0f) : mTimer.Tick();
-    if (mCtx.IsHeadless()) mTimer.Tick();
+    // Always measure real wall-clock frame duration; keep fixed sim step in headless mode for determinism
+    const float realDtSec = mTimer.Tick();
+    const float dt = mCtx.IsHeadless() ? (1.0f / 60.0f) : realDtSec;
     if (mBenchmark.IsActive()) {
         mCamera.SetDeterministicFrame(mBenchmark.GetCurrentFrame(), mBenchmark.GetTotalFrames());
         mScene.SetDeterministicTime(static_cast<float>(mBenchmark.GetCurrentFrame()) * (1.0f / 60.0f));
@@ -490,7 +516,7 @@ void RendererApp::RenderFrame() {
         si.pWaitSemaphores = &mImageAvailableSems[fi];
         si.pWaitDstStageMask = &waitStage;
         si.signalSemaphoreCount = 1;
-        si.pSignalSemaphores = &mRenderFinishedSems[fi];
+        si.pSignalSemaphores = &mRenderFinishedSems[imageIndex];
     }
 
     MNR_VK_CHECK(vkQueueSubmit(mCtx.GetGraphicsQueue(), 1, &si, mInFlightFences[fi]));
@@ -500,7 +526,7 @@ void RendererApp::RenderFrame() {
         VkPresentInfoKHR pi{};
         pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         pi.waitSemaphoreCount = 1;
-        pi.pWaitSemaphores = &mRenderFinishedSems[fi];
+        pi.pWaitSemaphores = &mRenderFinishedSems[imageIndex];
         pi.swapchainCount = 1;
         pi.pSwapchains = &sc;
         pi.pImageIndices = &imageIndex;
@@ -519,7 +545,8 @@ void RendererApp::RenderFrame() {
     mTargets.historyIndex = 1 - mTargets.historyIndex;
 
     if (mBenchmark.IsActive()) {
-        mBenchmark.RecordFrame(dt * 1000.0f, mProfiler.GetTotalGpuMs(), mProfiler.GetTimings());
+        const float npuMs = mGiPass ? mGiPass->GetFeatureStats().lastInferMs : 0.0f;
+        mBenchmark.RecordFrame(realDtSec * 1000.0f, mProfiler.GetLastFrameGpuMs(), npuMs, mProfiler.GetTimings());
         if (mBenchmark.IsFinished()) {
             mBenchmark.WriteReport(mCtx, mSettings, mTargets.renderExtent, mTargets.displayExtent);
         }

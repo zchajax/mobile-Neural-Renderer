@@ -23,7 +23,12 @@ GpuBuffer CreateBuffer(VulkanContext& ctx, VkDeviceSize size, VkBufferUsageFlags
     VmaAllocationCreateInfo aci{};
     aci.usage = memUsage;
     if (persistentlyMapped) {
-        aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+        if (memUsage == VMA_MEMORY_USAGE_GPU_TO_CPU) {
+            // Host-readback tensor buffers MUST use RANDOM access so VMA selects cached memory (avoids slow WC reads!)
+            aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+        } else {
+            aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+        }
     }
 
     VmaAllocationInfo allocInfo{};
