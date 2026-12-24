@@ -66,7 +66,8 @@ void MakeSphere(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius
             uint32_t i1 = i0 + 1;
             uint32_t i2 = static_cast<uint32_t>((r + 1) * (sectors + 1) + s);
             uint32_t i3 = i2 + 1;
-            idx.insert(idx.end(), {i0, i2, i1, i1, i2, i3});
+            // Outward CCW winding: (i1 - i0) x (i2 - i0) points along outward normal
+            idx.insert(idx.end(), {i0, i1, i2, i1, i3, i2});
         }
     }
 }
@@ -108,7 +109,8 @@ void MakeCylinder(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radi
     }
     for (int i = 0; i < segs; ++i) {
         uint32_t b = static_cast<uint32_t>(i * 2);
-        idx.insert(idx.end(), {b, b + 2, b + 1, b + 1, b + 2, b + 3});
+        // Outward CCW winding: (b+1 - b) x (b+2 - b) = (+Y) x (+Z) = (+X) outward normal
+        idx.insert(idx.end(), {b, b + 1, b + 2, b + 1, b + 3, b + 2});
     }
 }
 
