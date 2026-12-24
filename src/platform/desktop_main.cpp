@@ -3,6 +3,14 @@
 #include "core/Log.h"
 
 #include <GLFW/glfw3.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#include <imm.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -15,9 +23,35 @@ struct DesktopInputState {
     bool leftDragging = false;
     bool rightDragging = false;
     bool middleDragging = false;
+    bool cursorCaptured = false;
+    bool skipNextCursorDelta = false;
     double lastX = 0.0;
     double lastY = 0.0;
 };
+
+static void DisableWindowIme(GLFWwindow* window) {
+#if defined(_WIN32)
+    if (!window) return;
+    if (HWND hwnd = glfwGetWin32Window(window)) {
+        // Detach Win32/TSF IME context from the 3D viewport HWND so WASD/QE/Shift
+        // never pop up CJK candidate bars or hijack keys via VK_PROCESSKEY.
+        ImmAssociateContextEx(hwnd, nullptr, 0);
+    }
+#else
+    (void)window;
+#endif
+}
+
+static void SetViewportCursorCapture(GLFWwindow* window, DesktopInputState* st, bool capture) {
+    if (!window || !st || st->cursorCaptured == capture) return;
+    st->cursorCaptured = capture;
+    glfwSetInputMode(window, GLFW_CURSOR, capture ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+    if (st->app) {
+        st->app->GetUi().SetViewportMouseCaptured(capture);
+    }
+    glfwGetCursorPos(window, &st->lastX, &st->lastY);
+    st->skipNextCursorDelta = true;
+}
 
 void PrintHelp() {
     MNR_LOG_INFO(
@@ -168,6 +202,11 @@ int main(int argc, char** argv) {
             MNR_LOG_ERROR("glfwInit failed.");
             return 1;
         }
+#if defined(_WIN32)
+        // Must be called BEFORE creating the top-level window so Windows 10/11 TSF
+        // (e.g. Microsoft Pinyin) never attaches an IME context to this UI thread.
+        ImmDisableIME(0);
+#endif
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
         window = glfwCreateWindow(static_cast<int>(cfg.width), static_cast<int>(cfg.height),
@@ -177,6 +216,7 @@ int main(int argc, char** argv) {
             glfwTerminate();
             return 1;
         }
+        DisableWindowIme(window);
 
         // Register GLFW callbacks BEFORE RendererApp::Initialize() so ImGui_ImplGlfw_InitForVulkan(..., true)
         // chains cleanly to them instead of having its own mouse/key callbacks overwritten!
@@ -188,9 +228,12 @@ int main(int argc, char** argv) {
             }
         });
         glfwSetWindowFocusCallback(window, [](GLFWwindow* w, int focused) {
-            if (!focused) {
-                auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
-                if (st) st->leftDragging = st->rightDragging = st->middleDragging = false;
+            auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
+            if (focused) {
+                DisableWindowIme(w);
+            } else if (st) {
+                st->leftDragging = st->rightDragging = st->middleDragging = false;
+                SetViewportCursorCapture(w, st, false);
             }
         });
         glfwSetMouseButtonCallback(window, [](GLFWwindow* w, int button, int action, int /*mods*/) {
@@ -198,21 +241,35 @@ int main(int argc, char** argv) {
             if (!st || !st->app) return;
             if (action == GLFW_RELEASE) {
                 if (button == GLFW_MOUSE_BUTTON_LEFT) st->leftDragging = false;
-                if (button == GLFW_MOUSE_BUTTON_RIGHT) st->rightDragging = false;
+                if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+                    st->rightDragging = false;
+                    SetViewportCursorCapture(w, st, false);
+                }
                 if (button == GLFW_MOUSE_BUTTON_MIDDLE) st->middleDragging = false;
                 return;
             }
-            if (st->app->GetUi().WantCaptureMouse()) {
+            if (!st->cursorCaptured && st->app->GetUi().WantCaptureMouse()) {
                 return;
             }
+            // Release any stale ImGui window/input focus on RMB/LMB/MMB viewport press
+            st->app->GetUi().ClearFocus();
             if (button == GLFW_MOUSE_BUTTON_LEFT) st->leftDragging = true;
-            if (button == GLFW_MOUSE_BUTTON_RIGHT) st->rightDragging = true;
+            if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+                st->rightDragging = true;
+                SetViewportCursorCapture(w, st, true);
+            }
             if (button == GLFW_MOUSE_BUTTON_MIDDLE) st->middleDragging = true;
             glfwGetCursorPos(w, &st->lastX, &st->lastY);
         });
         glfwSetCursorPosCallback(window, [](GLFWwindow* w, double x, double y) {
             auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
             if (!st || !st->app) return;
+            if (st->skipNextCursorDelta) {
+                st->lastX = x;
+                st->lastY = y;
+                st->skipNextCursorDelta = false;
+                return;
+            }
             double dx = x - st->lastX;
             double dy = y - st->lastY;
             st->lastX = x;
@@ -261,7 +318,8 @@ int main(int argc, char** argv) {
         });
         glfwSetScrollCallback(window, [](GLFWwindow* w, double /*xoff*/, double yoff) {
             auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
-            if (!st || !st->app || st->app->GetUi().WantCaptureMouse()) return;
+            if (!st || !st->app) return;
+            if (!st->rightDragging && st->app->GetUi().WantCaptureMouse()) return;
             if (st->rightDragging) {
                 // UE5 convention: RMB + Scroll Wheel adjusts camera fly speed
                 st->app->GetCamera().AdjustFlySpeed(static_cast<float>(yoff));
@@ -273,7 +331,7 @@ int main(int argc, char** argv) {
         glfwSetKeyCallback(window, [](GLFWwindow* w, int key, int /*scancode*/, int action, int /*mods*/) {
             if (action != GLFW_PRESS) return;
             auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
-            if (!st || !st->app || st->app->GetUi().WantCaptureKeyboard()) return;
+            if (!st || !st->app || st->app->GetUi().WantTextInput()) return;
             if (key == GLFW_KEY_V) {
                 auto& dv = st->app->GetSettings().debugView;
                 dv = (dv == mnr::DebugViewMode::SplitCompare)
@@ -334,7 +392,8 @@ int main(int argc, char** argv) {
             if (glfwWindowShouldClose(window)) break;
             if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) break;
 
-            if (!app.GetUi().WantCaptureKeyboard()) {
+            const bool viewportDragging = input.leftDragging || input.rightDragging || input.middleDragging;
+            if (viewportDragging || !app.GetUi().WantTextInput()) {
                 float f = (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS ? 1.0f : 0.0f) -
                           (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS ? 1.0f : 0.0f);
                 float r = (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS ? 1.0f : 0.0f) -

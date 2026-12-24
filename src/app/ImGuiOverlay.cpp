@@ -62,7 +62,9 @@ bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint3
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    // Do NOT enable ImGuiConfigFlags_NavEnableKeyboard: clicking any ImGui widget would keep
+    // io.WantCaptureKeyboard=true until an LMB click outside the panel, blocking RMB+WASD fly!
+    (void)io;
     ImGui::StyleColorsDark();
 
     // HiDPI scaling across 1080p / 1440p / 4K Desktop and high-DPI Phones
@@ -208,6 +210,10 @@ void ImGuiOverlay::BeginFrame(VkExtent2D displayExtent, float dt) {
         io.DeltaTime = dt > 0.0f ? dt : (1.0f / 60.0f);
     }
     ImGui::NewFrame();
+    if (mRequestClearFocus) {
+        ImGui::SetWindowFocus(nullptr);
+        mRequestClearFocus = false;
+    }
 #else
     (void)displayExtent; (void)dt;
 #endif
@@ -661,6 +667,36 @@ bool ImGuiOverlay::WantCaptureKeyboard() const {
     return mInitialized && ImGui::GetIO().WantCaptureKeyboard;
 #else
     return false;
+#endif
+}
+
+bool ImGuiOverlay::WantTextInput() const {
+#if defined(MNR_ENABLE_IMGUI)
+    return mInitialized && ImGui::GetIO().WantTextInput;
+#else
+    return false;
+#endif
+}
+
+void ImGuiOverlay::ClearFocus() {
+#if defined(MNR_ENABLE_IMGUI)
+    if (mInitialized) {
+        mRequestClearFocus = true;
+    }
+#endif
+}
+
+void ImGuiOverlay::SetViewportMouseCaptured(bool captured) {
+#if defined(MNR_ENABLE_IMGUI)
+    if (!mInitialized) return;
+    ImGuiIO& io = ImGui::GetIO();
+    if (captured) {
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+    } else {
+        io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+    }
+#else
+    (void)captured;
 #endif
 }
 

@@ -53,6 +53,9 @@ public:
 
     bool WantCaptureMouse() const;
     bool WantCaptureKeyboard() const;
+    bool WantTextInput() const;
+    void ClearFocus();
+    void SetViewportMouseCaptured(bool captured);
     float GetUiScale() const { return mUiScale; }
 
 private:
@@ -60,6 +63,7 @@ private:
     bool mHasPlatformBackend = false;
     bool mIsMobileUi = false;
     bool mDrawerOpen = true; // Starts open on Desktop, collapsed on Mobile (opened via compact top HUD bar)
+    bool mRequestClearFocus = false;
     float mUiScale = 1.0f;
     VkDescriptorPool mPool = VK_NULL_HANDLE;
 };
