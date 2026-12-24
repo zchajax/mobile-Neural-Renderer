@@ -6,12 +6,14 @@ struct FrameUniforms {
     mat4 viewProjJittered;
     mat4 viewProjUnjittered;
     mat4 prevViewProjUnjittered;
+    mat4 lightViewProj;      // Directional shadow map matrix (standard [0..1] ortho depth)
     vec4 cameraPosTime;      // xyz = camera world pos, w = elapsed time
     vec4 renderSizeInvSize;  // xy = renderExtent, zw = 1 / renderExtent
     vec4 displaySizeInvSize; // xy = displayExtent, zw = 1 / displayExtent
     vec4 jitterParams;       // xy = jitterUv, zw = jitterPixels
     vec4 sunDirIntensity;    // xyz = light dir (toward light), w = intensity
-    vec4 mipAndSceneParams;  // x = textureMipBias, y = sceneStyleFlags (0=default, 1=indoor GI)
+    vec4 mipAndSceneParams;  // x = textureMipBias, y = lightingProfile, z = shadowEnabled, w = shadowBias
+    vec4 shadowTexelSize;    // xy = 1 / shadowExtent, z = normalBias, w = unused
 };
 
 // ACES Filmic Tonemapping (Narkowicz approximation, matches UE look)

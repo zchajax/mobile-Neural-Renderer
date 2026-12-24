@@ -24,14 +24,26 @@ struct RenderTargets {
 
     // Full display resolution targets (e.g., 1080p)
     VkExtent2D displayExtent{1280, 720};
-    GpuImage neuralHistory[2]; // R16G16B16A16_SFLOAT (Ping-pong temporal history for NSS)
+    GpuImage neuralHistory[2]; // R16G16B16A16_SFLOAT (Ping-pong temporal history for NSS / Mobile TAA)
     GpuImage neuralOutput;     // R16G16B16A16_SFLOAT (Active neural pass output)
     GpuImage headlessColor;    // R8G8B8A8_UNORM      (Used when rendering offscreen/headless)
+
+    // Mobile Directional Shadow Map (D16_UNORM cuts mobile shadow bandwidth in half!)
+    VkExtent2D shadowExtent{1024, 1024};
+    GpuImage shadowMap;
+    glm::mat4 lightViewProj{1.0f};
+    glm::vec3 lightDir{0.55f, 0.82f, 0.45f};
+
+    // Mobile Quarter-Resolution Bloom Ping-Pong Buffers
+    VkExtent2D bloomExtent{320, 180};
+    GpuImage bloomPing;        // R16G16B16A16_SFLOAT
+    GpuImage bloomPong;        // R16G16B16A16_SFLOAT
 
     // Shared samplers
     VkSampler linearSampler = VK_NULL_HANDLE;
     VkSampler nearestSampler = VK_NULL_HANDLE;
     VkSampler repeatSampler = VK_NULL_HANDLE;
+    VkSampler shadowSampler = VK_NULL_HANDLE; // Hardware PCF compare sampler (sampler2DShadow)
 
     uint32_t historyIndex = 0; // Toggles 0/1 each frame
     bool historyValid = false; // Reset on resize / camera cut / mode switch

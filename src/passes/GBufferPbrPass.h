@@ -17,18 +17,21 @@ public:
     void Destroy(VulkanContext& ctx) override;
 
     void UpdateSceneTextures(VulkanContext& ctx, const Scene& scene, VkSampler repeatSampler);
+    void UpdateShadowDescriptor(VulkanContext& ctx, const RenderTargets& targets);
 
 private:
     struct FrameUniformsGpu {
         glm::mat4 viewProjJittered;
         glm::mat4 viewProjUnjittered;
         glm::mat4 prevViewProjUnjittered;
+        glm::mat4 lightViewProj;
         glm::vec4 cameraPosTime;
         glm::vec4 renderSizeInvSize;
         glm::vec4 displaySizeInvSize;
         glm::vec4 jitterParams;
         glm::vec4 sunDirIntensity;
         glm::vec4 mipAndSceneParams;
+        glm::vec4 shadowTexelSize;
     };
 
     struct ObjectGpuData {

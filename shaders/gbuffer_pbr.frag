@@ -26,6 +26,8 @@ layout(std430, set = 0, binding = 2) readonly buffer ObjectSSBO {
     ObjectData uObjects[];
 };
 
+layout(set = 0, binding = 3) uniform sampler2DShadow uShadowMap;
+
 // MRT outputs matching UE-style research G-Buffer
 layout(location = 0) out vec4 outSceneColor;      // Linear HDR lit color
 layout(location = 1) out vec4 outAlbedo;          // rgb = albedo, a = metallic
@@ -93,6 +95,32 @@ vec4 SampleTexByIndex(int idx, vec2 uv, float mipBias) {
     return texture(uTextures[0], uv, mipBias);
 }
 
+// Mobile-friendly 5-tap hardware PCF shadow filter (D16_UNORM + normal-offset bias)
+float SampleShadowPCF(vec3 worldPos, vec3 N, vec3 L) {
+    if (uFrame.mipAndSceneParams.z < 0.5) return 1.0;
+
+    float NdotL = max(dot(N, L), 0.0);
+    // Normal-offset bias prevents shadow acne on grazing surfaces while keeping contacts tight
+    vec3 biasedPos = worldPos + N * (uFrame.shadowTexelSize.z * (1.0 - NdotL * 0.65));
+    vec4 lightClip = uFrame.lightViewProj * vec4(biasedPos, 1.0);
+    vec3 proj = lightClip.xyz / max(lightClip.w, 1e-5);
+    vec2 uv = proj.xy * 0.5 + 0.5;
+    float depth = proj.z - uFrame.mipAndSceneParams.w;
+
+    if (uv.x < 0.002 || uv.x > 0.998 || uv.y < 0.002 || uv.y > 0.998 || depth < 0.0 || depth > 1.0) {
+        return 1.0;
+    }
+
+    vec2 texel = uFrame.shadowTexelSize.xy;
+    // 5-tap rotated PCF (hardware bilinear compare on each tap -> effectively soft 4x4 kernel on mobile!)
+    float sum = texture(uShadowMap, vec3(uv, depth)) * 0.4;
+    sum += texture(uShadowMap, vec3(uv + vec2(-0.75, -0.75) * texel, depth)) * 0.15;
+    sum += texture(uShadowMap, vec3(uv + vec2( 0.75, -0.75) * texel, depth)) * 0.15;
+    sum += texture(uShadowMap, vec3(uv + vec2(-0.75,  0.75) * texel, depth)) * 0.15;
+    sum += texture(uShadowMap, vec3(uv + vec2( 0.75,  0.75) * texel, depth)) * 0.15;
+    return sum;
+}
+
 void main() {
     ObjectData obj = uObjects[inObjectIndex];
     int texIdx = int(obj.pbrParams.w + 0.5);
@@ -112,13 +140,14 @@ void main() {
     vec3 ambient = vec3(0.0);
 
     if (lightingProfile == 1) {
-        // Cornell Box Indoor GI lighting profile: strong ceiling area light + low ambient so GI/NRC bounce stands out
+        // Cornell Box Indoor GI lighting profile: ceiling area light + directional key shadow
         vec3 areaPos = vec3(0.0, 4.95, -0.1);
         vec3 toArea = areaPos - inWorldPos;
         float distA = length(toArea);
         vec3 L = toArea / max(distA, 1e-3);
         float areaFacing = clamp(dot(vec3(0.0, -1.0, 0.0), -L), 0.15, 1.0);
-        Lo += EvalPbrLight(N, V, L, vec3(2.9, 2.75, 2.45) * areaFacing * (18.0 / (distA * distA + 1.5)), albedo, roughness, metallic);
+        float shadow = mix(0.22, 1.0, SampleShadowPCF(inWorldPos, N, normalize(uFrame.sunDirIntensity.xyz)));
+        Lo += EvalPbrLight(N, V, L, vec3(2.9, 2.75, 2.45) * areaFacing * (18.0 / (distA * distA + 1.5)), albedo, roughness, metallic) * shadow;
 
         // Moving warm GI probe orb light
         vec3 probePos = vec3(1.25 * cos(t * 0.75), 3.4 + 0.22 * sin(t * 1.5), 1.25 * sin(t * 0.75));
@@ -126,35 +155,33 @@ void main() {
         float distP = length(toP);
         Lo += EvalPbrLight(N, V, toP / max(distP, 1e-3), vec3(1.1, 0.85, 0.55) * (4.5 / (distP * distP + 0.8)), albedo, roughness, metallic);
 
-        // Minimal baseline indoor ambient (leaves room for Neural GI / NRC passes to add real multi-bounce!)
         ambient = vec3(0.06, 0.06, 0.065) * albedo;
     } else if (lightingProfile == 2) {
-        // Sponza Atrium lighting profile: warm sunlit nave + corridor torches + sky clerestory
-        vec3 sunDir = normalize(vec3(0.35, 0.88, 0.32));
-        // Simple courtyard sunlit mask (central atrium brighter than recessed aisles)
-        float atriumMask = smoothstep(4.6, 2.4, abs(inWorldPos.z));
-        Lo += EvalPbrLight(N, V, sunDir, vec3(3.1, 2.8, 2.35) * mix(0.22, 1.15, atriumMask), albedo, roughness, metallic);
+        // Sponza Atrium lighting profile: sunlit nave with crisp cast column shadows + corridor lanterns
+        vec3 sunDir = normalize(uFrame.sunDirIntensity.xyz);
+        float shadow = SampleShadowPCF(inWorldPos, N, sunDir);
+        Lo += EvalPbrLight(N, V, sunDir, vec3(3.2, 2.88, 2.38), albedo, roughness, metallic) * shadow;
 
-        // Corridor warm lanterns
         vec3 lanterns[2] = {vec3(-4.0, 1.7, -2.4), vec3(1.6, 1.7, 2.4)};
         for (int i = 0; i < 2; ++i) {
             vec3 toL = lanterns[i] - inWorldPos;
             float dL = length(toL);
             Lo += EvalPbrLight(N, V, toL / max(dL, 1e-3), vec3(1.6, 0.95, 0.45) * (12.0 / (dL * dL + 1.2)), albedo, roughness, metallic);
         }
-        // Gliding cool-blue dynamic nave orb
         vec3 orbPos = vec3(2.6 * cos(t * 0.9), 1.75 + 0.22 * sin(t * 1.8), 2.6 * sin(t * 0.9));
         vec3 toO = orbPos - inWorldPos;
         float dO = length(toO);
         Lo += EvalPbrLight(N, V, toO / max(dO, 1e-3), vec3(0.45, 0.85, 1.45) * (9.0 / (dO * dO + 1.0)), albedo, roughness, metallic);
 
-        vec3 skyCol = vec3(0.30, 0.44, 0.68) * mix(0.45, 1.0, atriumMask);
-        vec3 groundCol = vec3(0.18, 0.14, 0.10);
+        float atriumMask = smoothstep(4.6, 2.4, abs(inWorldPos.z));
+        vec3 skyCol = vec3(0.28, 0.42, 0.66) * mix(0.45, 1.0, atriumMask);
+        vec3 groundCol = vec3(0.16, 0.12, 0.09);
         ambient = mix(groundCol, skyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - metallic * 0.7);
     } else {
-        // Default Studio / NSS / Material Gallery PBR lighting
+        // Default Studio / NSS / Material Gallery PBR lighting + directional shadow map
         vec3 sunDir = normalize(uFrame.sunDirIntensity.xyz);
-        Lo = EvalPbrLight(N, V, sunDir, vec3(2.8, 2.65, 2.45) * uFrame.sunDirIntensity.w, albedo, roughness, metallic);
+        float shadow = SampleShadowPCF(inWorldPos, N, sunDir);
+        Lo = EvalPbrLight(N, V, sunDir, vec3(2.8, 2.65, 2.45) * uFrame.sunDirIntensity.w, albedo, roughness, metallic) * shadow;
 
         vec3 pLight1 = vec3(3.2 * cos(t * 0.7), 3.4, 2.5 * sin(t * 0.7));
         vec3 toL1 = pLight1 - inWorldPos;

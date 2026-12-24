@@ -60,6 +60,8 @@ void TransitionRawImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags a
 VkSampler CreateSampler(VulkanContext& ctx, VkFilter filter = VK_FILTER_LINEAR,
                         VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
 
+VkSampler CreateShadowSampler(VulkanContext& ctx);
+
 // GPU -> CPU readback helpers for DatasetDumper and headless screenshots
 bool ReadbackImageRaw(VulkanContext& ctx, GpuImage& img, uint32_t bytesPerPixel, std::vector<uint8_t>& outBytes);
 

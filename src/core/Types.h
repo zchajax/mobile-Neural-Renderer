@@ -42,8 +42,35 @@ enum class ScenePreset : int {
     MaterialGallery_NTC = 3     // 5x5 Roughness/Metallic PBR sphere matrix + high-freq texture calibration panels
 };
 
+enum class TonemapMode : int {
+    ACES = 0,
+    Neutral = 1,
+    Reinhard = 2,
+    None = 3
+};
+
+enum class CameraMode : int {
+    Orbit = 0,
+    FreeWalk = 1
+};
+
 struct RenderSettings {
     ScenePreset scenePreset = ScenePreset::SubPixelStress_NSS;
+    CameraMode cameraMode = CameraMode::Orbit;
+
+    // General mobile rendering feature toggles (UE5 Mobile / Unity URP style)
+    bool enableShadows = true;
+    int shadowResolution = 1024; // 512 / 1024 / 2048
+    float shadowBias = 0.0025f;
+    bool enableTranslucency = true;
+    bool enableTaa = false;      // Standalone Mobile TAA (active when NeuralMode != TemporalUpscale)
+    bool enablePostProcess = true;
+    bool enableBloom = true;
+    float bloomThreshold = 1.15f;
+    float bloomIntensity = 0.35f;
+    TonemapMode tonemapMode = TonemapMode::ACES;
+    bool enableVignette = false;
+
     float renderScale = 0.5f;  // Internal render scale (0.5x = 540p -> 1080p)
     bool enableJitter = true;
     bool enableNegativeMipBias = true; // log2(renderScale) mip bias for super-sampling (UE5 TSR / DLSS / NSS standard)
@@ -66,6 +93,8 @@ struct RenderSettings {
 
     // One-shot triggers (reset by app after execution)
     bool requestSceneSwitch = false;
+    bool requestShadowResize = false;
+    bool requestCameraReset = false;
     bool requestDatasetDump = false;
     bool requestWeightReload = false;
     bool requestScreenshot = false;

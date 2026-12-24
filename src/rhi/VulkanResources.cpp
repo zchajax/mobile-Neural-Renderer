@@ -357,6 +357,24 @@ VkSampler CreateSampler(VulkanContext& ctx, VkFilter filter, VkSamplerAddressMod
     return sampler;
 }
 
+VkSampler CreateShadowSampler(VulkanContext& ctx) {
+    VkSamplerCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sci.magFilter = VK_FILTER_LINEAR;
+    sci.minFilter = VK_FILTER_LINEAR;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.compareEnable = VK_TRUE;
+    sci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    sci.maxLod = 1.0f;
+
+    VkSampler sampler = VK_NULL_HANDLE;
+    MNR_VK_CHECK(vkCreateSampler(ctx.GetDevice(), &sci, nullptr, &sampler));
+    return sampler;
+}
+
 bool ReadbackImageRaw(VulkanContext& ctx, GpuImage& img, uint32_t bytesPerPixel, std::vector<uint8_t>& outBytes) {
     if (!img.IsValid()) return false;
     VkDeviceSize totalBytes = static_cast<VkDeviceSize>(img.extent.width) * img.extent.height * bytesPerPixel;

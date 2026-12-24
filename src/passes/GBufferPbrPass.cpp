@@ -106,7 +106,7 @@ void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets
     CreateRenderPass(ctx, targets);
     CreateFramebuffer(ctx, targets);
 
-    VkDescriptorSetLayoutBinding bindings[3]{};
+    VkDescriptorSetLayoutBinding bindings[4]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     bindings[0].descriptorCount = 1;
@@ -122,15 +122,20 @@ void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets
     bindings[2].descriptorCount = 1;
     bindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
+    bindings[3].binding = 3;
+    bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[3].descriptorCount = 1;
+    bindings[3].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
     VkDescriptorSetLayoutCreateInfo dsl{};
     dsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dsl.bindingCount = 3;
+    dsl.bindingCount = 4;
     dsl.pBindings = bindings;
     MNR_VK_CHECK(vkCreateDescriptorSetLayout(ctx.GetDevice(), &dsl, nullptr, &mDescLayout));
 
     VkDescriptorPoolSize sizes[3] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxFramesInFlight},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFramesInFlight * Scene::kMaxTextures},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFramesInFlight * (Scene::kMaxTextures + 1)},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxFramesInFlight}
     };
     VkDescriptorPoolCreateInfo dpci{};
@@ -195,6 +200,26 @@ void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets
     pd.vertexBindings = {Vertex::GetBindingDesc()};
     pd.vertexAttributes = Vertex::GetAttributeDescs();
     mPipeline = rhi::CreateGraphicsPipeline(ctx, pd);
+    UpdateShadowDescriptor(ctx, targets);
+}
+
+void GBufferPbrPass::UpdateShadowDescriptor(VulkanContext& ctx, const RenderTargets& targets) {
+    if (!targets.shadowMap.IsValid() || !targets.shadowSampler) return;
+    VkDescriptorImageInfo shadowInfo{
+        targets.shadowSampler,
+        targets.shadowMap.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    };
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = mDescSets[f];
+        w.dstBinding = 3;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &shadowInfo;
+        vkUpdateDescriptorSets(ctx.GetDevice(), 1, &w, 0, nullptr);
+    }
 }
 
 void GBufferPbrPass::UpdateSceneTextures(VulkanContext& ctx, const Scene& scene, VkSampler repeatSampler) {
@@ -223,6 +248,7 @@ void GBufferPbrPass::UpdateSceneTextures(VulkanContext& ctx, const Scene& scene,
 
 void GBufferPbrPass::OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat /*outputFormat*/) {
     CreateFramebuffer(ctx, targets);
+    UpdateShadowDescriptor(ctx, targets);
 }
 
 void GBufferPbrPass::Execute(FrameContext& fc) {
@@ -233,6 +259,7 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
     ubo.viewProjJittered = fc.camera->GetViewProjJittered();
     ubo.viewProjUnjittered = fc.camera->GetViewProjUnjittered();
     ubo.prevViewProjUnjittered = fc.camera->GetPrevViewProjUnjittered();
+    ubo.lightViewProj = targets.lightViewProj;
     ubo.cameraPosTime = glm::vec4(fc.camera->GetPosition(), fc.scene->GetElapsedTime());
     ubo.renderSizeInvSize = glm::vec4(
         static_cast<float>(targets.renderExtent.width), static_cast<float>(targets.renderExtent.height),
@@ -241,15 +268,23 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
         static_cast<float>(targets.displayExtent.width), static_cast<float>(targets.displayExtent.height),
         1.0f / static_cast<float>(targets.displayExtent.width), 1.0f / static_cast<float>(targets.displayExtent.height));
     ubo.jitterParams = glm::vec4(fc.camera->GetJitterUv(), fc.camera->GetJitterPixels());
-    ubo.sunDirIntensity = glm::vec4(glm::normalize(glm::vec3(0.55f, 0.82f, 0.45f)), 1.0f);
+    ubo.sunDirIntensity = glm::vec4(targets.lightDir, 1.0f);
     float mipBias = 0.0f;
     if (fc.settings && fc.settings->enableNegativeMipBias &&
         fc.settings->neuralMode == NeuralMode::TemporalUpscale &&
         fc.settings->renderScale < 0.99f) {
-        // UE5 TSR / DLSS / Arm NSS standard negative texture LOD bias
         mipBias = std::log2(std::max(fc.settings->renderScale, 0.125f));
     }
-    ubo.mipAndSceneParams = glm::vec4(mipBias, fc.scene ? fc.scene->GetLightingProfile() : 0.0f, 0.0f, 0.0f);
+    bool shadowsOn = fc.settings && fc.settings->enableShadows;
+    ubo.mipAndSceneParams = glm::vec4(
+        mipBias,
+        fc.scene ? fc.scene->GetLightingProfile() : 0.0f,
+        shadowsOn ? 1.0f : 0.0f,
+        fc.settings ? fc.settings->shadowBias : 0.0025f);
+    ubo.shadowTexelSize = glm::vec4(
+        1.0f / static_cast<float>(std::max(targets.shadowExtent.width, 1u)),
+        1.0f / static_cast<float>(std::max(targets.shadowExtent.height, 1u)),
+        0.035f, 0.0f);
     rhi::UpdateBuffer(*fc.ctx, mFrameUbos[fi], &ubo, sizeof(ubo));
 
     // Upload per-object transform & material SSBO
@@ -294,6 +329,8 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
     const auto& meshes = fc.scene->GetMeshes();
     for (uint32_t i = 0; i < objCount; ++i) {
         const auto& obj = objs[i];
+        // Translucent meshes are rendered in Forward TranslucentPass after Opaque GBuffer
+        if (obj.material.baseColor.a < 0.99f) continue;
         if (obj.meshIndex >= meshes.size()) continue;
         const auto& mesh = meshes[obj.meshIndex];
 

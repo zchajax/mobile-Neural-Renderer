@@ -39,6 +39,7 @@ set(MNR_CORE_SOURCES
     src/scene/Camera.cpp
     src/scene/Scene.cpp
     src/neural/NeuralWeightBank.cpp
+    src/passes/ShadowMapPass.cpp
     src/passes/GBufferPbrPass.cpp
     src/passes/NeuralUpscalePass.cpp
     src/passes/NeuralMaterialMlpPass.cpp

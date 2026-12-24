@@ -5,6 +5,7 @@
 #include "passes/GBufferPbrPass.h"
 #include "passes/NeuralMaterialMlpPass.h"
 #include "passes/NeuralUpscalePass.h"
+#include "passes/ShadowMapPass.h"
 #include "research/DatasetDumper.h"
 #include "rhi/VulkanResources.h"
 
@@ -49,6 +50,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mTargets.linearSampler = rhi::CreateSampler(mCtx, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
     mTargets.nearestSampler = rhi::CreateSampler(mCtx, VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
     mTargets.repeatSampler = rhi::CreateSampler(mCtx, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT);
+    mTargets.shadowSampler = rhi::CreateShadowSampler(mCtx);
 
     CreateRenderTargets(displayExtent, mAppliedRenderScale);
 
@@ -60,6 +62,8 @@ bool RendererApp::Initialize(const AppConfig& config) {
     } else {
         mScene.LoadPreset(mCtx, mSettings.scenePreset);
     }
+
+    ShadowMapPass::ComputeSceneLightMatrix(mScene, mTargets.lightDir, mTargets.lightViewProj);
 
     mCamera.SetAspect(static_cast<float>(displayExtent.width) / static_cast<float>(displayExtent.height));
     mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
@@ -75,6 +79,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     }
 
     // Build UE RDG-inspired default research pipeline
+    mShadowPass = mGraph.AddPass<ShadowMapPass>();
     mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
     mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
     mMlpPass = mGraph.AddPass<NeuralMaterialMlpPass>();
@@ -163,6 +168,20 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
                                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                         VK_IMAGE_ASPECT_DEPTH_BIT, "RT_Depth");
 
+    // Mobile Directional Shadow Map (D16_UNORM: half memory & bandwidth on Adreno/Mali/Apple)
+    uint32_t shadowRes = static_cast<uint32_t>(std::clamp(mSettings.shadowResolution, 512, 2048));
+    mTargets.shadowExtent = {shadowRes, shadowRes};
+    mTargets.shadowMap = rhi::CreateImage2D(mCtx, shadowRes, shadowRes, VK_FORMAT_D16_UNORM,
+                                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                            VK_IMAGE_ASPECT_DEPTH_BIT, "RT_ShadowMap_D16");
+
+    // Quarter-res Bloom ping-pong targets
+    uint32_t bw = std::max(32u, displayExtent.width / 4);
+    uint32_t bh = std::max(32u, displayExtent.height / 4);
+    mTargets.bloomExtent = {bw, bh};
+    mTargets.bloomPing = rhi::CreateImage2D(mCtx, bw, bh, VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_BloomPing");
+    mTargets.bloomPong = rhi::CreateImage2D(mCtx, bw, bh, VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_BloomPong");
+
     for (int i = 0; i < 2; ++i) {
         mTargets.neuralHistory[i] = rhi::CreateImage2D(mCtx, displayExtent.width, displayExtent.height,
                                                        VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage,
@@ -178,11 +197,12 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
                                                     VK_IMAGE_ASPECT_COLOR_BIT, "RT_HeadlessColor");
     }
 
-    // Clear initial history & neuralOutput to SHADER_READ_ONLY_OPTIMAL to avoid undefined layout reads on frame 0
+    // Clear initial history, neuralOutput, bloom & shadowMap so unused passes never read UNDEFINED layouts
     mCtx.ImmediateSubmit([&](VkCommandBuffer cmd) {
         VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 1.0f}};
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        GpuImage* imgs[3] = {&mTargets.neuralHistory[0], &mTargets.neuralHistory[1], &mTargets.neuralOutput};
+        GpuImage* imgs[5] = {&mTargets.neuralHistory[0], &mTargets.neuralHistory[1], &mTargets.neuralOutput,
+                             &mTargets.bloomPing, &mTargets.bloomPong};
         for (auto* im : imgs) {
             rhi::TransitionImage(cmd, *im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -191,6 +211,8 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                  VK_ACCESS_SHADER_READ_BIT);
         }
+        rhi::TransitionImage(cmd, mTargets.shadowMap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     });
 
     mTargets.historyIndex = 0;
@@ -203,6 +225,9 @@ void RendererApp::DestroyRenderTargets() {
     rhi::DestroyImage(mCtx, mTargets.normalRoughness);
     rhi::DestroyImage(mCtx, mTargets.motionVectors);
     rhi::DestroyImage(mCtx, mTargets.depth);
+    rhi::DestroyImage(mCtx, mTargets.shadowMap);
+    rhi::DestroyImage(mCtx, mTargets.bloomPing);
+    rhi::DestroyImage(mCtx, mTargets.bloomPong);
     rhi::DestroyImage(mCtx, mTargets.neuralHistory[0]);
     rhi::DestroyImage(mCtx, mTargets.neuralHistory[1]);
     rhi::DestroyImage(mCtx, mTargets.neuralOutput);
@@ -218,8 +243,10 @@ void RendererApp::OnWindowResized(uint32_t width, uint32_t height) {
 void RendererApp::HandlePendingResizeOrScaleChange() {
     float desiredScale = std::clamp(mSettings.renderScale, 0.25f, 1.0f);
     bool scaleChanged = std::abs(desiredScale - mAppliedRenderScale) > 0.005f;
+    bool shadowChanged = mSettings.requestShadowResize;
+    mSettings.requestShadowResize = false;
 
-    if (!mPendingResize && !scaleChanged) return;
+    if (!mPendingResize && !scaleChanged && !shadowChanged) return;
     if (mPendingExtent.width == 0 || mPendingExtent.height == 0) return;
 
     mCtx.WaitIdle();
@@ -264,6 +291,7 @@ void RendererApp::RenderFrame() {
         mSettings.requestSceneSwitch = false;
         mCtx.WaitIdle();
         mScene.LoadPreset(mCtx, mSettings.scenePreset);
+        ShadowMapPass::ComputeSceneLightMatrix(mScene, mTargets.lightDir, mTargets.lightViewProj);
         mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
         mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
                           mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
@@ -462,7 +490,8 @@ void RendererApp::Shutdown() {
     if (mTargets.linearSampler) vkDestroySampler(dev, mTargets.linearSampler, nullptr);
     if (mTargets.nearestSampler) vkDestroySampler(dev, mTargets.nearestSampler, nullptr);
     if (mTargets.repeatSampler) vkDestroySampler(dev, mTargets.repeatSampler, nullptr);
-    mTargets.linearSampler = mTargets.nearestSampler = mTargets.repeatSampler = VK_NULL_HANDLE;
+    if (mTargets.shadowSampler) vkDestroySampler(dev, mTargets.shadowSampler, nullptr);
+    mTargets.linearSampler = mTargets.nearestSampler = mTargets.repeatSampler = mTargets.shadowSampler = VK_NULL_HANDLE;
 
     mProfiler.Destroy(mCtx);
     DestroySyncObjects();
