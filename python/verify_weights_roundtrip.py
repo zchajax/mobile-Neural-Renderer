@@ -20,21 +20,15 @@ def make_bootstrap_upscaler() -> list[tuple[str, list[float]]]:
 
     for c in range(3):
         w1[c * 12 + (6 + c)] = 1.0
-        w2[c * 16 + c] = 0.42
+        w2[c * 16 + c] = 0.24
         w1[(3 + c) * 12 + (6 + c)] = -1.0
-        w2[c * 16 + (3 + c)] = -0.35
-        w1[(6 + c) * 12 + c] = 0.6
-        w1[(6 + c) * 12 + (3 + c)] = -0.6
-        w2[c * 16 + (6 + c)] = 0.14
+        w2[c * 16 + (3 + c)] = -0.20
 
     w1[9 * 12 + 10] = 1.0
-    w2[3 * 16 + 9] = -2.5
+    w2[3 * 16 + 9] = -2.6
     w1[10 * 12 + 11] = 1.0
-    w2[3 * 16 + 10] = -2.0
-    w1[11 * 12 + 9] = 1.0
-    b1[11] = -0.05
-    w2[3 * 16 + 11] = -0.65
-    b2[3] = 1.90
+    w2[3 * 16 + 10] = -2.2
+    b2[3] = 2.50
     return [("W1", w1), ("b1", b1), ("W2", w2), ("b2", b2)]
 
 
@@ -48,7 +42,7 @@ def main() -> int:
     loaded = load_mnrw(args.out)
     assert n == 276, f"Expected 276 floats, got {n}"
     assert sum(len(v) for v in loaded.values()) == 276
-    assert abs(loaded["b2"][3] - 1.90) < 1e-6
+    assert abs(loaded["b2"][3] - 2.50) < 1e-6
     print(f"[MNR-Verify] Verified .mnrw roundtrip ({n} floats, {os.path.getsize(args.out)} bytes) -> {args.out}")
     return 0
 

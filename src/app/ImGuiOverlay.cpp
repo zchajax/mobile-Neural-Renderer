@@ -25,12 +25,14 @@ static PFN_vkVoidFunction VolkImGuiLoader(const char* name, void* userData) {
     return vkGetInstanceProcAddr(instance, name);
 }
 
+#if defined(MNR_ENABLE_IMGUI) && defined(_WIN32)
 static bool FileExistsSimple(const char* path) {
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
     std::fclose(f);
     return true;
 }
+#endif
 #endif
 
 bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint32_t imageCount,
@@ -85,9 +87,9 @@ bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint3
 #endif
 
     // Rasterize crisp TrueType font at native DPI size (avoid blurry FontGlobalScale upscaling)
-    float fontPx = std::round(16.0f * mUiScale);
     bool loadedTtf = false;
 #if defined(_WIN32)
+    float fontPx = std::round(16.0f * mUiScale);
     const char* winFonts[] = {
         "C:/Windows/Fonts/segoeui.ttf",
         "C:/Windows/Fonts/arial.ttf",

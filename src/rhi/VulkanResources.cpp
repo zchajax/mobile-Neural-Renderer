@@ -1,6 +1,8 @@
 #include "rhi/VulkanResources.h"
 #include "core/Log.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace mnr::rhi {
@@ -127,9 +129,58 @@ GpuImage CreateImage2D(VulkanContext& ctx, uint32_t width, uint32_t height, VkFo
 GpuImage CreateTexture2DFromRGBA8(VulkanContext& ctx, const uint8_t* pixels, uint32_t width, uint32_t height,
                                   bool srgb, const char* debugName) {
     VkFormat fmt = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-    GpuImage img = CreateImage2D(ctx, width, height, fmt,
-                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                 VK_IMAGE_ASPECT_COLOR_BIT, debugName);
+
+    // Check linear blit support for GPU mipmap generation (mandatory in Vulkan 1.1 for RGBA8, checked defensively)
+    VkFormatProperties fmtProps{};
+    vkGetPhysicalDeviceFormatProperties(ctx.GetPhysicalDevice(), fmt, &fmtProps);
+    bool canBlitMips = (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+                       (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                       (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+
+    uint32_t mipLevels = 1;
+    if (canBlitMips && width > 1 && height > 1) {
+        mipLevels = static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(std::max(width, height))))) + 1;
+    }
+
+    GpuImage img{};
+    img.format = fmt;
+    img.extent = {width, height};
+    img.mipLevels = mipLevels;
+    img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = fmt;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = mipLevels;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    MNR_VK_CHECK(vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &img.handle, &img.allocation, nullptr));
+
+    VkImageViewCreateInfo iv{};
+    iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    iv.image = img.handle;
+    iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    iv.format = fmt;
+    iv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    iv.subresourceRange.baseMipLevel = 0;
+    iv.subresourceRange.levelCount = mipLevels;
+    iv.subresourceRange.baseArrayLayer = 0;
+    iv.subresourceRange.layerCount = 1;
+    MNR_VK_CHECK(vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &img.view));
+
+    if (debugName) {
+        ctx.SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(img.handle), debugName);
+    }
 
     VkDeviceSize byteSize = static_cast<VkDeviceSize>(width) * height * 4;
     GpuBuffer staging = CreateBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -138,20 +189,78 @@ GpuImage CreateTexture2DFromRGBA8(VulkanContext& ctx, const uint8_t* pixels, uin
     vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, byteSize);
 
     ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        TransitionImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        // Transition all mip levels to TRANSFER_DST_OPTIMAL
+        VkImageMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = img.handle;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, 1};
+        barrier.srcAccessMask = 0;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &barrier);
 
         VkBufferImageCopy region{};
         region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.mipLevel = 0;
         region.imageSubresource.layerCount = 1;
         region.imageExtent = {width, height, 1};
         vkCmdCopyBufferToImage(cmd, staging.handle, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
-        TransitionImage(cmd, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        VK_ACCESS_SHADER_READ_BIT);
+        int32_t mipW = static_cast<int32_t>(width);
+        int32_t mipH = static_cast<int32_t>(height);
+
+        for (uint32_t i = 1; i < mipLevels; ++i) {
+            // Transition mip (i-1) from TRANSFER_DST to TRANSFER_SRC
+            barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 1, 0, 1};
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+            int32_t nextW = std::max(1, mipW / 2);
+            int32_t nextH = std::max(1, mipH / 2);
+
+            VkImageBlit blit{};
+            blit.srcOffsets[0] = {0, 0, 0};
+            blit.srcOffsets[1] = {mipW, mipH, 1};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1};
+            blit.dstOffsets[0] = {0, 0, 0};
+            blit.dstOffsets[1] = {nextW, nextH, 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+            vkCmdBlitImage(cmd, img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+
+            // Transition mip (i-1) to SHADER_READ_ONLY_OPTIMAL
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+            mipW = nextW;
+            mipH = nextH;
+        }
+
+        // Transition final mip level from TRANSFER_DST to SHADER_READ_ONLY_OPTIMAL
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mipLevels - 1, 1, 0, 1};
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &barrier);
     });
 
+    img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     DestroyBuffer(ctx, staging);
     return img;
 }
@@ -224,15 +333,24 @@ void TransitionImage(VkCommandBuffer cmd, GpuImage& img, VkImageLayout newLayout
 }
 
 VkSampler CreateSampler(VulkanContext& ctx, VkFilter filter, VkSamplerAddressMode addressMode) {
+    VkPhysicalDeviceFeatures feats{};
+    vkGetPhysicalDeviceFeatures(ctx.GetPhysicalDevice(), &feats);
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.GetPhysicalDevice(), &props);
+
     VkSamplerCreateInfo sci{};
     sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     sci.magFilter = filter;
     sci.minFilter = filter;
-    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sci.mipmapMode = (filter == VK_FILTER_LINEAR) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sci.addressModeU = addressMode;
     sci.addressModeV = addressMode;
     sci.addressModeW = addressMode;
-    sci.maxLod = 1.0f;
+    sci.maxLod = VK_LOD_CLAMP_NONE;
+    if (filter == VK_FILTER_LINEAR && addressMode == VK_SAMPLER_ADDRESS_MODE_REPEAT && feats.samplerAnisotropy) {
+        sci.anisotropyEnable = VK_TRUE;
+        sci.maxAnisotropy = std::min(8.0f, props.limits.maxSamplerAnisotropy);
+    }
 
     VkSampler sampler = VK_NULL_HANDLE;
     MNR_VK_CHECK(vkCreateSampler(ctx.GetDevice(), &sci, nullptr, &sampler));

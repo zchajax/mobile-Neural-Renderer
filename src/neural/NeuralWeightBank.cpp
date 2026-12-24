@@ -114,40 +114,30 @@ std::vector<float> NeuralWeightBank::BuildDefaultUpscalerWeights() const {
     const uint32_t offB2 = offW2 + 4 * 16;   // 272
 
     auto setW1 = [&](int h, int i, float v) { w[offW1 + h * 12 + i] = v; };
-    auto setB1 = [&](int h, float v) { w[offB1 + h] = v; };
     auto setW2 = [&](int o, int h, float v) { w[offW2 + o * 16 + h] = v; };
     auto setB2 = [&](int o, float v) { w[offB2 + o] = v; };
+    (void)offB1;
 
-    // Hidden units 0..2: positive local detail (inputs 6,7,8 = currLog - localMeanLog)
-    // Hidden units 3..5: negative local detail (for symmetric edge sharpening via ReLU)
+    // Hidden units 0..2: positive temporally-stabilized detail (inputs 6,7,8)
+    // Hidden units 3..5: negative temporally-stabilized detail (symmetric edge sharpening)
     for (int c = 0; c < 3; ++c) {
         setW1(c, 6 + c, 1.0f);
-        setW2(c, c, 0.38f);
+        setW2(c, c, 0.24f);
 
         setW1(3 + c, 6 + c, -1.0f);
-        setW2(c, 3 + c, -0.32f);
-
-        // Hidden units 6..8: history-vs-current innovation correction
-        setW1(6 + c, c, 0.6f);
-        setW1(6 + c, 3 + c, -0.6f);
-        setW2(c, 6 + c, 0.12f);
+        setW2(c, 3 + c, -0.20f);
     }
 
     // Hidden unit 9: motion magnitude (input 10) -> boosts responsiveness (reduces history weight)
     setW1(9, 10, 1.0f);
-    setW2(3, 9, -2.4f);
+    setW2(3, 9, -2.6f);
 
-    // Hidden unit 10: depth/normal edge discontinuity (input 11) -> reduces history ghosting on disocclusions
+    // Hidden unit 10: moving edge disocclusion cue (input 11) -> prevents ghosting on moving boundaries
     setW1(10, 11, 1.0f);
-    setW2(3, 10, -2.0f);
+    setW2(3, 10, -2.2f);
 
-    // Hidden unit 11: high local variance (input 9) -> keeps fine edges crisp
-    setW1(11, 9, 1.0f);
-    setB1(11, -0.05f);
-    setW2(3, 11, -0.6f);
-
-    // Output 3 bias: default temporal alpha logit (~1.8 -> sigmoid(1.8) ~= 0.86 history blend on static pixels)
-    setB2(3, 1.85f);
+    // Output 3 bias: high static convergence (~2.5 -> sigmoid(2.5) ~= 0.924)
+    setB2(3, 2.50f);
     return w;
 }
 
