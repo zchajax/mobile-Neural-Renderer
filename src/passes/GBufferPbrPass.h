@@ -28,6 +28,7 @@ private:
         glm::vec4 displaySizeInvSize;
         glm::vec4 jitterParams;
         glm::vec4 sunDirIntensity;
+        glm::vec4 mipAndSceneParams;
     };
 
     struct ObjectGpuData {

@@ -240,6 +240,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
 
         ImGui::SliderFloat("Render Scale", &settings.renderScale, 0.33f, 1.0f, "%.2fx");
         ImGui::Checkbox("Halton(2,3) Sub-Pixel Jitter", &settings.enableJitter);
+        ImGui::Checkbox("Negative Mip Bias (log2 scale)", &settings.enableNegativeMipBias);
         ImGui::SliderFloat("Neural Strength", &settings.neuralStrength, 0.0f, 2.0f);
         ImGui::SliderFloat("Temporal Blend", &settings.temporalBlend, 0.0f, 0.96f);
         ImGui::SliderFloat("Exposure", &settings.exposure, 0.25f, 2.5f);

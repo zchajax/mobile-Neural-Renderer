@@ -38,6 +38,7 @@ enum class DebugViewMode : int {
 struct RenderSettings {
     float renderScale = 0.5f;  // Internal render scale (0.5x = 540p -> 1080p)
     bool enableJitter = true;
+    bool enableNegativeMipBias = true; // log2(renderScale) mip bias for super-sampling (UE5 TSR / DLSS / NSS standard)
     NeuralMode neuralMode = NeuralMode::TemporalUpscale;
     DebugViewMode debugView = DebugViewMode::FinalComposite;
     float splitPosition = 0.5f;

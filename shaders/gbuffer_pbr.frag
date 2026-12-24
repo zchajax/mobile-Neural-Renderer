@@ -74,29 +74,30 @@ vec3 EvalPbrLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float roug
     return (kD * albedo / PI + spec) * radiance * NdotL;
 }
 
-vec4 SampleTexByIndex(int idx, vec2 uv) {
-    if (idx == 1) return texture(uTextures[1], uv);
-    if (idx == 2) return texture(uTextures[2], uv);
-    if (idx == 3) return texture(uTextures[3], uv);
-    if (idx == 4) return texture(uTextures[4], uv);
-    if (idx == 5) return texture(uTextures[5], uv);
-    if (idx == 6) return texture(uTextures[6], uv);
-    if (idx == 7) return texture(uTextures[7], uv);
-    if (idx == 8) return texture(uTextures[8], uv);
-    if (idx == 9) return texture(uTextures[9], uv);
-    if (idx == 10) return texture(uTextures[10], uv);
-    if (idx == 11) return texture(uTextures[11], uv);
-    if (idx == 12) return texture(uTextures[12], uv);
-    if (idx == 13) return texture(uTextures[13], uv);
-    if (idx == 14) return texture(uTextures[14], uv);
-    if (idx == 15) return texture(uTextures[15], uv);
-    return texture(uTextures[0], uv);
+vec4 SampleTexByIndex(int idx, vec2 uv, float mipBias) {
+    if (idx == 1) return texture(uTextures[1], uv, mipBias);
+    if (idx == 2) return texture(uTextures[2], uv, mipBias);
+    if (idx == 3) return texture(uTextures[3], uv, mipBias);
+    if (idx == 4) return texture(uTextures[4], uv, mipBias);
+    if (idx == 5) return texture(uTextures[5], uv, mipBias);
+    if (idx == 6) return texture(uTextures[6], uv, mipBias);
+    if (idx == 7) return texture(uTextures[7], uv, mipBias);
+    if (idx == 8) return texture(uTextures[8], uv, mipBias);
+    if (idx == 9) return texture(uTextures[9], uv, mipBias);
+    if (idx == 10) return texture(uTextures[10], uv, mipBias);
+    if (idx == 11) return texture(uTextures[11], uv, mipBias);
+    if (idx == 12) return texture(uTextures[12], uv, mipBias);
+    if (idx == 13) return texture(uTextures[13], uv, mipBias);
+    if (idx == 14) return texture(uTextures[14], uv, mipBias);
+    if (idx == 15) return texture(uTextures[15], uv, mipBias);
+    return texture(uTextures[0], uv, mipBias);
 }
 
 void main() {
     ObjectData obj = uObjects[inObjectIndex];
     int texIdx = int(obj.pbrParams.w + 0.5);
-    vec3 texCol = SampleTexByIndex(texIdx, inUv).rgb;
+    float mipBias = uFrame.mipAndSceneParams.x;
+    vec3 texCol = SampleTexByIndex(texIdx, inUv, mipBias).rgb;
     vec3 albedo = obj.baseColor.rgb * inVertColor.rgb * texCol;
     float roughness = clamp(obj.pbrParams.x, 0.05, 1.0);
     float metallic = clamp(obj.pbrParams.y, 0.0, 1.0);

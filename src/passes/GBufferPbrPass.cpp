@@ -4,6 +4,7 @@
 #include "scene/Scene.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace mnr {
@@ -241,6 +242,14 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
         1.0f / static_cast<float>(targets.displayExtent.width), 1.0f / static_cast<float>(targets.displayExtent.height));
     ubo.jitterParams = glm::vec4(fc.camera->GetJitterUv(), fc.camera->GetJitterPixels());
     ubo.sunDirIntensity = glm::vec4(glm::normalize(glm::vec3(0.55f, 0.82f, 0.45f)), 1.0f);
+    float mipBias = 0.0f;
+    if (fc.settings && fc.settings->enableNegativeMipBias &&
+        fc.settings->neuralMode == NeuralMode::TemporalUpscale &&
+        fc.settings->renderScale < 0.99f) {
+        // UE5 TSR / DLSS / Arm NSS standard negative texture LOD bias
+        mipBias = std::log2(std::max(fc.settings->renderScale, 0.125f));
+    }
+    ubo.mipAndSceneParams = glm::vec4(mipBias, 0.0f, 0.0f, 0.0f);
     rhi::UpdateBuffer(*fc.ctx, mFrameUbos[fi], &ubo, sizeof(ubo));
 
     // Upload per-object transform & material SSBO

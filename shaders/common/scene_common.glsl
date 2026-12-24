@@ -11,6 +11,7 @@ struct FrameUniforms {
     vec4 displaySizeInvSize; // xy = displayExtent, zw = 1 / displayExtent
     vec4 jitterParams;       // xy = jitterUv, zw = jitterPixels
     vec4 sunDirIntensity;    // xyz = light dir (toward light), w = intensity
+    vec4 mipAndSceneParams;  // x = textureMipBias, y = sceneStyleFlags (0=default, 1=indoor GI)
 };
 
 // ACES Filmic Tonemapping (Narkowicz approximation, matches UE look)
