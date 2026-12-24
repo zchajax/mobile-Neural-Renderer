@@ -18,6 +18,8 @@ void Camera::SetTarget(const glm::vec3& target, float distance, float yawDeg, fl
     mDistance = std::clamp(distance, 0.5f, 100.0f);
     mYawDeg = yawDeg;
     mPitchDeg = std::clamp(pitchDeg, -80.0f, 80.0f);
+    mBaseYawDeg = mYawDeg;
+    mBasePitchDeg = mPitchDeg;
     mFirstFrame = true;
     RecomputePosition();
 }
@@ -84,9 +86,9 @@ void Camera::UpdateAutoOrbit(float dt, float speedDegPerSec) {
 
 void Camera::SetDeterministicFrame(uint32_t frameIdx, uint32_t totalFrames) {
     float t = totalFrames > 0 ? static_cast<float>(frameIdx) / static_cast<float>(totalFrames) : 0.0f;
-    // Sweep smoothly across the front of the showcase (-30 deg .. +30 deg)
-    mYawDeg = -30.0f + 60.0f * t;
-    mPitchDeg = 16.0f + 5.0f * std::sin(t * 6.2831853f);
+    // Sweep cleanly around each scene's curated viewpoint (+/-18 deg yaw, +/-3 deg pitch)
+    mYawDeg = mBaseYawDeg - 18.0f + 36.0f * t;
+    mPitchDeg = std::clamp(mBasePitchDeg + 3.0f * std::sin(t * 6.2831853f), -75.0f, 75.0f);
     RecomputePosition();
 }
 

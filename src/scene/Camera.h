@@ -50,6 +50,8 @@ private:
     float mDistance = 6.8f;
     float mYawDeg = 22.0f;
     float mPitchDeg = 18.0f;
+    float mBaseYawDeg = 22.0f;
+    float mBasePitchDeg = 18.0f;
 
     float mFovYDeg = 50.0f;
     float mAspect = 16.0f / 9.0f;
