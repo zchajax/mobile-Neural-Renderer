@@ -3,6 +3,8 @@
 #include "app/ImGuiOverlay.h"
 #include "core/Timer.h"
 #include "core/Types.h"
+#include "neural/INeuralRuntime.h"
+#include "neural/NeuralJobScheduler.h"
 #include "neural/NeuralWeightBank.h"
 #include "render_graph/RenderGraph.h"
 #include "research/BenchmarkRunner.h"
@@ -20,6 +22,7 @@ namespace mnr {
 
 class ShadowMapPass;
 class GBufferPbrPass;
+class NeuralGiPass;
 class TranslucentPass;
 class NeuralUpscalePass;
 class NeuralMaterialMlpPass;
@@ -82,6 +85,8 @@ private:
     Scene mScene;
     Camera mCamera;
     NeuralWeightBank mWeights;
+    NeuralRuntimeManager mNeuralRuntime;
+    NeuralJobScheduler mNeuralScheduler;
     RenderGraph mGraph;
     ImGuiOverlay mUi;
     BenchmarkRunner mBenchmark;
@@ -90,6 +95,7 @@ private:
     // Direct pointers to default passes (owned by mGraph)
     ShadowMapPass* mShadowPass = nullptr;
     GBufferPbrPass* mGBufferPass = nullptr;
+    NeuralGiPass* mGiPass = nullptr;
     TranslucentPass* mTranslucentPass = nullptr;
     NeuralUpscalePass* mUpscalePass = nullptr;
     NeuralMaterialMlpPass* mMlpPass = nullptr;
@@ -102,6 +108,7 @@ private:
     VkSemaphore mImageAvailableSems[kMaxFramesInFlight]{};
     VkSemaphore mRenderFinishedSems[kMaxFramesInFlight]{};
     VkFence mInFlightFences[kMaxFramesInFlight]{};
+    VkFence mHostSyncFence = VK_NULL_HANDLE;
 
     RenderSettings mSettings;
     float mAppliedRenderScale = 0.5f;

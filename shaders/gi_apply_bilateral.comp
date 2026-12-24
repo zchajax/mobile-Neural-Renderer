@@ -1,0 +1,232 @@
+#version 450
+
+// Step 3 of NeuralFeaturePass (True 3D World-Space Bilateral Upsample + Exact Disocclusion Infill):
+// - For ~97% of pixels: reprojects and 3x3 3D-bilateral-filters the Async NPU output (zero extra MLP cost).
+// - For the ~1-3% newly disoccluded pixels behind fast-moving pillars/banners (or 4K sub-grid silhouettes
+//   where low-res taps fail 3D position/normal matching, wSum < 0.18): seamlessly evaluates the exact same
+//   Tri-Plane (96 KB) + Conv1x1 MLP (24 KB) on-demand -> 0.00002/255 identical to NPU, ZERO blocky edge halos!
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform GiParamsUBO {
+    mat4 invViewProj;
+    mat4 reprojViewProj;
+    vec4 sceneCenter;         // xyz = AABB center, w = giIntensity
+    vec4 sceneInvHalfExtent;  // xyz = 1 / AABB halfExtent, w = isAsyncMode
+    vec4 gridAndRenderSize;   // xy = giGridSize, zw = renderExtent
+} uGi;
+
+layout(set = 0, binding = 1) uniform sampler2D uDepth;
+layout(set = 0, binding = 2) uniform sampler2D uNormalRoughness;
+layout(set = 0, binding = 3) uniform sampler2D uAlbedo;
+
+layout(std430, set = 0, binding = 4) readonly buffer OutputTensorSSBO {
+    float uOutTensor[]; // NCHW [1, 3, giH, giW]
+};
+
+layout(rgba16f, set = 0, binding = 5) uniform image2D uSceneColor;
+layout(rgba16f, set = 0, binding = 6) uniform writeonly image2D uIndirectGi;
+
+layout(std430, set = 0, binding = 7) readonly buffer InputTensorSSBO {
+    float uInTensor[]; // NCHW [1, 24, giH, giW]: ch 0..2 = pTap, ch 3..5 = nTap
+};
+
+// Shared lockstep Tri-Plane + MLP weights for exact on-demand disocclusion/silhouette infill
+layout(std430, set = 0, binding = 8) readonly buffer GiWeightsSSBO {
+    float W[];
+};
+layout(set = 0, binding = 9) uniform sampler2D uTriXY;
+layout(set = 0, binding = 10) uniform sampler2D uTriXZ;
+layout(set = 0, binding = 11) uniform sampler2D uTriYZ;
+
+const float PI = 3.14159265359;
+const uint OFF_W1 = 0u;
+const uint OFF_B1 = 1152u;
+const uint OFF_W2 = 1200u;
+const uint OFF_B2 = 3504u;
+const uint OFF_W3 = 3552u;
+const uint OFF_B3 = 5856u;
+const uint OFF_W4 = 5904u;
+const uint OFF_B4 = 6048u;
+
+vec3 ReadOutRgb(ivec2 gp, int giW, int giH, int stride) {
+    ivec2 c = clamp(gp, ivec2(0), ivec2(giW - 1, giH - 1));
+    int idx = c.y * giW + c.x;
+    return vec3(
+        uOutTensor[0 * stride + idx],
+        uOutTensor[1 * stride + idx],
+        uOutTensor[2 * stride + idx]
+    );
+}
+
+void ReadTapGeom(ivec2 gp, int giW, int giH, int stride, out vec3 pTap, out vec3 nTap) {
+    ivec2 c = clamp(gp, ivec2(0), ivec2(giW - 1, giH - 1));
+    int idx = c.y * giW + c.x;
+    pTap = vec3(uInTensor[0 * stride + idx], uInTensor[1 * stride + idx], uInTensor[2 * stride + idx]);
+    nTap = vec3(uInTensor[3 * stride + idx], uInTensor[4 * stride + idx], uInTensor[5 * stride + idx]);
+}
+
+// Exact same 24 -> 48 -> 48 -> 48 -> 3 Tri-Plane + MLP as NPU (.onnx) for seamless disocclusion infill
+vec3 EvalExactGi(vec3 p, vec3 N) {
+    vec3 s1 = sin(PI * p);
+    vec3 c1 = cos(PI * p);
+    vec4 fXY = texture(uTriXY, p.xy * 0.5 + 0.5);
+    vec4 fXZ = texture(uTriXZ, p.xz * 0.5 + 0.5);
+    vec4 fYZ = texture(uTriYZ, p.yz * 0.5 + 0.5);
+
+    float x[24];
+    x[ 0] = p.x;   x[ 1] = p.y;   x[ 2] = p.z;
+    x[ 3] = N.x;   x[ 4] = N.y;   x[ 5] = N.z;
+    x[ 6] = s1.x;  x[ 7] = s1.y;  x[ 8] = s1.z;
+    x[ 9] = c1.x;  x[10] = c1.y;  x[11] = c1.z;
+    x[12] = fXY.x; x[13] = fXY.y; x[14] = fXY.z; x[15] = fXY.w;
+    x[16] = fXZ.x; x[17] = fXZ.y; x[18] = fXZ.z; x[19] = fXZ.w;
+    x[20] = fYZ.x; x[21] = fYZ.y; x[22] = fYZ.z; x[23] = fYZ.w;
+
+    float h1[48];
+    for (uint o = 0; o < 48; ++o) {
+        float acc = W[OFF_B1 + o];
+        uint row = OFF_W1 + o * 24u;
+        for (uint i = 0; i < 24; ++i) acc += W[row + i] * x[i];
+        h1[o] = max(acc, 0.0);
+    }
+
+    float h2[48];
+    for (uint o = 0; o < 48; ++o) {
+        float acc = W[OFF_B2 + o];
+        uint row = OFF_W2 + o * 48u;
+        for (uint i = 0; i < 48; ++i) acc += W[row + i] * h1[i];
+        h2[o] = max(acc + h1[o], 0.0);
+    }
+
+    float h3[48];
+    for (uint o = 0; o < 48; ++o) {
+        float acc = W[OFF_B3 + o];
+        uint row = OFF_W3 + o * 48u;
+        for (uint i = 0; i < 48; ++i) acc += W[row + i] * h2[i];
+        h3[o] = max(acc + h2[o], 0.0);
+    }
+
+    vec3 outRgb;
+    for (uint o = 0; o < 3; ++o) {
+        float acc = W[OFF_B4 + o];
+        uint row = OFF_W4 + o * 48u;
+        for (uint i = 0; i < 48; ++i) acc += W[row + i] * h3[i];
+        outRgb[o] = max(acc, 0.0);
+    }
+    return outRgb;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int rw = int(uGi.gridAndRenderSize.z + 0.5);
+    int rh = int(uGi.gridAndRenderSize.w + 0.5);
+    if (px.x >= rw || px.y >= rh) return;
+
+    vec4 directRgba = imageLoad(uSceneColor, px);
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(float(rw), float(rh));
+    float depth = texelFetch(uDepth, px, 0).r;
+    if (depth <= 1e-5) {
+        imageStore(uIndirectGi, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec4 nr = texelFetch(uNormalRoughness, px, 0);
+    vec3 N = normalize(nr.xyz + vec3(1e-6));
+    float roughness = clamp(nr.w, 0.05, 1.0);
+    vec4 albMet = texelFetch(uAlbedo, px, 0);
+    vec3 albedo = albMet.rgb;
+    float metallic = clamp(albMet.a, 0.0, 1.0);
+
+    // Exact WorldPos from jittered G-Buffer depth via inverse(viewProjJittered)
+    vec4 clipPos = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 worldH = uGi.invViewProj * clipPos;
+    vec3 worldPos = worldH.xyz / max(abs(worldH.w), 1e-5) * sign(worldH.w);
+    vec3 pCurr = clamp((worldPos - uGi.sceneCenter.xyz) * uGi.sceneInvHalfExtent.xyz, vec3(-1.0), vec3(1.0));
+    vec3 halfExtent = 1.0 / max(uGi.sceneInvHalfExtent.xyz, vec3(1e-4));
+
+    // Reproject WorldPos into the exact camera pose that produced this NPU output tensor
+    vec4 reprojClip = uGi.reprojViewProj * vec4(worldPos, 1.0);
+    bool inReprojBounds = false;
+    vec2 sampleUv = uv;
+    if (reprojClip.w > 1e-4) {
+        vec2 cand = (reprojClip.xy / reprojClip.w) * 0.5 + 0.5;
+        if (cand.x >= 0.0 && cand.x <= 1.0 && cand.y >= 0.0 && cand.y <= 1.0) {
+            sampleUv = cand;
+            inReprojBounds = true;
+        }
+    }
+
+    vec3 indirectIrradiance = vec3(0.0);
+
+    if (inReprojBounds) {
+        int giW = int(uGi.gridAndRenderSize.x + 0.5);
+        int giH = int(uGi.gridAndRenderSize.y + 0.5);
+        int stride = giW * giH;
+
+        vec2 gPos = sampleUv * vec2(float(giW), float(giH)) - 0.5;
+        ivec2 centerGp = ivec2(floor(gPos + 0.5));
+        vec2 frac = gPos - vec2(centerGp);
+
+        vec3 giSum = vec3(0.0);
+        float wSum = 0.0;
+        float maxGeomScore = 0.0;
+
+        // 3x3 True 3D World-Position + Coplanar + Surface-Normal Joint Bilateral Filter
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                ivec2 gp = centerGp + ivec2(dx, dy);
+                if (gp.x < 0 || gp.x >= giW || gp.y < 0 || gp.y >= giH) continue;
+
+                vec3 pTap, nTap;
+                ReadTapGeom(gp, giW, giH, stride, pTap, nTap);
+                float nLen = length(nTap);
+                if (nLen < 0.1) continue;
+                nTap /= nLen;
+
+                vec3 dWorld = (pCurr - pTap) * halfExtent;
+                float distSq = dot(dWorld, dWorld);
+                // Plane-distance weight (Lumen / SVGF standard): stays 1.0 along grazing walls,
+                // yet strictly rejects thin foreground banners hanging 0.15m+ in front of beams/walls!
+                float planeDist = abs(dot(dWorld, N));
+                float wPos = exp(-distSq * 6.0) * exp(-planeDist * planeDist * 160.0);
+                float nDot = max(dot(N, nTap), 0.0);
+                float wNorm = pow(nDot, 16.0);
+                float geomScore = wPos * wNorm;
+                maxGeomScore = max(maxGeomScore, geomScore);
+
+                vec2 dGrid = vec2(float(dx), float(dy)) - frac;
+                float wSpatial = exp(-dot(dGrid, dGrid) * 0.72);
+                float w = wSpatial * geomScore;
+
+                giSum += ReadOutRgb(gp, giW, giH, stride) * w;
+                wSum += w;
+            }
+        }
+
+        // Confidence check: if every 3x3 NPU tap was on a different 3D surface (disoccluded wall behind
+        // moving pillar/banner, or 4K sub-grid edge), seamlessly infill exact GI on-demand!
+        float trust = smoothstep(0.08, 0.30, maxGeomScore) * smoothstep(0.04, 0.20, wSum);
+        if (trust > 0.995) {
+            indirectIrradiance = giSum / wSum;
+        } else {
+            vec3 exactGi = EvalExactGi(pCurr, N);
+            vec3 npuGi = (wSum > 1e-5) ? (giSum / wSum) : exactGi;
+            indirectIrradiance = mix(exactGi, npuGi, trust);
+        }
+    } else {
+        // Screen-border newly revealed pixels during fast camera rotation -> exact infill!
+        indirectIrradiance = EvalExactGi(pCurr, N);
+    }
+
+    indirectIrradiance = max(indirectIrradiance, vec3(0.0)) * uGi.sceneCenter.w;
+    imageStore(uIndirectGi, px, vec4(indirectIrradiance, 1.0));
+
+    // Physically based diffuse bounce + metallic environment bounce cue
+    vec3 diffuseGi = indirectIrradiance * albedo * (1.0 - metallic);
+    vec3 metalSpecGi = indirectIrradiance * albedo * metallic * (0.30 + 0.55 * (1.0 - roughness));
+    vec3 finalHdr = directRgba.rgb + diffuseGi + metalSpecGi;
+
+    imageStore(uSceneColor, px, vec4(finalHdr, directRgba.a));
+}

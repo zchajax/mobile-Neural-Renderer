@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/Types.h"
+#include "neural/INeuralRuntime.h"
+#include "neural/NeuralBackend.h"
 #include "rhi/VulkanContext.h"
 #include <string>
 #include <vector>
@@ -30,6 +32,9 @@ struct UiTelemetry {
     std::string statusBanner;
     std::vector<PassTiming> passTimings;
     VirtualJoystickVisual joystick;
+    NeuralFeatureStats giStats;
+    bool giSceneSupported = false;
+    std::vector<RuntimeProbeEntry> runtimeProbes;
 };
 
 class ImGuiOverlay {

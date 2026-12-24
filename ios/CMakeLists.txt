@@ -43,5 +43,9 @@ add_custom_command(TARGET MobileNeuralRendererIOS POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_BINARY_DIR}/mnr_root/shaders_spv"
         "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/shaders"
-    COMMENT "Bundling compiled SPIR-V shaders into iOS app bundle"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/assets"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${MNR_ROOT}/assets"
+        "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/assets"
+    COMMENT "Bundling compiled SPIR-V shaders and neural assets into iOS app bundle"
 )

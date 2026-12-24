@@ -334,15 +334,61 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                     ImGui::EndTabItem();
                 }
 
-                // ---------------- TAB 2: NEURAL (Passes & Weights) ----------------
+                // ---------------- TAB 2: NEURAL (NPU GI, Upscale & Weights) ----------------
                 if (ImGui::BeginTabItem("Neural")) {
+                    // 1. NPU-Accelerated Neural Global Illumination (with GPU Fallback)
+                    if (ImGui::CollapsingHeader("Neural GI (NPU + GPU Fallback)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        const char* giModes[] = {"Off (Direct Light Only)", "Analytic Ambient (Baseline)", "Neural GI (Multi-Bounce)"};
+                        int gMode = static_cast<int>(settings.giMode);
+                        if (ImGui::Combo("GI Mode", &gMode, giModes, 3)) {
+                            settings.giMode = static_cast<GiMode>(gMode);
+                        }
+                        if (settings.giMode == GiMode::NeuralGi) {
+                            ImGui::SliderFloat("GI Intensity", &settings.giIntensity, 0.0f, 2.5f, "%.2f");
+                            const char* backendItems[] = {
+                                "Auto (NPU -> GPU Fallback)",
+                                "Force GPU Compute Fallback",
+                                "ONNX DirectML (PC NPU/GPU)",
+                                "ONNX CPU (PC Reference)",
+                                "Qualcomm QNN HTP (Android)",
+                                "MediaTek NeuroPilot (Android)",
+                                "Apple CoreML ANE (iOS)"
+                            };
+                            ImGui::Combo("GI Backend", &settings.giBackendPref, backendItems, 7);
+                            ImGui::Checkbox("Async Pipelined NPU", &settings.giAsyncPipelined);
+                            ImGui::SameLine();
+                            ImGui::Checkbox("A/B: Direct vs GI", &settings.giShowBaselineSplit);
+
+                            if (!t.giSceneSupported) {
+                                ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f),
+                                                   "Scene uses Studio IBL (switch to Cornell / Sponza for Neural GI)");
+                            } else {
+                                ImVec4 badgeCol = t.giStats.usingNpuPath
+                                                      ? ImVec4(0.35f, 0.95f, 0.55f, 1.0f)
+                                                      : ImVec4(0.45f, 0.80f, 1.00f, 1.0f);
+                                ImGui::TextColored(badgeCol, "Active: %s", NeuralBackendName(t.giStats.activeBackend));
+                                if (t.giStats.usingNpuPath) {
+                                    ImGui::Text("NPU Infer: %.2f ms (avg %.2f ms) | Grid %ux%u",
+                                                t.giStats.lastInferMs, t.giStats.avgInferMs,
+                                                t.giStats.gridWidth, t.giStats.gridHeight);
+                                } else {
+                                    ImGui::Text("GPU Fallback Grid %ux%u", t.giStats.gridWidth, t.giStats.gridHeight);
+                                }
+                                if (!t.giStats.fallbackReason.empty()) {
+                                    ImGui::TextDisabled("%s", t.giStats.fallbackReason.c_str());
+                                }
+                            }
+                        }
+                    }
+
+                    ImGui::Separator();
                     const char* neuralModes[] = {
                         "Off (Standard Pipeline)",
                         "Temporal Neural Upscale (NSS)",
-                        "Inline Material / GI MLP"
+                        "Inline Material / Post MLP"
                     };
                     int nMode = static_cast<int>(settings.neuralMode);
-                    if (ImGui::Combo("Neural Mode", &nMode, neuralModes, 3)) {
+                    if (ImGui::Combo("Upscale / Post", &nMode, neuralModes, 3)) {
                         settings.neuralMode = static_cast<NeuralMode>(nMode);
                     }
 
@@ -352,11 +398,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                     ImGui::SliderFloat("Temporal Blend", &settings.temporalBlend, 0.0f, 0.96f, "%.2f");
 
                     ImGui::Separator();
-                    const char* activeWeightSrc = (settings.neuralMode == NeuralMode::InlineMaterialMlp)
-                                                      ? weights.GetInlineMlpSource().c_str()
-                                                      : weights.GetUpscalerSource().c_str();
-                    ImGui::TextWrapped("Weights: %s", activeWeightSrc);
-                    if (ImGui::Button("Hot-Reload .mnrw Weights")) {
+                    if (ImGui::Button("Hot-Reload .onnx / .mnrw Models")) {
                         settings.requestWeightReload = true;
                     }
                     ImGui::EndTabItem();
@@ -411,10 +453,11 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         "G-Buffer: Roughness",
                         "G-Buffer: Motion Vectors",
                         "G-Buffer: Reversed-Z Depth",
-                        "Error Heatmap (|Resolved - Base|)"
+                        "Error Heatmap (|Resolved - Base|)",
+                        "Indirect GI Only (Neural GI)"
                     };
                     int dView = static_cast<int>(settings.debugView);
-                    if (ImGui::Combo("View Mode", &dView, debugViews, 9)) {
+                    if (ImGui::Combo("View Mode", &dView, debugViews, 10)) {
                         settings.debugView = static_cast<DebugViewMode>(dView);
                     }
                     if (settings.debugView == DebugViewMode::SplitCompare) {
@@ -436,13 +479,21 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         }
                     }
 
-                    if (ImGui::CollapsingHeader("Hardware & ML Capabilities")) {
+                    if (ImGui::CollapsingHeader("Hardware & NPU Capabilities")) {
                         const auto& caps = ctx.GetCaps();
                         ImGui::TextWrapped("%s [%s]", caps.deviceName.c_str(), caps.vendorName.c_str());
                         ImGui::Text("TBDR=%s | Subgroup=%u", caps.isMobileTileBased ? "YES" : "NO", caps.subgroupSize);
                         ImGui::Text("FP16=%d INT8=%d 16BitBuf=%d", caps.supportsFloat16, caps.supportsInt8, caps.supportsStorage16Bit);
                         ImGui::Text("CoopMat=%d CoopVec=%d ARM_Graph=%d",
                                     caps.supportsCooperativeMatrix, caps.supportsCooperativeVector, caps.supportsArmDataGraph);
+                        if (!t.runtimeProbes.empty()) {
+                            ImGui::Separator();
+                            ImGui::TextDisabled("NPU / Neural Runtimes:");
+                            for (const auto& rp : t.runtimeProbes) {
+                                ImGui::TextColored(rp.available ? ImVec4(0.35f, 0.92f, 0.55f, 1.0f) : ImVec4(0.65f, 0.65f, 0.68f, 1.0f),
+                                                   "  [%s] %s", rp.available ? "OK" : "--", rp.name.c_str());
+                            }
+                        }
                     }
 
                     ImGui::Separator();

@@ -39,8 +39,13 @@ set(MNR_CORE_SOURCES
     src/scene/Camera.cpp
     src/scene/Scene.cpp
     src/neural/NeuralWeightBank.cpp
+    src/neural/NeuralJobScheduler.cpp
+    src/neural/OnnxRuntimeBackend.cpp
+    src/neural/MobileNpuBackends.cpp
     src/passes/ShadowMapPass.cpp
     src/passes/GBufferPbrPass.cpp
+    src/passes/NeuralFeaturePass.cpp
+    src/passes/NeuralGiPass.cpp
     src/passes/TranslucentPass.cpp
     src/passes/NeuralUpscalePass.cpp
     src/passes/NeuralMaterialMlpPass.cpp
@@ -96,6 +101,21 @@ endif()
 
 if(MNR_PLATFORM_DESKTOP)
     target_link_libraries(mnr_core PUBLIC glfw)
+
+    # Auto-detect local ONNX Runtime (+ DirectML) C++ SDK in .tools/onnxruntime for Desktop NPU preview
+    set(MNR_ORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.tools/onnxruntime" CACHE PATH "Path to ONNX Runtime C++ SDK")
+    if(EXISTS "${MNR_ORT_DIR}/include/onnxruntime_cxx_api.h" AND EXISTS "${MNR_ORT_DIR}/lib/onnxruntime.lib")
+        message(STATUS "MNR: Enabling Desktop ONNX Runtime NPU preview from ${MNR_ORT_DIR}")
+        set(MNR_HAS_ONNXRUNTIME ON)
+        target_include_directories(mnr_core PUBLIC "${MNR_ORT_DIR}/include")
+        target_link_libraries(mnr_core PUBLIC "${MNR_ORT_DIR}/lib/onnxruntime.lib")
+        target_compile_definitions(mnr_core PUBLIC MNR_ENABLE_ONNXRUNTIME=1)
+        if(EXISTS "${MNR_ORT_DIR}/include/dml_provider_factory.h")
+            target_compile_definitions(mnr_core PUBLIC MNR_ENABLE_DIRECTML=1)
+        endif()
+    else()
+        message(STATUS "MNR: ONNX Runtime SDK not found in ${MNR_ORT_DIR}; Desktop uses Vulkan Compute Fallback")
+    endif()
 elseif(MNR_PLATFORM_ANDROID)
     find_library(ANDROID_LIB android REQUIRED)
     find_library(LOG_LIB log REQUIRED)
@@ -122,7 +142,7 @@ if(MNR_PLATFORM_DESKTOP)
         target_compile_options(MobileNeuralRenderer PRIVATE /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX)
     endif()
 
-    # Copy compiled shaders next to executable
+    # Copy compiled shaders, neural assets, and ONNX Runtime / DirectML DLLs next to executable
     if(MNR_COMPILE_SHADERS)
         add_custom_command(TARGET MobileNeuralRenderer POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MobileNeuralRenderer>/shaders"
@@ -130,6 +150,23 @@ if(MNR_PLATFORM_DESKTOP)
                 "${CMAKE_BINARY_DIR}/shaders_spv"
                 "$<TARGET_FILE_DIR:MobileNeuralRenderer>/shaders"
             COMMENT "Copying compiled SPIR-V shaders to output directory"
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+        add_custom_command(TARGET MobileNeuralRenderer POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MobileNeuralRenderer>/assets"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/assets"
+                "$<TARGET_FILE_DIR:MobileNeuralRenderer>/assets"
+            COMMENT "Copying neural model assets to output directory"
+        )
+    endif()
+    if(MNR_HAS_ONNXRUNTIME AND EXISTS "${MNR_ORT_DIR}/bin")
+        add_custom_command(TARGET MobileNeuralRenderer POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${MNR_ORT_DIR}/bin"
+                "$<TARGET_FILE_DIR:MobileNeuralRenderer>"
+            COMMENT "Copying ONNX Runtime & DirectML DLLs next to executable"
         )
     endif()
 elseif(MNR_PLATFORM_ANDROID)

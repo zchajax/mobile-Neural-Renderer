@@ -10,12 +10,13 @@ layout(set = 0, binding = 3) uniform sampler2D uNormalRoughness;
 layout(set = 0, binding = 4) uniform sampler2D uMotionVectors;
 layout(set = 0, binding = 5) uniform sampler2D uDepth;
 layout(set = 0, binding = 6) uniform sampler2D uBloom;
+layout(set = 0, binding = 7) uniform sampler2D uIndirectGi;
 
 // 64 bytes (half of 128B mobile Vulkan 1.1 push constant limit)
 layout(push_constant) uniform CompositePush {
-    vec4 params;          // x = debugViewMode, y = splitPosition, z = exposure, w = resolvedActive
+    vec4 params;          // x = debugViewMode, y = splitPos, z = exposure, w = resolvedActive
     vec4 jitterAndScreen; // xy = jitterUv, z = displayWidth, w = displayHeight
-    vec4 loupeParams;     // xy = loupeCenterUv, z = loupeZoom (<= 1.0 disabled), w = unused
+    vec4 loupeParams;     // xy = loupeCenterUv, z = loupeZoom (<= 1.0 disabled), w = splitGiMode (1=Direct vs NeuralGI)
     vec4 postParams;      // x = bloomIntensity (0 if off), y = tonemapMode (0=ACES,1=Neutral,2=Reinhard,3=None), z = vignetteStrength, w = postEnabled
 } uPC;
 
@@ -41,10 +42,10 @@ vec3 ReinhardTonemap(vec3 c) {
     return c / (vec3(1.0) + c);
 }
 
-vec3 ApplyPostAndSrgb(vec3 hdr, vec2 uv) {
+vec3 ApplyPostAndSrgb(vec3 hdr, vec2 uv, bool applyBloomAndVignette) {
     vec3 col = max(hdr, vec3(0.0));
     if (uPC.postParams.w > 0.5) {
-        if (uPC.postParams.x > 0.001) {
+        if (applyBloomAndVignette && uPC.postParams.x > 0.001) {
             col += texture(uBloom, uv).rgb * uPC.postParams.x;
         }
         col *= uPC.params.z; // exposure
@@ -54,7 +55,7 @@ vec3 ApplyPostAndSrgb(vec3 hdr, vec2 uv) {
         else if (tm == 2) col = ReinhardTonemap(col);
         else col = clamp(col, 0.0, 1.0);
 
-        if (uPC.postParams.z > 0.001) {
+        if (applyBloomAndVignette && uPC.postParams.z > 0.001) {
             vec2 d = (uv - 0.5) * 1.45;
             float vig = clamp(1.0 - dot(d, d) * uPC.postParams.z, 0.25, 1.0);
             col *= vig;
@@ -67,21 +68,31 @@ vec3 ApplyPostAndSrgb(vec3 hdr, vec2 uv) {
 
 vec3 EvalView(vec2 uv, int mode, float splitPos, bool resolvedActive) {
     vec2 lowUv = clamp(uv - uPC.jitterAndScreen.xy, vec2(0.0), vec2(1.0));
+    bool giSplit = uPC.loupeParams.w > 0.5;
+    vec3 resolvedHdr = resolvedActive ? texture(uResolvedColor, uv).rgb : texture(uBaselineColor, lowUv).rgb;
     vec3 baselineHdr = texture(uBaselineColor, lowUv).rgb;
-    vec3 resolvedHdr = resolvedActive ? texture(uResolvedColor, uv).rgb : baselineHdr;
+    if (giSplit) {
+        // Apples-to-apples GI A/B split: preserves NSS sharpness & translucent glass on BOTH sides!
+        vec4 albMet = texture(uAlbedo, lowUv);
+        float rough = clamp(texture(uNormalRoughness, lowUv).w, 0.05, 1.0);
+        vec3 giIrr = texture(uIndirectGi, lowUv).rgb;
+        vec3 giAdd = giIrr * albMet.rgb * (1.0 - albMet.a) +
+                     giIrr * albMet.rgb * albMet.a * (0.30 + 0.55 * (1.0 - rough));
+        baselineHdr = max(resolvedHdr - giAdd, vec3(0.0));
+    }
 
     if (mode == 0) {
-        return ApplyPostAndSrgb(resolvedHdr, uv);
+        return ApplyPostAndSrgb(resolvedHdr, uv, true);
     } else if (mode == 1) {
         vec3 chosen = (uv.x < splitPos) ? baselineHdr : resolvedHdr;
-        vec3 srgb = ApplyPostAndSrgb(chosen, uv);
+        vec3 srgb = ApplyPostAndSrgb(chosen, uv, true);
         float distPx = abs(uv.x - splitPos) * max(uPC.jitterAndScreen.z, 1.0);
         if (distPx < 1.25) {
             srgb = mix(srgb, vec3(0.85, 0.96, 1.0), 0.85);
         }
         return srgb;
     } else if (mode == 2) {
-        return ApplyPostAndSrgb(baselineHdr, uv);
+        return ApplyPostAndSrgb(texture(uBaselineColor, lowUv).rgb, uv, true);
     } else if (mode == 3) {
         return LinearToSrgb(texture(uAlbedo, lowUv).rgb);
     } else if (mode == 4) {
@@ -94,10 +105,13 @@ vec3 EvalView(vec2 uv, int mode, float splitPos, bool resolvedActive) {
     } else if (mode == 7) {
         return vec3(pow(clamp(texture(uDepth, lowUv).r, 0.0, 1.0), 0.35));
     } else if (mode == 8) {
-        vec3 diff = abs(ApplyPostAndSrgb(resolvedHdr, uv) - ApplyPostAndSrgb(baselineHdr, uv));
+        vec3 diff = abs(ApplyPostAndSrgb(resolvedHdr, uv, true) - ApplyPostAndSrgb(baselineHdr, uv, true));
         return HeatColor(length(diff) * 4.5);
+    } else if (mode == 9) {
+        // Pure Indirect GI irradiance buffer: NEVER add direct-lit scene Bloom or Vignette!
+        return ApplyPostAndSrgb(texture(uIndirectGi, lowUv).rgb, uv, false);
     }
-    return ApplyPostAndSrgb(resolvedHdr, uv);
+    return ApplyPostAndSrgb(resolvedHdr, uv, true);
 }
 
 void main() {
@@ -132,7 +146,7 @@ void main() {
 
             vec3 baseHdr = texture(uBaselineColor, srcLowUv).rgb;
             vec3 resHdr = resolvedActive ? texture(uResolvedColor, srcUv).rgb : baseHdr;
-            finalSrgb = ApplyPostAndSrgb((local.x < 0.5) ? baseHdr : resHdr, srcUv);
+            finalSrgb = ApplyPostAndSrgb((local.x < 0.5) ? baseHdr : resHdr, srcUv, true);
 
             if (abs(local.x - 0.5) * boxSize.x * screenSz.x < 1.25) {
                 finalSrgb = vec3(0.2, 0.95, 1.0);

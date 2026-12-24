@@ -281,10 +281,22 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
         fc.scene ? fc.scene->GetLightingProfile() : 0.0f,
         shadowsOn ? 1.0f : 0.0f,
         fc.settings ? fc.settings->shadowBias : 0.0025f);
+    float ambientScale = 1.0f;
+    if (fc.settings) {
+        if (fc.settings->giMode == GiMode::Off) {
+            ambientScale = 0.0f;
+        } else if (fc.settings->giMode == GiMode::NeuralGi && fc.scene) {
+            // Scenes with dedicated trained Neural GI models drop flat analytic ambient cleanly
+            const ScenePreset sp = fc.scene->GetPreset();
+            if (sp == ScenePreset::CornellBox_GI || sp == ScenePreset::SponzaAtrium_MultiLight) {
+                ambientScale = 0.0f;
+            }
+        }
+    }
     ubo.shadowTexelSize = glm::vec4(
         1.0f / static_cast<float>(std::max(targets.shadowExtent.width, 1u)),
         1.0f / static_cast<float>(std::max(targets.shadowExtent.height, 1u)),
-        0.035f, 0.0f);
+        0.035f, ambientScale);
     rhi::UpdateBuffer(*fc.ctx, mFrameUbos[fi], &ubo, sizeof(ubo));
 
     // Upload per-object transform & material SSBO

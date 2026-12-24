@@ -32,7 +32,14 @@ enum class DebugViewMode : int {
     Roughness = 5,
     MotionVectors = 6,
     Depth = 7,
-    ErrorHeatmap = 8       // |Neural - Baseline| amplified heatmap
+    ErrorHeatmap = 8,      // |Neural - Baseline| amplified heatmap
+    IndirectGiOnly = 9     // Isolated indirect GI irradiance (for Neural GI verification)
+};
+
+enum class GiMode : int {
+    Off = 0,               // Direct lighting only (no ambient / no GI)
+    AnalyticAmbient = 1,   // Traditional constant/hemisphere mobile ambient baseline
+    NeuralGi = 2           // NPU-accelerated Neural GI (with automatic Vulkan Compute GPU fallback)
 };
 
 enum class ScenePreset : int {
@@ -70,6 +77,13 @@ struct RenderSettings {
     float bloomIntensity = 0.35f;
     TonemapMode tonemapMode = TonemapMode::ACES;
     bool enableVignette = false;
+
+    // Neural GI (NPU-first with automatic Vulkan Compute fallback)
+    GiMode giMode = GiMode::NeuralGi;
+    float giIntensity = 1.0f;
+    int giBackendPref = 0;       // 0=Auto(NPU->GPU), 1=GPU Fallback, 2=ONNX DirectML, 3=ONNX CPU, 4=QNN, 5=MTK, 6=CoreML
+    bool giAsyncPipelined = true;// True: zero-bubble 3-slot GPU/NPU overlap; False: 0-frame Sync mode
+    bool giShowBaselineSplit = false; // When SplitCompare is active, compare Direct/Ambient vs Neural GI
 
     float renderScale = 0.5f;  // Internal render scale (0.5x = 540p -> 1080p)
     bool enableJitter = true;

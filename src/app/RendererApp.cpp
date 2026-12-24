@@ -4,6 +4,7 @@
 #include "passes/BloomPass.h"
 #include "passes/CompositePass.h"
 #include "passes/GBufferPbrPass.h"
+#include "passes/NeuralGiPass.h"
 #include "passes/NeuralMaterialMlpPass.h"
 #include "passes/NeuralUpscalePass.h"
 #include "passes/ShadowMapPass.h"
@@ -78,6 +79,10 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
                       mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
 
+    // Initialize pluggable NPU / ONNX / Fallback runtime manager & async worker thread
+    mNeuralRuntime.Initialize();
+    mNeuralScheduler.Initialize();
+
     // Initialize neural weights (.mnrw or analytic bootstrap)
     mWeights.Initialize(mCtx);
     if (!config.upscalerWeightsPath.empty()) {
@@ -90,6 +95,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     // Build UE RDG-inspired default research pipeline
     mShadowPass = mGraph.AddPass<ShadowMapPass>();
     mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
+    mGiPass = mGraph.AddPass<NeuralGiPass>();
     mTranslucentPass = mGraph.AddPass<TranslucentPass>();
     mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
     mMlpPass = mGraph.AddPass<NeuralMaterialMlpPass>();
@@ -146,10 +152,17 @@ void RendererApp::CreateSyncObjects() {
         MNR_VK_CHECK(vkCreateSemaphore(mCtx.GetDevice(), &sci, nullptr, &mRenderFinishedSems[i]));
         MNR_VK_CHECK(vkCreateFence(mCtx.GetDevice(), &fci, nullptr, &mInFlightFences[i]));
     }
+    VkFenceCreateInfo syncFci{};
+    syncFci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    MNR_VK_CHECK(vkCreateFence(mCtx.GetDevice(), &syncFci, nullptr, &mHostSyncFence));
 }
 
 void RendererApp::DestroySyncObjects() {
     VkDevice dev = mCtx.GetDevice();
+    if (mHostSyncFence) {
+        vkDestroyFence(dev, mHostSyncFence, nullptr);
+        mHostSyncFence = VK_NULL_HANDLE;
+    }
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (mImageAvailableSems[i]) vkDestroySemaphore(dev, mImageAvailableSems[i], nullptr);
         if (mRenderFinishedSems[i]) vkDestroySemaphore(dev, mRenderFinishedSems[i], nullptr);
@@ -170,9 +183,11 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
     mTargets.renderExtent = {rw, rh};
 
     VkImageUsageFlags colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageUsageFlags sceneColorUsage = colorUsage | VK_IMAGE_USAGE_STORAGE_BIT;
     VkImageUsageFlags storageUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-    mTargets.sceneColor = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_SceneColor");
+    mTargets.sceneColor = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, sceneColorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_SceneColor");
+    mTargets.indirectGi = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_IndirectGI");
     mTargets.albedo = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R8G8B8A8_UNORM, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_Albedo");
     mTargets.normalRoughness = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_NormalRoughness");
     mTargets.motionVectors = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_MotionVectors");
@@ -213,8 +228,8 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
     mCtx.ImmediateSubmit([&](VkCommandBuffer cmd) {
         VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 1.0f}};
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        GpuImage* imgs[5] = {&mTargets.neuralHistory[0], &mTargets.neuralHistory[1], &mTargets.neuralOutput,
-                             &mTargets.bloomPing, &mTargets.bloomPong};
+        GpuImage* imgs[6] = {&mTargets.neuralHistory[0], &mTargets.neuralHistory[1], &mTargets.neuralOutput,
+                             &mTargets.bloomPing, &mTargets.bloomPong, &mTargets.indirectGi};
         for (auto* im : imgs) {
             rhi::TransitionImage(cmd, *im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -233,6 +248,7 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
 
 void RendererApp::DestroyRenderTargets() {
     rhi::DestroyImage(mCtx, mTargets.sceneColor);
+    rhi::DestroyImage(mCtx, mTargets.indirectGi);
     rhi::DestroyImage(mCtx, mTargets.albedo);
     rhi::DestroyImage(mCtx, mTargets.normalRoughness);
     rhi::DestroyImage(mCtx, mTargets.motionVectors);
@@ -261,6 +277,7 @@ void RendererApp::HandlePendingResizeOrScaleChange() {
     if (!mPendingResize && !scaleChanged && !shadowChanged) return;
     if (mPendingExtent.width == 0 || mPendingExtent.height == 0) return;
 
+    mNeuralScheduler.FlushAll();
     mCtx.WaitIdle();
     mAppliedRenderScale = desiredScale;
 
@@ -301,6 +318,7 @@ void RendererApp::RenderFrame() {
     // Handle one-shot research triggers
     if (mSettings.requestSceneSwitch) {
         mSettings.requestSceneSwitch = false;
+        mNeuralScheduler.FlushAll();
         mCtx.WaitIdle();
         mScene.LoadPreset(mCtx, mSettings.scenePreset);
         ShadowMapPass::ComputeSceneLightMatrix(mScene, mTargets.lightDir, mTargets.lightViewProj);
@@ -318,9 +336,14 @@ void RendererApp::RenderFrame() {
 
     if (mSettings.requestWeightReload) {
         mSettings.requestWeightReload = false;
+        mNeuralScheduler.FlushAll();
         mCtx.WaitIdle();
         mWeights.Reload(mCtx);
-        mStatusBanner = "Reloaded .mnrw weights cleanly.";
+        if (mGiPass) {
+            mGiPass->ReloadRuntime(mCtx, &mNeuralRuntime, &mNeuralScheduler,
+                                   static_cast<NeuralBackendKind>(mSettings.giBackendPref));
+        }
+        mStatusBanner = "Reloaded .mnrw / .onnx neural models cleanly.";
     }
 
     if (mSettings.neuralMode != mLastNeuralMode || mSettings.enableTaa != mLastTaaEnabled) {
@@ -386,18 +409,17 @@ void RendererApp::RenderFrame() {
         tel.passTimings = mProfiler.GetTimings();
         tel.joystick = mJoystickVis;
         tel.joystick.showRestingPad = mIsMobileUi && (mSettings.cameraMode == CameraMode::UEFreeFly);
+        if (mGiPass) {
+            tel.giStats = mGiPass->GetFeatureStats();
+            tel.giSceneSupported = NeuralGiPass::SceneHasGiModel(mScene.GetPreset());
+        }
+        tel.runtimeProbes = mNeuralRuntime.GetProbeReport();
 
         mUi.BeginFrame(mTargets.displayExtent, dt);
         mUi.BuildResearchPanel(mCtx, mSettings, mWeights, tel);
     }
 
     VkCommandBuffer cmd = mCmdBuffers[fi];
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    MNR_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
-
-    mProfiler.BeginFrame(cmd, fi);
 
     FrameContext fc{};
     fc.ctx = &mCtx;
@@ -411,11 +433,37 @@ void RendererApp::RenderFrame() {
     fc.camera = &mCamera;
     fc.settings = &mSettings;
     fc.weights = &mWeights;
+    fc.neuralRuntime = &mNeuralRuntime;
+    fc.neuralScheduler = &mNeuralScheduler;
     if (!mCtx.IsHeadless()) {
         fc.swapchainImage = mSwapchain.GetImage(imageIndex);
         fc.swapchainImageView = mSwapchain.GetImageView(imageIndex);
         fc.drawUiFn = [this](VkCommandBuffer c) { mUi.EndFrameAndRender(c); };
     }
+
+    // Trigger pre-frame async NPU scheduling after vkWaitForFences(fi) & before recording cmd
+    mGraph.PreFrameAll(fc);
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    MNR_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+
+    mProfiler.BeginFrame(cmd, fi);
+
+    // Optional mid-frame host-sync split callback (ONLY invoked if a pass requests SyncZeroFrame NPU mode)
+    fc.flushAndRestartCmdFn = [this, cmd, bi]() {
+        MNR_VK_CHECK(vkEndCommandBuffer(cmd));
+        MNR_VK_CHECK(vkResetFences(mCtx.GetDevice(), 1, &mHostSyncFence));
+        VkSubmitInfo preSi{};
+        preSi.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        preSi.commandBufferCount = 1;
+        preSi.pCommandBuffers = &cmd;
+        MNR_VK_CHECK(vkQueueSubmit(mCtx.GetGraphicsQueue(), 1, &preSi, mHostSyncFence));
+        MNR_VK_CHECK(vkWaitForFences(mCtx.GetDevice(), 1, &mHostSyncFence, VK_TRUE, UINT64_MAX));
+        MNR_VK_CHECK(vkResetCommandBuffer(cmd, 0));
+        MNR_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+    };
 
     mGraph.ExecuteAll(fc, mProfiler);
 
@@ -527,9 +575,11 @@ bool RendererApp::SaveScreenshot(const std::string& pngPath) {
 
 void RendererApp::Shutdown() {
     if (!mInitialized) return;
+    mNeuralScheduler.Shutdown();
     mCtx.WaitIdle();
     mUi.Shutdown(mCtx);
     mGraph.DestroyAll(mCtx);
+    mNeuralRuntime.Shutdown();
     mWeights.Destroy(mCtx);
     mScene.Destroy(mCtx);
     DestroyRenderTargets();

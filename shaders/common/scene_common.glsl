@@ -13,7 +13,7 @@ struct FrameUniforms {
     vec4 jitterParams;       // xy = jitterUv, zw = jitterPixels
     vec4 sunDirIntensity;    // xyz = light dir (toward light), w = intensity
     vec4 mipAndSceneParams;  // x = textureMipBias, y = lightingProfile, z = shadowEnabled, w = shadowBias
-    vec4 shadowTexelSize;    // xy = 1 / shadowExtent, z = normalBias, w = unused
+    vec4 shadowTexelSize;    // xy = 1 / shadowExtent, z = normalBias, w = ambientScale (0 when DirectOnly or NeuralGI active)
 };
 
 // ACES Filmic Tonemapping (Narkowicz approximation, matches UE look)

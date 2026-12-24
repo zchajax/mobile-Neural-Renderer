@@ -1,0 +1,94 @@
+#version 450
+
+// Step 1 of NeuralFeaturePass (GPU Pack with Hardware-Bilinear Tri-Plane Encoding):
+// Reconstructs WorldPos from Reversed-Z Depth + invViewProj, samples 3 tiny 64x64 RGBA16F
+// Tri-Plane feature textures (96 KB total, cached in mobile GPU texture units!), and packs
+// 24 NPU-friendly channels into NCHW [1, 24, giH, giW].
+// Keeping Tri-Plane lookup on GPU guarantees the NPU graph stays 100% pure Conv1x1 + ReLU + Add!
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform GiParamsUBO {
+    mat4 invViewProj;
+    mat4 reprojViewProj;
+    vec4 sceneCenter;         // xyz = AABB center, w = giIntensity
+    vec4 sceneInvHalfExtent;  // xyz = 1 / AABB halfExtent, w = isAsyncMode
+    vec4 gridAndRenderSize;   // xy = giGridSize, zw = renderExtent
+} uGi;
+
+layout(set = 0, binding = 1) uniform sampler2D uDepth;
+layout(set = 0, binding = 2) uniform sampler2D uNormalRoughness;
+
+layout(std430, set = 0, binding = 3) writeonly buffer InputTensorSSBO {
+    float uInTensor[]; // NCHW: index = (c * giH + y) * giW + x
+};
+
+// Local spatial feature Tri-Planes (64x64 RGBA16F each, hardware bilinear CLAMP_TO_EDGE)
+layout(set = 0, binding = 4) uniform sampler2D uTriXY;
+layout(set = 0, binding = 5) uniform sampler2D uTriXZ;
+layout(set = 0, binding = 6) uniform sampler2D uTriYZ;
+
+const float PI = 3.14159265359;
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint giW = uint(uGi.gridAndRenderSize.x + 0.5);
+    uint giH = uint(uGi.gridAndRenderSize.y + 0.5);
+    if (gx >= giW || gy >= giH) return;
+
+    uint stride = giW * giH;
+    uint pixIdx = gy * giW + gx;
+
+    vec2 uv = (vec2(gx, gy) + 0.5) / vec2(float(giW), float(giH));
+    float depth = texture(uDepth, uv).r;
+
+    if (depth <= 1e-5) {
+        for (uint c = 0; c < 24; ++c) {
+            uInTensor[c * stride + pixIdx] = 0.0;
+        }
+        return;
+    }
+
+    vec4 clipPos = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 worldH = uGi.invViewProj * clipPos;
+    vec3 worldPos = worldH.xyz / max(abs(worldH.w), 1e-5) * sign(worldH.w);
+
+    vec3 p = clamp((worldPos - uGi.sceneCenter.xyz) * uGi.sceneInvHalfExtent.xyz, vec3(-1.0), vec3(1.0));
+    vec3 nRaw = texture(uNormalRoughness, uv).xyz;
+    float nLen = length(nRaw);
+    vec3 N = (nLen > 1e-4) ? (nRaw / nLen) : vec3(0.0, 1.0, 0.0);
+
+    vec3 s1 = sin(PI * p);
+    vec3 c1 = cos(PI * p);
+
+    // Exact texel-center match with PyTorch grid_sample(align_corners=False, padding_mode='border')
+    vec4 fXY = texture(uTriXY, p.xy * 0.5 + 0.5);
+    vec4 fXZ = texture(uTriXZ, p.xz * 0.5 + 0.5);
+    vec4 fYZ = texture(uTriYZ, p.yz * 0.5 + 0.5);
+
+    uInTensor[ 0 * stride + pixIdx] = p.x;
+    uInTensor[ 1 * stride + pixIdx] = p.y;
+    uInTensor[ 2 * stride + pixIdx] = p.z;
+    uInTensor[ 3 * stride + pixIdx] = N.x;
+    uInTensor[ 4 * stride + pixIdx] = N.y;
+    uInTensor[ 5 * stride + pixIdx] = N.z;
+    uInTensor[ 6 * stride + pixIdx] = s1.x;
+    uInTensor[ 7 * stride + pixIdx] = s1.y;
+    uInTensor[ 8 * stride + pixIdx] = s1.z;
+    uInTensor[ 9 * stride + pixIdx] = c1.x;
+    uInTensor[10 * stride + pixIdx] = c1.y;
+    uInTensor[11 * stride + pixIdx] = c1.z;
+    uInTensor[12 * stride + pixIdx] = fXY.x;
+    uInTensor[13 * stride + pixIdx] = fXY.y;
+    uInTensor[14 * stride + pixIdx] = fXY.z;
+    uInTensor[15 * stride + pixIdx] = fXY.w;
+    uInTensor[16 * stride + pixIdx] = fXZ.x;
+    uInTensor[17 * stride + pixIdx] = fXZ.y;
+    uInTensor[18 * stride + pixIdx] = fXZ.z;
+    uInTensor[19 * stride + pixIdx] = fXZ.w;
+    uInTensor[20 * stride + pixIdx] = fYZ.x;
+    uInTensor[21 * stride + pixIdx] = fYZ.y;
+    uInTensor[22 * stride + pixIdx] = fYZ.z;
+    uInTensor[23 * stride + pixIdx] = fYZ.w;
+}

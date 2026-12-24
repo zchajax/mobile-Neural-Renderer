@@ -27,8 +27,12 @@ void PrintHelp() {
         "  --scale <0.25..1.0>     Internal render scale (default 0.5)\n"
         "  --gltf <path>           Load custom glTF 2.0 / .glb scene\n"
         "  --scene <nss|cornell|sponza|materials>  Select built-in benchmark scene\n"
+        "  --gi <off|ambient|neural>               Select GI mode (default neural)\n"
+        "  --gi-backend <auto|gpu|dml|cpu>         Select Neural GI runtime backend\n"
+        "  --gi-sync                               Force 0-frame synchronous NPU mode\n"
+        "  --gi-split                              A/B split compares Direct vs Neural GI\n"
         "  --mode <off|upscale|mlp>Neural pass mode (default upscale)\n"
-        "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error>\n"
+        "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error|gi>\n"
         "  --weights-upscaler <f>  Load .mnrw upscaler weights\n"
         "  --weights-mlp <f>       Load .mnrw inline MLP weights\n"
         "  --headless              Run offscreen without a window\n"
@@ -36,6 +40,7 @@ void PrintHelp() {
         "  --benchmark <dir>       Run deterministic benchmark & save CSV/JSON\n"
         "  --dump-dataset <dir>    Dump G-Buffer + Neural dataset on final frame\n"
         "  --screenshot <png>      Save PNG screenshot on final frame\n"
+        "  --cam <tx,ty,tz,d,y,p>  Override initial camera target, distance, yaw, pitch\n"
         "  --no-vsync              Disable VSync for uncapped FPS measurement");
 }
 
@@ -54,6 +59,9 @@ int main(int argc, char** argv) {
     std::string benchmarkDir;
     std::string dumpDatasetDir;
     std::string screenshotPath;
+    bool hasCustomCam = false;
+    glm::vec3 camTarget{0.0f};
+    float camDist = 6.0f, camYaw = 0.0f, camPitch = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -80,11 +88,41 @@ int main(int argc, char** argv) {
         else if (a == "--no-translucency") cfg.initialSettings.enableTranslucency = false;
         else if (a == "--no-bloom") cfg.initialSettings.enableBloom = false;
         else if (a == "--taa") cfg.initialSettings.enableTaa = true;
+        else if (a == "--gi") {
+            std::string g = nextArg();
+            if (g == "off") cfg.initialSettings.giMode = mnr::GiMode::Off;
+            else if (g == "ambient") cfg.initialSettings.giMode = mnr::GiMode::AnalyticAmbient;
+            else if (g == "neural") cfg.initialSettings.giMode = mnr::GiMode::NeuralGi;
+        } else if (a == "--gi-backend") {
+            std::string b = nextArg();
+            if (b == "auto") cfg.initialSettings.giBackendPref = 0;
+            else if (b == "gpu") cfg.initialSettings.giBackendPref = 1;
+            else if (b == "dml") cfg.initialSettings.giBackendPref = 2;
+            else if (b == "cpu") cfg.initialSettings.giBackendPref = 3;
+        } else if (a == "--gi-sync") {
+            cfg.initialSettings.giAsyncPipelined = false;
+        } else if (a == "--gi-split") {
+            cfg.initialSettings.giShowBaselineSplit = true;
+            cfg.initialSettings.debugView = mnr::DebugViewMode::SplitCompare;
+        }
         else if (a == "--no-vsync") cfg.vsync = false;
         else if (a == "--frames") maxFrames = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
         else if (a == "--benchmark") benchmarkDir = nextArg();
         else if (a == "--dump-dataset") dumpDatasetDir = nextArg();
         else if (a == "--screenshot") screenshotPath = nextArg();
+        else if (a == "--cam") {
+            // Optional research viewpoint override: tx,ty,tz,dist,yawDeg,pitchDeg
+            std::string s = nextArg();
+            float vals[6] = {0, 0, 0, 6, 0, 0};
+            if (std::sscanf(s.c_str(), "%f,%f,%f,%f,%f,%f",
+                            &vals[0], &vals[1], &vals[2], &vals[3], &vals[4], &vals[5]) == 6) {
+                hasCustomCam = true;
+                camTarget = {vals[0], vals[1], vals[2]};
+                camDist = vals[3];
+                camYaw = vals[4];
+                camPitch = vals[5];
+            }
+        }
         else if (a == "--mode") {
             std::string m = nextArg();
             if (m == "off") cfg.initialSettings.neuralMode = mnr::NeuralMode::Off;
@@ -101,6 +139,7 @@ int main(int argc, char** argv) {
             else if (v == "motion") cfg.initialSettings.debugView = mnr::DebugViewMode::MotionVectors;
             else if (v == "depth") cfg.initialSettings.debugView = mnr::DebugViewMode::Depth;
             else if (v == "error") cfg.initialSettings.debugView = mnr::DebugViewMode::ErrorHeatmap;
+            else if (v == "gi") cfg.initialSettings.debugView = mnr::DebugViewMode::IndirectGiOnly;
         }
     }
 
@@ -266,6 +305,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     input.app = &app;
+    if (hasCustomCam) {
+        app.GetCamera().SetTarget(camTarget, camDist, camYaw, camPitch);
+    }
 
     if (!benchmarkDir.empty()) {
         app.StartBenchmark(maxFrames > 0 ? maxFrames : 120, benchmarkDir);

@@ -203,6 +203,8 @@ void main() {
         ambient = (1.0 - F) * (1.0 - metallic) * diffuseEnv * albedo + F * specEnv;
     }
 
+    // Decouple direct vs indirect ambient so NeuralGiPass can inject true multi-bounce GI cleanly
+    ambient *= uFrame.shadowTexelSize.w;
     vec3 color = ambient + Lo + albedo * emissive;
 
     // Exact unjittered screen-space motion vector (prevUV - currUV)
