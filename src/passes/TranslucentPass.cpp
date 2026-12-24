@@ -202,6 +202,9 @@ void TranslucentPass::Execute(FrameContext& fc) {
     ubo.lightViewProj = targets.lightViewProj;
     ubo.cameraPosTime = glm::vec4(camPos, fc.scene->GetElapsedTime());
     ubo.sunDirIntensity = glm::vec4(targets.lightDir, 1.0f);
+    ubo.sunColorAndHour = glm::vec4(targets.sunRadiance, targets.effectiveTodHour);
+    ubo.skyColorAndFactor = glm::vec4(targets.skyRadiance,
+                                      (fc.settings && fc.settings->enableTod) ? 1.0f : 0.0f);
     rhi::UpdateBuffer(*fc.ctx, mFrameUbos[fi], &ubo, sizeof(ubo));
 
     auto* dst = static_cast<ObjectGpuData*>(mObjSsbos[fi].mapped);

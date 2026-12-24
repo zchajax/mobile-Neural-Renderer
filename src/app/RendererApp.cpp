@@ -73,7 +73,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
         mScene.LoadPreset(mCtx, mSettings.scenePreset);
     }
 
-    ShadowMapPass::ComputeSceneLightMatrix(mScene, mTargets.lightDir, mTargets.lightViewProj);
+    ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
 
     mCamera.SetAspect(static_cast<float>(displayExtent.width) / static_cast<float>(displayExtent.height));
     mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
@@ -321,7 +321,7 @@ void RendererApp::RenderFrame() {
         mNeuralScheduler.FlushAll();
         mCtx.WaitIdle();
         mScene.LoadPreset(mCtx, mSettings.scenePreset);
-        ShadowMapPass::ComputeSceneLightMatrix(mScene, mTargets.lightDir, mTargets.lightViewProj);
+        ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
         mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
         mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
                           mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
@@ -375,6 +375,16 @@ void RendererApp::RenderFrame() {
         }
         mScene.Update(dt, mSettings.animateScene);
     }
+
+    // Advance Time-Of-Day clock smoothly when Auto Time is active, then update sun/sky/shadow matrix
+    if (mSettings.enableTod && mSettings.todAutoAdvance) {
+        mSettings.todHour += mSettings.todSpeed * dt;
+        if (mSettings.todHour > 20.0f) {
+            mSettings.todHour = 5.0f + std::fmod(mSettings.todHour - 5.0f, 15.0f);
+        }
+    }
+    mSettings.todHour = std::clamp(mSettings.todHour, 5.0f, 20.0f);
+    ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
 
     bool useJitter = mSettings.enableJitter &&
                      (mSettings.neuralMode == NeuralMode::TemporalUpscale || mSettings.enableTaa);

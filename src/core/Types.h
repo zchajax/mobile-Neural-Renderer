@@ -78,6 +78,12 @@ struct RenderSettings {
     TonemapMode tonemapMode = TonemapMode::ACES;
     bool enableVignette = false;
 
+    // Time-Of-Day (TOD) Dynamic Sun, Shadows, Sky & Relightable Neural GI
+    bool enableTod = false;      // Toggle dynamic TOD lighting (sun arc + shadow sweep + sky + Neural GI)
+    bool todAutoAdvance = false; // Automatically cycle time of day smoothly
+    float todHour = 10.2f;       // Local solar hour [5.0..20.0] (6:00 sunrise, 12:00 noon, 18:00 sunset, 19:30 night)
+    float todSpeed = 0.65f;      // Auto-advance speed in hours per second
+
     // Neural GI (NPU-first with automatic Vulkan Compute fallback)
     GiMode giMode = GiMode::NeuralGi;
     float giIntensity = 1.0f;

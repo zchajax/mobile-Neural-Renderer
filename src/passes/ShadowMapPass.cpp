@@ -1,56 +1,83 @@
 #include "passes/ShadowMapPass.h"
 #include "rhi/VulkanPipeline.h"
 #include "scene/Scene.h"
+#include "scene/TodLighting.h"
 
 #include <algorithm>
 
 namespace mnr {
 
-void ShadowMapPass::ComputeSceneLightMatrix(const Scene& scene, glm::vec3& outLightDir, glm::mat4& outLightVP) {
+void ShadowMapPass::UpdateSceneLighting(const Scene& scene, const RenderSettings& settings, RenderTargets& targets) {
     glm::vec3 target(0.0f, 1.5f, 0.0f);
     float halfExtent = 8.5f;
     float zNear = 0.5f;
     float zFar = 28.0f;
+    float camBackDist = 13.5f;
 
-    switch (scene.GetPreset()) {
+    const ScenePreset preset = scene.GetPreset();
+    const bool useTod = settings.enableTod && (preset != ScenePreset::CornellBox_GI);
+    const float effectiveHour = useTod ? settings.todHour : 10.2f;
+    const TodLightingState tod = ComputeTodLighting(effectiveHour);
+
+    switch (preset) {
         case ScenePreset::CornellBox_GI:
-            // Slight angle from ceiling area light so tall/short blocks & spheres cast clean interior shadows
-            outLightDir = glm::normalize(glm::vec3(0.18f, 0.96f, 0.22f));
+            // Indoor ceiling area light (closed box unaffected by outdoor sun)
+            targets.lightDir = glm::normalize(glm::vec3(0.18f, 0.96f, 0.22f));
+            targets.sunRadiance = glm::vec3(2.9f, 2.75f, 2.45f);
+            targets.skyRadiance = glm::vec3(0.035f, 0.045f, 0.065f);
+            targets.skyClearColor = glm::vec3(0.045f, 0.060f, 0.095f);
+            targets.effectiveTodHour = 12.0f;
             target = {0.0f, 1.8f, 0.0f};
             halfExtent = 4.6f;
             zNear = 0.5f;
             zFar = 16.0f;
+            camBackDist = 7.7f;
             break;
         case ScenePreset::SponzaAtrium_MultiLight:
-            // Dramatic diagonal Mediterranean sunlight cutting across two-story colonnade courtyard
-            outLightDir = glm::normalize(glm::vec3(0.32f, 0.88f, 0.36f));
-            target = {0.5f, 2.5f, 0.0f};
-            halfExtent = 12.0f;
+            // Unified physical TOD sun/sky curve (default static hour = 10.2 matches classic sunlit atrium!)
+            targets.lightDir = tod.sunDir;
+            targets.sunRadiance = tod.sunRadiance;
+            targets.skyRadiance = tod.skyRadiance;
+            targets.skyClearColor = tod.skyClearColor;
+            targets.effectiveTodHour = tod.hour;
+            target = {0.0f, 3.2f, 0.0f};
+            halfExtent = 12.2f;
             zNear = 1.0f;
-            zFar = 34.0f;
+            zFar = 38.0f;
+            camBackDist = 18.0f;
             break;
         case ScenePreset::MaterialGallery_NTC:
-            outLightDir = glm::normalize(glm::vec3(0.45f, 0.82f, 0.42f));
+            targets.lightDir = useTod ? tod.sunDir : glm::normalize(glm::vec3(0.45f, 0.82f, 0.42f));
+            targets.sunRadiance = useTod ? tod.sunRadiance : glm::vec3(2.8f, 2.65f, 2.45f);
+            targets.skyRadiance = useTod ? tod.skyRadiance : glm::vec3(0.28f, 0.42f, 0.68f);
+            targets.skyClearColor = useTod ? tod.skyClearColor : glm::vec3(0.055f, 0.085f, 0.145f);
+            targets.effectiveTodHour = tod.hour;
             target = {0.0f, 2.2f, -0.5f};
             halfExtent = 9.5f;
             zNear = 0.5f;
             zFar = 28.0f;
+            camBackDist = 13.5f;
             break;
         case ScenePreset::SubPixelStress_NSS:
         default:
-            outLightDir = glm::normalize(glm::vec3(0.48f, 0.82f, 0.42f));
+            targets.lightDir = useTod ? tod.sunDir : glm::normalize(glm::vec3(0.48f, 0.82f, 0.42f));
+            targets.sunRadiance = useTod ? tod.sunRadiance : glm::vec3(2.8f, 2.65f, 2.45f);
+            targets.skyRadiance = useTod ? tod.skyRadiance : glm::vec3(0.28f, 0.42f, 0.68f);
+            targets.skyClearColor = useTod ? tod.skyClearColor : glm::vec3(0.055f, 0.085f, 0.145f);
+            targets.effectiveTodHour = tod.hour;
             target = {0.0f, 1.4f, -0.8f};
             halfExtent = 9.0f;
             zNear = 0.5f;
             zFar = 28.0f;
+            camBackDist = 13.5f;
             break;
     }
 
-    glm::vec3 lightPos = target + outLightDir * (zFar * 0.48f);
+    glm::vec3 lightPos = target + targets.lightDir * camBackDist;
     glm::mat4 view = glm::lookAt(lightPos, target, glm::vec3(0.0f, 1.0f, 0.0f));
     glm::mat4 proj = glm::orthoRH_ZO(-halfExtent, halfExtent, -halfExtent, halfExtent, zNear, zFar);
     proj[1][1] *= -1.0f; // Vulkan Y-down clip space
-    outLightVP = proj * view;
+    targets.lightViewProj = proj * view;
 }
 
 void ShadowMapPass::CreateRenderPass(VulkanContext& ctx, const RenderTargets& targets) {
@@ -209,7 +236,9 @@ void ShadowMapPass::Execute(FrameContext& fc) {
     auto& targets = *fc.targets;
     const uint32_t fi = fc.frameIndex % kMaxFramesInFlight;
 
-    ComputeSceneLightMatrix(*fc.scene, targets.lightDir, targets.lightViewProj);
+    if (fc.settings) {
+        UpdateSceneLighting(*fc.scene, *fc.settings, targets);
+    }
 
     ShadowUboGpu ubo{targets.lightViewProj};
     rhi::UpdateBuffer(*fc.ctx, mUbos[fi], &ubo, sizeof(ubo));

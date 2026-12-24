@@ -297,6 +297,9 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
         1.0f / static_cast<float>(std::max(targets.shadowExtent.width, 1u)),
         1.0f / static_cast<float>(std::max(targets.shadowExtent.height, 1u)),
         0.035f, ambientScale);
+    ubo.sunColorAndHour = glm::vec4(targets.sunRadiance, targets.effectiveTodHour);
+    ubo.skyColorAndFactor = glm::vec4(targets.skyRadiance,
+                                      (fc.settings && fc.settings->enableTod) ? 1.0f : 0.0f);
     rhi::UpdateBuffer(*fc.ctx, mFrameUbos[fi], &ubo, sizeof(ubo));
 
     // Upload per-object transform & material SSBO
@@ -313,7 +316,7 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
     vmaFlushAllocation(fc.ctx->GetAllocator(), mObjectSsbos[fi].allocation, 0, sizeof(ObjectGpuData) * objCount);
 
     VkClearValue clears[5]{};
-    clears[0].color = {{0.055f, 0.085f, 0.145f, 1.0f}};
+    clears[0].color = {{targets.skyClearColor.r, targets.skyClearColor.g, targets.skyClearColor.b, 1.0f}};
     clears[1].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
     clears[2].color = {{0.0f, 1.0f, 0.0f, 1.0f}};
     clears[3].color = {{0.0f, 0.0f, 0.0f, 0.0f}};

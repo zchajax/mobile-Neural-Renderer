@@ -157,31 +157,43 @@ void main() {
 
         ambient = vec3(0.06, 0.06, 0.065) * albedo;
     } else if (lightingProfile == 2) {
-        // Sponza Atrium lighting profile: sunlit nave with crisp cast column shadows + corridor lanterns
+        // Sponza Atrium lighting profile: physical TOD sunlit nave + all 4 corridor lanterns
         vec3 sunDir = normalize(uFrame.sunDirIntensity.xyz);
-        float shadow = SampleShadowPCF(inWorldPos, N, sunDir);
-        Lo += EvalPbrLight(N, V, sunDir, vec3(3.2, 2.88, 2.38), albedo, roughness, metallic) * shadow;
+        vec3 sunRad = uFrame.sunColorAndHour.rgb;
+        if (dot(sunRad, sunRad) > 1e-5) {
+            float shadow = SampleShadowPCF(inWorldPos, N, sunDir);
+            Lo += EvalPbrLight(N, V, sunDir, sunRad, albedo, roughness, metallic) * shadow;
+        }
 
-        vec3 lanterns[2] = {vec3(-4.0, 1.7, -2.4), vec3(1.6, 1.7, 2.4)};
-        for (int i = 0; i < 2; ++i) {
+        // All 4 corridor pedestal lanterns (localized cozy pools so sunlight dominates day & lanterns shine at night!)
+        vec3 lanterns[4] = {
+            vec3(-4.0, 1.7, -2.4),
+            vec3(-1.2, 1.7,  2.4),
+            vec3( 1.6, 1.7, -2.4),
+            vec3( 4.4, 1.7,  2.4)
+        };
+        for (int i = 0; i < 4; ++i) {
             vec3 toL = lanterns[i] - inWorldPos;
             float dL = length(toL);
-            Lo += EvalPbrLight(N, V, toL / max(dL, 1e-3), vec3(1.6, 0.95, 0.45) * (12.0 / (dL * dL + 1.2)), albedo, roughness, metallic);
+            Lo += EvalPbrLight(N, V, toL / max(dL, 1e-3), vec3(1.35, 0.72, 0.28) * (2.6 / (dL * dL + 0.8)), albedo, roughness, metallic);
         }
         vec3 orbPos = vec3(2.6 * cos(t * 0.9), 1.75 + 0.22 * sin(t * 1.8), 2.6 * sin(t * 0.9));
         vec3 toO = orbPos - inWorldPos;
         float dO = length(toO);
-        Lo += EvalPbrLight(N, V, toO / max(dO, 1e-3), vec3(0.45, 0.85, 1.45) * (9.0 / (dO * dO + 1.0)), albedo, roughness, metallic);
+        Lo += EvalPbrLight(N, V, toO / max(dO, 1e-3), vec3(0.35, 0.75, 1.35) * (2.8 / (dO * dO + 1.0)), albedo, roughness, metallic);
 
         float atriumMask = smoothstep(4.6, 2.4, abs(inWorldPos.z));
-        vec3 skyCol = vec3(0.28, 0.42, 0.66) * mix(0.45, 1.0, atriumMask);
-        vec3 groundCol = vec3(0.16, 0.12, 0.09);
+        vec3 skyCol = uFrame.skyColorAndFactor.rgb * 1.35 * mix(0.42, 1.0, atriumMask);
+        vec3 groundCol = (vec3(0.06, 0.045, 0.035) + sunRad * 0.042);
         ambient = mix(groundCol, skyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - metallic * 0.7);
     } else {
-        // Default Studio / NSS / Material Gallery PBR lighting + directional shadow map
+        // Default Studio / NSS / Material Gallery PBR lighting + directional shadow map (TOD-aware!)
         vec3 sunDir = normalize(uFrame.sunDirIntensity.xyz);
-        float shadow = SampleShadowPCF(inWorldPos, N, sunDir);
-        Lo = EvalPbrLight(N, V, sunDir, vec3(2.8, 2.65, 2.45) * uFrame.sunDirIntensity.w, albedo, roughness, metallic) * shadow;
+        vec3 sunRad = uFrame.sunColorAndHour.rgb * uFrame.sunDirIntensity.w;
+        if (dot(sunRad, sunRad) > 1e-5) {
+            float shadow = SampleShadowPCF(inWorldPos, N, sunDir);
+            Lo = EvalPbrLight(N, V, sunDir, sunRad, albedo, roughness, metallic) * shadow;
+        }
 
         vec3 pLight1 = vec3(3.2 * cos(t * 0.7), 3.4, 2.5 * sin(t * 0.7));
         vec3 toL1 = pLight1 - inWorldPos;
@@ -194,8 +206,8 @@ void main() {
         Lo += EvalPbrLight(N, V, toL2 / max(dist2, 1e-3), vec3(0.45, 0.75, 1.35) * (10.0 / (dist2 * dist2 + 1.0)), albedo, roughness, metallic);
 
         vec3 R = reflect(-V, N);
-        vec3 skyCol = vec3(0.28, 0.42, 0.68);
-        vec3 groundCol = vec3(0.14, 0.12, 0.11);
+        vec3 skyCol = uFrame.skyColorAndFactor.rgb;
+        vec3 groundCol = vec3(0.05, 0.045, 0.045) + sunRad * 0.032;
         vec3 diffuseEnv = mix(groundCol, skyCol, N.y * 0.5 + 0.5);
         vec3 specEnv = mix(groundCol, skyCol * 1.4, R.y * 0.5 + 0.5) * (1.0 - roughness * 0.75);
         vec3 F0 = mix(vec3(0.04), albedo, metallic);

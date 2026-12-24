@@ -48,13 +48,16 @@ void main() {
     float fresnel = 0.04 + 0.96 * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
 
     vec3 R = reflect(-V, N);
-    vec3 envRefl = mix(vec3(0.14, 0.16, 0.20), vec3(0.65, 0.80, 1.05), R.y * 0.5 + 0.5) * (1.0 - roughness * 0.65);
-    vec3 specSun = vec3(2.8, 2.7, 2.5) * D * 0.22 * (0.20 + 0.80 * NdotL);
+    vec3 skyTint = max(uFrame.skyColorAndFactor.rgb * 2.2, vec3(0.04, 0.06, 0.12));
+    vec3 envRefl = mix(skyTint * 0.25, skyTint, R.y * 0.5 + 0.5) * (1.0 - roughness * 0.65);
+    vec3 sunCol = uFrame.sunColorAndHour.rgb;
+    vec3 specSun = sunCol * D * 0.22 * (0.20 + 0.80 * NdotL);
 
     vec3 tint = obj.baseColor.rgb;
     float baseAlpha = clamp(obj.baseColor.a, 0.05, 0.92);
 
-    vec3 color = tint * (0.18 + 0.35 * NdotL) + envRefl * (0.18 + 1.10 * fresnel) + specSun + tint * obj.pbrParams.z;
+    float dayBounce = clamp(Luminance(sunCol) * 0.35 + Luminance(uFrame.skyColorAndFactor.rgb) * 0.7, 0.12, 1.0);
+    vec3 color = tint * (0.10 + 0.32 * NdotL * dayBounce) + envRefl * (0.18 + 1.10 * fresnel) + specSun + tint * obj.pbrParams.z;
     float alpha = clamp(baseAlpha + fresnel * 0.45, 0.06, 0.92);
 
     outColor = vec4(color, alpha);

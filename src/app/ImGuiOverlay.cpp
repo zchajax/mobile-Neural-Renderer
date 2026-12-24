@@ -1,5 +1,6 @@
 #include "app/ImGuiOverlay.h"
 #include "core/Log.h"
+#include "scene/TodLighting.h"
 #include "neural/NeuralWeightBank.h"
 
 #if defined(MNR_ENABLE_IMGUI)
@@ -255,6 +256,21 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
             settings.scenePreset = static_cast<ScenePreset>((sIdx + 1) % 4);
             settings.requestSceneSwitch = true;
         }
+        ImGui::SameLine();
+        if (settings.enableTod) {
+            char todBar[48];
+            int hh = static_cast<int>(settings.todHour);
+            int mm = static_cast<int>(std::round((settings.todHour - static_cast<float>(hh)) * 60.0f));
+            if (mm >= 60) { mm = 0; hh = (hh + 1) % 24; }
+            std::snprintf(todBar, sizeof(todBar), "TOD %02d:%02d%s", hh, mm, settings.todAutoAdvance ? " [Auto]" : "");
+            if (ImGui::Button(todBar)) {
+                settings.todAutoAdvance = !settings.todAutoAdvance;
+            }
+        } else {
+            if (ImGui::Button("TOD: OFF")) {
+                settings.enableTod = true;
+            }
+        }
     }
     ImVec2 barSize = ImGui::GetWindowSize();
     ImGui::End();
@@ -271,6 +287,36 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
         ImGui::SetNextWindowSize(ImVec2(drawerW, std::min(470.0f * mUiScale, drawerMaxH)), ImGuiCond_FirstUseEver);
 
         if (ImGui::Begin("MNR Lab Controls", &mDrawerOpen, ImGuiWindowFlags_NoCollapse)) {
+            auto drawTodSection = [&](const char* suffix, bool showPresets) {
+                ImGui::PushID(suffix);
+                ImGui::Checkbox("Enable TOD", &settings.enableTod);
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Auto Time", &settings.todAutoAdvance) && settings.todAutoAdvance) {
+                    settings.enableTod = true;
+                }
+                char clockLabel[48];
+                FormatTodClock(settings.todHour, clockLabel, sizeof(clockLabel));
+                if (ImGui::SliderFloat("TOD Time", &settings.todHour, 5.0f, 20.0f, clockLabel)) {
+                    settings.enableTod = true;
+                }
+                if (settings.todAutoAdvance) {
+                    ImGui::SliderFloat("TOD Speed", &settings.todSpeed, 0.1f, 3.0f, "%.1f hr/s");
+                }
+                if (showPresets) {
+                    if (ImGui::SmallButton("Dawn"))   { settings.enableTod = true; settings.todHour = 6.4f;  settings.todAutoAdvance = false; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Noon"))   { settings.enableTod = true; settings.todHour = 12.0f; settings.todAutoAdvance = false; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Sunset")) { settings.enableTod = true; settings.todHour = 17.4f; settings.todAutoAdvance = false; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Night"))  { settings.enableTod = true; settings.todHour = 19.5f; settings.todAutoAdvance = false; }
+                    if (settings.enableTod && settings.scenePreset == ScenePreset::CornellBox_GI) {
+                        ImGui::TextDisabled("Cornell is indoor; switch to Sponza for TOD GI.");
+                    }
+                }
+                ImGui::PopID();
+            };
+
             if (ImGui::BeginTabBar("##MainTabs")) {
                 // ---------------- TAB 1: RENDER (Mobile Pipeline Toggles) ----------------
                 if (ImGui::BeginTabItem("Render")) {
@@ -287,6 +333,10 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                     if (ImGui::SmallButton("0.67x")) settings.renderScale = 0.67f;
                     ImGui::SameLine();
                     if (ImGui::SmallButton("1.00x")) settings.renderScale = 1.00f;
+
+                    ImGui::Separator();
+                    // Time-Of-Day (TOD) Dynamic Sun, Shadows, Sky & Relightable Neural GI
+                    drawTodSection("RenderTod", true);
 
                     ImGui::Separator();
                     // Core feature switches
@@ -359,6 +409,10 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                             ImGui::SameLine();
                             ImGui::Checkbox("A/B: Direct vs GI", &settings.giShowBaselineSplit);
 
+                            if (settings.scenePreset == ScenePreset::SponzaAtrium_MultiLight) {
+                                drawTodSection("NeuralTod", false);
+                            }
+
                             if (!t.giSceneSupported) {
                                 ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f),
                                                    "Scene uses Studio IBL (switch to Cornell / Sponza for Neural GI)");
@@ -417,6 +471,9 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         settings.scenePreset = static_cast<ScenePreset>(sIdx);
                         settings.requestSceneSwitch = true;
                     }
+
+                    ImGui::Separator();
+                    drawTodSection("SceneTod", true);
 
                     ImGui::Separator();
                     const char* camModes[] = {"UE FreeFly (RMB/LMB Look + WASD)", "Orbit (LMB Orbit / RMB Look)"};

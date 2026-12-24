@@ -32,6 +32,8 @@ private:
         glm::vec4 sunDirIntensity;
         glm::vec4 mipAndSceneParams;
         glm::vec4 shadowTexelSize;
+        glm::vec4 sunColorAndHour;
+        glm::vec4 skyColorAndFactor;
     };
 
     struct ObjectGpuData {

@@ -31,6 +31,9 @@ void PrintHelp() {
         "  --gi-backend <auto|gpu|dml|cpu>         Select Neural GI runtime backend\n"
         "  --gi-sync                               Force 0-frame synchronous NPU mode\n"
         "  --gi-split                              A/B split compares Direct vs Neural GI\n"
+        "  --tod                                   Enable dynamic Time-Of-Day (Sun + Shadows + GI)\n"
+        "  --tod-hour <5.0..20.0>                  Enable TOD at exact solar hour (e.g. 6.4, 12.0, 17.4, 19.5)\n"
+        "  --tod-auto                              Enable automatic Time-Of-Day progression\n"
         "  --mode <off|upscale|mlp>Neural pass mode (default upscale)\n"
         "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error|gi>\n"
         "  --weights-upscaler <f>  Load .mnrw upscaler weights\n"
@@ -104,6 +107,14 @@ int main(int argc, char** argv) {
         } else if (a == "--gi-split") {
             cfg.initialSettings.giShowBaselineSplit = true;
             cfg.initialSettings.debugView = mnr::DebugViewMode::SplitCompare;
+        } else if (a == "--tod") {
+            cfg.initialSettings.enableTod = true;
+        } else if (a == "--tod-hour") {
+            cfg.initialSettings.enableTod = true;
+            cfg.initialSettings.todHour = static_cast<float>(std::atof(nextArg().c_str()));
+        } else if (a == "--tod-auto") {
+            cfg.initialSettings.enableTod = true;
+            cfg.initialSettings.todAutoAdvance = true;
         }
         else if (a == "--no-vsync") cfg.vsync = false;
         else if (a == "--frames") maxFrames = static_cast<uint32_t>(std::atoi(nextArg().c_str()));

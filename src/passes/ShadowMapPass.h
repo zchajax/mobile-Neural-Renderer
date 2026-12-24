@@ -21,7 +21,7 @@ public:
     void Execute(FrameContext& fc) override;
     void Destroy(VulkanContext& ctx) override;
 
-    static void ComputeSceneLightMatrix(const Scene& scene, glm::vec3& outLightDir, glm::mat4& outLightVP);
+    static void UpdateSceneLighting(const Scene& scene, const RenderSettings& settings, RenderTargets& targets);
 
 private:
     struct ShadowUboGpu {

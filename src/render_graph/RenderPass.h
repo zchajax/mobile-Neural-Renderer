@@ -35,7 +35,11 @@ struct RenderTargets {
     VkExtent2D shadowExtent{1024, 1024};
     GpuImage shadowMap;
     glm::mat4 lightViewProj{1.0f};
-    glm::vec3 lightDir{0.55f, 0.82f, 0.45f};
+    glm::vec3 lightDir{0.42f, 0.74f, 0.52f};
+    glm::vec3 sunRadiance{3.2f, 2.88f, 2.38f};
+    glm::vec3 skyRadiance{0.20f, 0.31f, 0.48f};
+    glm::vec3 skyClearColor{0.055f, 0.085f, 0.145f};
+    float effectiveTodHour = 10.2f;
 
     // Mobile Quarter-Resolution Bloom Ping-Pong Buffers
     VkExtent2D bloomExtent{320, 180};
