@@ -13,6 +13,10 @@
 #endif
 #endif
 
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
 namespace mnr {
 
 #if defined(MNR_ENABLE_IMGUI)
@@ -20,12 +24,19 @@ static PFN_vkVoidFunction VolkImGuiLoader(const char* name, void* userData) {
     VkInstance instance = static_cast<VkInstance>(userData);
     return vkGetInstanceProcAddr(instance, name);
 }
+
+static bool FileExistsSimple(const char* path) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    std::fclose(f);
+    return true;
+}
 #endif
 
 bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint32_t imageCount,
-                              void* nativeWindowHandle, bool isMobileUi) {
+                              void* nativeWindowHandle, VkExtent2D displayExtent, bool isMobileUi) {
 #if !defined(MNR_ENABLE_IMGUI)
-    (void)ctx; (void)renderPass; (void)imageCount; (void)nativeWindowHandle; (void)isMobileUi;
+    (void)ctx; (void)renderPass; (void)imageCount; (void)nativeWindowHandle; (void)displayExtent; (void)isMobileUi;
     return false;
 #else
     if (ctx.IsHeadless()) return false;
@@ -47,17 +58,69 @@ bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint3
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui::StyleColorsDark();
 
+    // Determine HiDPI UI scale cleanly for 1080p / 1440p / 4K Desktop and Mobile
+    mUiScale = isMobileUi ? 2.2f : 1.0f;
+#if defined(MNR_PLATFORM_DESKTOP)
+    if (nativeWindowHandle) {
+        auto* win = static_cast<GLFWwindow*>(nativeWindowHandle);
+        float sx = 1.0f, sy = 1.0f;
+        glfwGetWindowContentScale(win, &sx, &sy);
+        mUiScale = std::max(sx, sy);
+
+        // Also handle 4K monitors configured at 100% OS scaling
+        GLFWmonitor* mon = glfwGetPrimaryMonitor();
+        if (mon) {
+            if (const GLFWvidmode* vm = glfwGetVideoMode(mon)) {
+                if (vm->height >= 2000) mUiScale = std::max(mUiScale, 1.85f);
+                else if (vm->height >= 1400) mUiScale = std::max(mUiScale, 1.35f);
+            }
+        }
+    }
+    if (displayExtent.height >= 1800) {
+        mUiScale = std::max(mUiScale, 1.85f);
+    }
+    mUiScale = std::clamp(mUiScale, 1.0f, 3.0f);
+#else
+    (void)displayExtent;
+#endif
+
+    // Rasterize crisp TrueType font at native DPI size (avoid blurry FontGlobalScale upscaling)
+    float fontPx = std::round(16.0f * mUiScale);
+    bool loadedTtf = false;
+#if defined(_WIN32)
+    const char* winFonts[] = {
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/consola.ttf"
+    };
+    for (const char* path : winFonts) {
+        if (FileExistsSimple(path)) {
+            ImFontConfig fc{};
+            fc.OversampleH = 2;
+            fc.OversampleV = 2;
+            if (io.Fonts->AddFontFromFileTTF(path, fontPx, &fc)) {
+                loadedTtf = true;
+                MNR_LOG_INFO("ImGui loaded HiDPI font '%s' at %.0f px (scale=%.2fx)", path, fontPx, mUiScale);
+                break;
+            }
+        }
+    }
+#endif
+    if (!loadedTtf) {
+        ImFontConfig fc{};
+        fc.SizePixels = std::round(13.0f * mUiScale);
+        io.Fonts->AddFontDefault(&fc);
+    }
+
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding = 6.0f;
     style.FrameRounding = 4.0f;
-    style.Colors[ImGuiCol_WindowBg].w = 0.88f;
-    if (isMobileUi) {
-        style.ScaleAllSizes(2.0f);
-        io.FontGlobalScale = 2.0f;
-    }
+    style.Colors[ImGuiCol_WindowBg].w = 0.90f;
+    style.ScaleAllSizes(mUiScale);
 
 #if defined(MNR_PLATFORM_DESKTOP)
     if (nativeWindowHandle) {
+        // User callbacks are registered BEFORE Initialize(), so install_callbacks=true chains cleanly!
         ImGui_ImplGlfw_InitForVulkan(static_cast<GLFWwindow*>(nativeWindowHandle), true);
         mHasPlatformBackend = true;
     }
@@ -137,8 +200,8 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
 #if defined(MNR_ENABLE_IMGUI)
     if (!mInitialized || !settings.showImGui) return;
 
-    ImGui::SetNextWindowPos(ImVec2(14, 14), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(370, 580), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(14.0f * mUiScale, 14.0f * mUiScale), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(410.0f * mUiScale, 630.0f * mUiScale), ImGuiCond_FirstUseEver);
 
     if (ImGui::Begin("Mobile Neural Renderer (MNR Lab)", nullptr, ImGuiWindowFlags_NoCollapse)) {
         const auto& caps = ctx.GetCaps();

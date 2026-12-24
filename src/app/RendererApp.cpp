@@ -94,7 +94,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
         }
         mCompositePass->SetOutputViews(mCtx, views, displayExtent);
         mUi.Initialize(mCtx, mCompositePass->GetRenderPass(), mSwapchain.GetImageCount(),
-                       config.nativeWindowHandle, config.isMobileUi);
+                       config.nativeWindowHandle, displayExtent, config.isMobileUi);
     }
 
     mInitialized = true;

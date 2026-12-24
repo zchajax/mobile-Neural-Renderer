@@ -95,12 +95,14 @@ int main(int argc, char** argv) {
     }
 
     GLFWwindow* window = nullptr;
+    DesktopInputState input{};
     if (!cfg.headless) {
         if (!glfwInit()) {
             MNR_LOG_ERROR("glfwInit failed.");
             return 1;
         }
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+        glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
         window = glfwCreateWindow(static_cast<int>(cfg.width), static_cast<int>(cfg.height),
                                   "Mobile Neural Renderer (Vulkan Desktop / Mobile Testbed)", nullptr, nullptr);
         if (!window) {
@@ -109,30 +111,8 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        uint32_t extCount = 0;
-        const char** exts = glfwGetRequiredInstanceExtensions(&extCount);
-        for (uint32_t i = 0; i < extCount; ++i) {
-            cfg.extraInstanceExtensions.push_back(exts[i]);
-        }
-        cfg.createSurfaceFn = [window](VkInstance inst) -> VkSurfaceKHR {
-            VkSurfaceKHR surf = VK_NULL_HANDLE;
-            if (glfwCreateWindowSurface(inst, window, nullptr, &surf) != VK_SUCCESS) return VK_NULL_HANDLE;
-            return surf;
-        };
-        cfg.nativeWindowHandle = window;
-    }
-
-    mnr::RendererApp app;
-    if (!app.Initialize(cfg)) {
-        MNR_LOG_ERROR("RendererApp initialization failed.");
-        if (window) { glfwDestroyWindow(window); glfwTerminate(); }
-        return 1;
-    }
-
-    DesktopInputState input{};
-    input.app = &app;
-
-    if (window) {
+        // Register GLFW callbacks BEFORE RendererApp::Initialize() so ImGui_ImplGlfw_InitForVulkan(..., true)
+        // chains cleanly to them instead of having its own mouse/key callbacks overwritten!
         glfwSetWindowUserPointer(window, &input);
         glfwSetFramebufferSizeCallback(window, [](GLFWwindow* w, int width, int height) {
             auto* st = static_cast<DesktopInputState*>(glfwGetWindowUserPointer(w));
@@ -158,7 +138,10 @@ int main(int argc, char** argv) {
             double dy = y - st->lastY;
             st->lastX = x;
             st->lastY = y;
-            if (st->app->GetUi().WantCaptureMouse()) return;
+            if (st->app->GetUi().WantCaptureMouse()) {
+                st->leftDragging = st->rightDragging = false;
+                return;
+            }
             if (st->leftDragging) {
                 st->app->GetCamera().Orbit(static_cast<float>(-dx * 0.28), static_cast<float>(dy * 0.25));
             } else if (st->rightDragging) {
@@ -170,7 +153,34 @@ int main(int argc, char** argv) {
             if (!st || !st->app || st->app->GetUi().WantCaptureMouse()) return;
             st->app->GetCamera().Zoom(static_cast<float>(yoff));
         });
+
+        int fbW = 0, fbH = 0;
+        glfwGetFramebufferSize(window, &fbW, &fbH);
+        if (fbW > 0 && fbH > 0) {
+            cfg.width = static_cast<uint32_t>(fbW);
+            cfg.height = static_cast<uint32_t>(fbH);
+        }
+
+        uint32_t extCount = 0;
+        const char** exts = glfwGetRequiredInstanceExtensions(&extCount);
+        for (uint32_t i = 0; i < extCount; ++i) {
+            cfg.extraInstanceExtensions.push_back(exts[i]);
+        }
+        cfg.createSurfaceFn = [window](VkInstance inst) -> VkSurfaceKHR {
+            VkSurfaceKHR surf = VK_NULL_HANDLE;
+            if (glfwCreateWindowSurface(inst, window, nullptr, &surf) != VK_SUCCESS) return VK_NULL_HANDLE;
+            return surf;
+        };
+        cfg.nativeWindowHandle = window;
     }
+
+    mnr::RendererApp app;
+    if (!app.Initialize(cfg)) {
+        MNR_LOG_ERROR("RendererApp initialization failed.");
+        if (window) { glfwDestroyWindow(window); glfwTerminate(); }
+        return 1;
+    }
+    input.app = &app;
 
     if (!benchmarkDir.empty()) {
         app.StartBenchmark(maxFrames > 0 ? maxFrames : 120, benchmarkDir);

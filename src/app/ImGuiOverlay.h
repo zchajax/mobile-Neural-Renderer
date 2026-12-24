@@ -26,7 +26,7 @@ struct UiTelemetry {
 class ImGuiOverlay {
 public:
     bool Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint32_t imageCount,
-                    void* nativeWindowHandle, bool isMobileUi = false);
+                    void* nativeWindowHandle, VkExtent2D displayExtent, bool isMobileUi = false);
     void Shutdown(VulkanContext& ctx);
 
     void BeginFrame(VkExtent2D displayExtent, float dt);
@@ -40,6 +40,7 @@ public:
 private:
     bool mInitialized = false;
     bool mHasPlatformBackend = false;
+    float mUiScale = 1.0f;
     VkDescriptorPool mPool = VK_NULL_HANDLE;
 };
 
