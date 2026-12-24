@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
         else if (a == "--weights-upscaler") cfg.upscalerWeightsPath = nextArg();
         else if (a == "--weights-mlp") cfg.inlineMlpWeightsPath = nextArg();
         else if (a == "--headless") cfg.headless = true;
+        else if (a == "--loupe") cfg.initialSettings.enableLoupe = true;
         else if (a == "--no-vsync") cfg.vsync = false;
         else if (a == "--frames") maxFrames = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
         else if (a == "--benchmark") benchmarkDir = nextArg();
@@ -142,6 +143,16 @@ int main(int argc, char** argv) {
                 st->leftDragging = st->rightDragging = false;
                 return;
             }
+            if (st->app->GetSettings().enableLoupe && st->app->GetSettings().loupeFollowMouse) {
+                int winW = 1, winH = 1;
+                glfwGetWindowSize(w, &winW, &winH);
+                if (winW > 0 && winH > 0) {
+                    st->app->GetSettings().loupeCenterUv = {
+                        static_cast<float>(x / static_cast<double>(winW)),
+                        static_cast<float>(y / static_cast<double>(winH))
+                    };
+                }
+            }
             if (st->leftDragging) {
                 st->app->GetCamera().Orbit(static_cast<float>(-dx * 0.28), static_cast<float>(dy * 0.25));
             } else if (st->rightDragging) {
@@ -162,6 +173,8 @@ int main(int argc, char** argv) {
                 dv = (dv == mnr::DebugViewMode::SplitCompare)
                          ? mnr::DebugViewMode::FinalComposite
                          : mnr::DebugViewMode::SplitCompare;
+            } else if (key == GLFW_KEY_Z) {
+                st->app->GetSettings().enableLoupe = !st->app->GetSettings().enableLoupe;
             } else if (key == GLFW_KEY_H) {
                 st->app->GetSettings().showImGui = !st->app->GetSettings().showImGui;
             }

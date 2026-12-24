@@ -221,6 +221,12 @@ void CompositePass::Execute(FrameContext& fc) {
         static_cast<float>(targets.displayExtent.width),
         static_cast<float>(targets.displayExtent.height)
     };
+    pc.loupeParams = {
+        fc.settings->loupeCenterUv.x,
+        fc.settings->loupeCenterUv.y,
+        fc.settings->enableLoupe ? fc.settings->loupeZoom : 0.0f,
+        0.0f
+    };
     vkCmdPushConstants(fc.cmd, mPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
 
     vkCmdDraw(fc.cmd, 3, 1, 0, 0);

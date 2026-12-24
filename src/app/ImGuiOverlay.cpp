@@ -282,6 +282,12 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
         if (settings.debugView == DebugViewMode::SplitCompare) {
             ImGui::SliderFloat("Split Wipe", &settings.splitPosition, 0.0f, 1.0f);
         }
+        ImGui::Checkbox("4x Zoom Loupe (Z)", &settings.enableLoupe);
+        if (settings.enableLoupe) {
+            ImGui::SameLine();
+            ImGui::Checkbox("Follow Mouse", &settings.loupeFollowMouse);
+            ImGui::SliderFloat("Loupe Zoom", &settings.loupeZoom, 2.0f, 8.0f, "%.1fx");
+        }
 
         ImGui::Separator();
         ImGui::Checkbox("Animate Scene", &settings.animateScene);
@@ -301,9 +307,25 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
             ImGui::TextWrapped("%s", t.statusBanner.c_str());
         }
         ImGui::Separator();
-        ImGui::TextDisabled("LMB: Orbit | RMB: Pan | Wheel: Zoom | V: A/B Split | H: Hide UI");
+        ImGui::TextDisabled("LMB: Orbit | RMB: Pan | Wheel: Zoom | V: Split | Z: 4x Loupe | H: UI");
     }
     ImGui::End();
+
+    // Draw Loupe corner caption when 4x Zoom Loupe is active
+    if (settings.enableLoupe) {
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        const float w = static_cast<float>(t.displayExtent.width);
+        const float h = static_cast<float>(t.displayExtent.height);
+        char title[96];
+        std::snprintf(title, sizeof(title), "%.0fx Loupe:  LEFT = Baseline  |  RIGHT = Neural", settings.loupeZoom);
+        ImVec2 sz = ImGui::CalcTextSize(title);
+        float pad = 8.0f * mUiScale;
+        ImVec2 pos(w * 0.68f, h * 0.61f - sz.y - pad * 1.4f);
+        bg->AddRectFilled(ImVec2(pos.x - pad * 0.5f, pos.y - pad * 0.4f),
+                          ImVec2(pos.x + sz.x + pad * 0.5f, pos.y + sz.y + pad * 0.4f),
+                          IM_COL32(15, 20, 28, 210), 4.0f * mUiScale);
+        bg->AddText(pos, IM_COL32(125, 240, 255, 255), title);
+    }
 
     // Draw clear Left / Right badges near the divider when A/B SplitCompare is active
     if (settings.debugView == DebugViewMode::SplitCompare) {

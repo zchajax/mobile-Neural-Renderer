@@ -50,6 +50,12 @@ struct RenderSettings {
     bool showImGui = true;
     bool useFp16Hint = true;
 
+    // 4K Research Magnifier Loupe (Side-by-side zoomed Baseline vs Neural lens)
+    bool enableLoupe = false;
+    bool loupeFollowMouse = true;
+    float loupeZoom = 4.0f;
+    glm::vec2 loupeCenterUv{0.5f, 0.5f};
+
     // One-shot triggers (reset by app after execution)
     bool requestDatasetDump = false;
     bool requestWeightReload = false;
