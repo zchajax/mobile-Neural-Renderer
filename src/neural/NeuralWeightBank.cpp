@@ -36,7 +36,7 @@ void NeuralWeightBank::Destroy(VulkanContext& ctx) {
     rhi::DestroyBuffer(ctx, mInlineMlpBuffer);
 }
 
-bool NeuralWeightBank::LoadMnrwFloats(const std::string& path, uint32_t expectedFloats, std::vector<float>& outFloats) {
+bool NeuralWeightBank::LoadRawMnrwFloats(const std::string& path, uint32_t expectedFloats, std::vector<float>& outFloats) {
     std::vector<uint8_t> bytes;
     if (!FileSystem::ReadBinary(path, bytes)) return false;
     if (bytes.size() < sizeof(MnrwHeader)) {
@@ -61,6 +61,10 @@ bool NeuralWeightBank::LoadMnrwFloats(const std::string& path, uint32_t expected
     outFloats.resize(expectedFloats);
     std::memcpy(outFloats.data(), bytes.data() + payloadOffset, expectedFloats * sizeof(float));
     return true;
+}
+
+bool NeuralWeightBank::LoadMnrwFloats(const std::string& path, uint32_t expectedFloats, std::vector<float>& outFloats) {
+    return LoadRawMnrwFloats(path, expectedFloats, outFloats);
 }
 
 bool NeuralWeightBank::LoadUpscalerWeights(VulkanContext& ctx, const std::string& path) {

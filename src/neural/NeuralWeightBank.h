@@ -51,6 +51,9 @@ public:
     const std::string& GetUpscalerSource() const { return mUpscalerSource; }
     const std::string& GetInlineMlpSource() const { return mInlineMlpSource; }
 
+    // Reusable static .mnrw binary float loader for any NeuralFeaturePass fallback weights
+    static bool LoadRawMnrwFloats(const std::string& path, uint32_t expectedFloats, std::vector<float>& outFloats);
+
 private:
     bool LoadMnrwFloats(const std::string& path, uint32_t expectedFloats, std::vector<float>& outFloats);
     std::vector<float> BuildDefaultUpscalerWeights() const;

@@ -23,6 +23,7 @@ public:
 
     void InitializeAll(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat);
     void ResizeAll(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat);
+    void PreFrameAll(FrameContext& fc);
     void ExecuteAll(FrameContext& fc, GpuProfiler& profiler);
     void DestroyAll(VulkanContext& ctx);
 

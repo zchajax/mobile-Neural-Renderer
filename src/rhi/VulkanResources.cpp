@@ -1,6 +1,8 @@
 #include "rhi/VulkanResources.h"
 #include "core/Log.h"
 
+#include <glm/gtc/packing.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -263,6 +265,40 @@ GpuImage CreateTexture2DFromRGBA8(VulkanContext& ctx, const uint8_t* pixels, uin
     img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     DestroyBuffer(ctx, staging);
     return img;
+}
+
+void UploadImage2DRGBA16F(VulkanContext& ctx, GpuImage& dst, const float* rgbaFloats) {
+    if (!dst.IsValid() || !rgbaFloats) return;
+    const uint32_t w = dst.extent.width;
+    const uint32_t h = dst.extent.height;
+    const size_t numFloats = static_cast<size_t>(w) * h * 4;
+    const VkDeviceSize byteSize = numFloats * sizeof(uint16_t);
+
+    GpuBuffer staging = CreateBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                     VMA_MEMORY_USAGE_CPU_ONLY, true, "TriPlaneStaging16F");
+    auto* halfDst = static_cast<uint16_t*>(staging.mapped);
+    for (size_t i = 0; i < numFloats; ++i) {
+        halfDst[i] = glm::packHalf1x16(rgbaFloats[i]);
+    }
+    vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, byteSize);
+
+    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+        TransitionImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+
+        VkBufferImageCopy region{};
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.mipLevel = 0;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent = {w, h, 1};
+        vkCmdCopyBufferToImage(cmd, staging.handle, dst.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+        TransitionImage(cmd, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT);
+    });
+
+    DestroyBuffer(ctx, staging);
 }
 
 void DestroyImage(VulkanContext& ctx, GpuImage& img) {

@@ -11,12 +11,15 @@ class VulkanContext;
 class Scene;
 class Camera;
 class NeuralWeightBank;
+class NeuralRuntimeManager;
+class NeuralJobScheduler;
 
 // Shared inter-pass textures (UE RDG-style blackboards for research passes)
 struct RenderTargets {
     // Low/scaled internal resolution targets (e.g., 540p when renderScale = 0.5)
     VkExtent2D renderExtent{640, 360};
-    GpuImage sceneColor;       // R16G16B16A16_SFLOAT (Linear HDR lit color)
+    GpuImage sceneColor;       // R16G16B16A16_SFLOAT (Linear HDR lit color; storage-enabled for Neural GI fusion)
+    GpuImage indirectGi;       // R16G16B16A16_SFLOAT (Upsampled indirect GI irradiance for debug & A/B split)
     GpuImage albedo;           // R8G8B8A8_UNORM      (BaseColor + Metallic in A)
     GpuImage normalRoughness;  // R16G16B16A16_SFLOAT (WorldNormal.xyz + Roughness in A)
     GpuImage motionVectors;    // R16G16_SFLOAT       (Screen-space UV velocity: prevUV - currUV)
@@ -67,9 +70,13 @@ struct FrameContext {
     Camera* camera = nullptr;
     RenderSettings* settings = nullptr;
     NeuralWeightBank* weights = nullptr;
+    NeuralRuntimeManager* neuralRuntime = nullptr;
+    NeuralJobScheduler* neuralScheduler = nullptr;
 
     // Optional ImGui draw callback invoked inside CompositePass render pass
     std::function<void(VkCommandBuffer)> drawUiFn;
+    // Optional mid-frame host-sync split callback (only invoked if a pass requests SyncZeroFrame NPU mode)
+    std::function<void()> flushAndRestartCmdFn;
 };
 
 // Base interface for every standard or experimental Neural Rendering pass
@@ -82,6 +89,14 @@ public:
 
     virtual void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) = 0;
     virtual void OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) = 0;
+
+    // Optional non-intrusive async NPU / host-sync hooks (no-op for standard GPU passes)
+    virtual void OnPreFrame(FrameContext& /*fc*/) {}
+    virtual bool NeedsHostSync(const FrameContext& /*fc*/) const { return false; }
+    virtual void RecordPreHostSync(FrameContext& /*fc*/) {}
+    virtual void ExecuteHostSync(FrameContext& /*fc*/) {}
+    virtual void RecordPostHostSync(FrameContext& /*fc*/) {}
+
     virtual void Execute(FrameContext& fc) = 0;
     virtual void Destroy(VulkanContext& ctx) = 0;
 };
