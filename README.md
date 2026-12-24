@@ -18,7 +18,7 @@
    - 所有特性实现为独立 `IRenderPass`，内置 `VkQueryPool` GPU Timestamp 逐 Pass 毫秒级 profiling。
    - 默认管线直接匹配 UE5 约定：**Reversed-Z 深度**、**Halton(2,3) 亚像素抖动**、**无抖动精确屏幕空间 Motion Vectors**、**可变内部渲染倍率（Render Scale 0.33x~1.0x）**。
 4. **非侵入式 NPU 神经执行底座 + 自动回退（`INeuralRuntime` + `NeuralFeaturePass`）与内置神经特性**
-   - **`NeuralGiPass`（NPU 加速混合三平面神经全局光照 + GPU 自动回退）**：采用 **GPU 硬件双线性三平面（3×64×64 FP16 = 96 KB）+ NPU 100% 满血友好的 `24 -> 48 -> 48 -> 48 -> 3` Residual `Conv1x1` 解码网络（24 KB）**，支持 **3-Slot 异步零气泡并行模式**（GPU 与 NPU 帧间并行 + 3D 共面双边重投影 + 按需解遮挡精确补全）和 **0-Frame 同步调试模式**，在 `CornellBox_GI` 与 `SponzaAtrium` 上呈现真实 4 弹射路径追踪色溢与间接阴影；无 NPU 机型自动无感降级到 `VulkanComputeFallback`（同源 `.mnrw` 权重，`MAE < 0.0001/255` 像素对齐）。
+   - **`NeuralGiPass`（NPU 加速动态 TOD 混合三平面神经全局光照 + GPU 自动回退）**：采用 **GPU 硬件双线性 PRT 三平面（3×64×64 FP16 = 96 KB）+ NPU 32 通道对齐的 `32 -> 64 -> 64 -> 64 -> 3` Residual `Conv1x1` 解码网络（42.8 KB）**，单套权重支持 **05:00~20:00 连续 TOD 太阳动态重光照**（日出→正午→黄昏→夜晚灯笼火光），支持 **3-Slot 异步零气泡并行模式**（3D 共面双边重投影 + 解遮挡/TOD 跳时按需精确补全）和 **0-Frame 同步调试模式**；无 NPU 机型自动无感降级到 `VulkanComputeFallback`（同源 `.mnrw` 权重，`MAE < 0.05/255` 对齐）。
    - **可扩展多端后端链**：Android 高通 `QNN HTP` / 联发科 `NeuroPilot` / iOS `CoreML ANE` 插件槽位 + Windows PC 端 **ONNX Runtime DirectML / CPU** 实时预览 + 全平台 `VulkanComputeFallback`。
    - **`NeuralUpscalePass (NSS)`** 与 **`NeuralMaterialMlpPass`**：极轻量时域超分 MLP 与逐像素内联 MLP 模板，支持 UI 一键热重载 `.onnx` / `.mnrw`。
    - 配套 `python/train_neural_gi.py`（PyTorch CUDA 向量化 4 弹射路径追踪器 + 训练 + FP32/FP16/INT8 量化评估 + 双格式 `.onnx`/`.mnrw` 导出）。
@@ -40,10 +40,10 @@
 # 交互模式运行（内置 4 套经典图形学测试场，可按 1-4 键或面板下拉切换）
 .\build\windows\Release\MobileNeuralRenderer.exe
 
-# 指定经典测试场运行（nss / cornell / sponza / materials）并体验 NPU Neural GI
+# 指定经典测试场运行（nss / cornell / sponza / materials）并体验 TOD 动态 NPU Neural GI
+.\build\windows\Release\MobileNeuralRenderer.exe --scene sponza --gi neural --tod
+.\build\windows\Release\MobileNeuralRenderer.exe --scene sponza --gi neural --tod-hour 17.4 --gi-backend dml
 .\build\windows\Release\MobileNeuralRenderer.exe --scene cornell --gi neural --gi-split
-.\build\windows\Release\MobileNeuralRenderer.exe --scene sponza --gi neural --gi-backend dml
-.\build\windows\Release\MobileNeuralRenderer.exe --scene materials --scale 0.5
 
 # 加载自定义 glTF 2.0 / .glb 场景（如 Khronos Sponza / Bistro / DamagedHelmet）
 .\build\windows\Release\MobileNeuralRenderer.exe --gltf path\to\Sponza.glb --scale 0.5

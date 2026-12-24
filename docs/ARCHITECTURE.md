@@ -16,9 +16,9 @@ Execution Graph (RenderGraph):
   [1] ShadowMapPass         -> Mobile D16_UNORM directional shadow depth (5-tap rotated hardware PCF)
   [2] GBufferPbrPass        -> MRT G-Buffer + Direct Linear HDR Color (ambient decoupled) + Motion Vectors
   [3] NeuralGiPass          -> Inherits NeuralFeaturePass (NPU-first + automatic Vulkan Compute fallback):
-                                 Pack (WorldPos + Normal + sin/cos + 3x64x64 FP16 Tri-Plane -> NCHW 24ch)
+                                 Pack (WorldPos + Normal + sin/cos + 3x64x64 FP16 PRT Tri-Plane + 8ch TOD Sun/Sky -> NCHW 32ch)
                                  -> NPU/ONNX (3-slot Async Pipelined OR 0-frame Sync) OR GPU Fallback MLP
-                                 -> 3x3 Coplanar 3D Bilateral Upsample + On-Demand Disocclusion Infill -> SceneColor
+                                 -> 3x3 Coplanar 3D Bilateral Upsample + Disocclusion/TOD-Jump Infill -> SceneColor
   [4] TranslucentPass       -> Back-to-front sorted Forward glass over GI-lit opaque SceneColor
   [5] NeuralUpscalePass     -> (When mode == TemporalUpscale) Sub-pixel distance-weighted NSS MLP
       OR NeuralMaterialMlpPass / TaaPass (Mobile YCoCg + Karis TAA)
@@ -42,7 +42,7 @@ To keep the core Vulkan rendering graph clean and make future NPU features (Deno
 ## 3. Mobile TBDR & Cross-Vendor Constraints Built In
 
 - **Push Constants <= 128 bytes** across every pass (Qualcomm Adreno Vulkan 1.1 hardware limit).
-- **Zero HashGrid Gather on NPU (Hybrid GPU Tri-Plane + NPU Conv1x1)**: 3 compact `64×64 RGBA16F` Tri-Plane local spatial feature textures (`96 KB` total, hardware bilinear filtered in mobile GPU texture cache) are sampled in `gi_pack.comp` alongside `pos + normal + sin/cos(πp)`, keeping the NPU graph strictly pure `Conv2d(1x1) + ReLU + Add` (`24 KB`, 100% native FP16/INT8 acceleration on HTP/APU/ANE/DirectML with zero Gather fallback).
+- **Zero HashGrid Gather on NPU (Hybrid GPU PRT Tri-Plane + NPU 32-ch Conv1x1)**: 3 compact `64×64 RGBA16F` Tri-Plane local spatial PRT feature textures (`96 KB` total, hardware bilinear filtered in mobile GPU texture cache) are sampled in `gi_pack.comp` alongside `pos + normal + sin/cos(πp) + 8ch dynamic TOD sun/sky`, keeping the NPU graph strictly 32-channel aligned pure `Conv2d(1x1) + ReLU + Add` (`42.8 KB`, native FP16/INT8 acceleration on HTP/APU/ANE/DirectML with continuous 15-hour TOD relighting).
 - **Resolution-capped GI grid (`<= 320px` wide) + Joint Bilateral Upsample**: Keeps NPU/GPU GI cost constant (~0.2–1.5 ms) from 720p mobile up to 4K desktop while preserving sharp geometric silhouettes.
 - **ImGui merged into `CompositePass`** single RenderPass to avoid an extra mobile TBDR tile load/store round-trip.
 - **No non-uniform descriptor indexing** in baseline shaders, ensuring 100% compatibility on Adreno 6xx+, Mali-G76+, and iOS MoltenVK.

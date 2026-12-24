@@ -1,17 +1,12 @@
-"""GPU Monte Carlo Path Tracer & Hybrid GPU Tri-Plane + NPU Conv1x1 Neural GI Trainer.
+"""GPU Monte Carlo Path Tracer & Hybrid GPU Tri-Plane + NPU Conv1x1 Relightable TOD Neural GI Trainer.
 
 Architecture (Mobile-First Heterogeneous GPU + NPU):
-  1. GPU Pack (gi_pack.comp): samples 3 compact 64x64 RGBA16F Tri-Plane feature textures
+  1. GPU Pack (gi_pack.comp): samples 3 compact 64x64 RGBA16F Tri-Plane PRT spatial feature textures
      (96 KB total, hardware bilinear filtered in mobile GPU texture cache!) and concatenates
-     [pos(3), normal(3), sin(pi*p)(3), cos(pi*p)(3), triXY(4), triXZ(4), triYZ(4)] -> NCHW [1, 24, H, W].
+     [pos(3), normal(3), sin(pi*p)(3), cos(pi*p)(3), triXY(4), triXZ(4), triYZ(4),
+      sunDir(3), sunRad/3.5(3), skyRad.r(1), skyRad.b(1)] -> NCHW [1, 32, H, W] (32-ch NPU-aligned!).
   2. NPU Inference (default_<scene>_gi.onnx) OR GPU Fallback (gi_fallback_mlp.comp):
-     100% pure Conv2d(1x1) + ReLU + Add Residual MLP (24 -> 48 -> 48 -> 48 -> 3, 24 KB, zero Gather!).
-
-Path Tracing Quality Guarantees:
-  - Exact 1:1 scene geometry matching src/scene/Scene.cpp (OBBs + True Cylinders + Spheres)
-  - Strict Interior Point Rejection (eliminates buried/intersecting shadow-leak dark spots!)
-  - Exterior-only front-face ray hits (t_enter > 1e-4)
-  - Total Variation (TV) smoothness regularization on Tri-Planes -> silky-smooth, blotch-free walls!
+     100% pure Conv2d(1x1) + ReLU + Add Residual MLP (32 -> 64 -> 64 -> 64 -> 3, ~41.5 KB, zero Gather!).
 """
 
 from __future__ import annotations
@@ -31,6 +26,47 @@ import torch.nn.functional as F
 from mnr_format import save_mnrw
 
 TRI_RES = 64
+
+
+def compute_tod_lighting_torch(hours: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact 1:1 vectorized mirror of src/scene/TodLighting.h::ComputeTodLighting()."""
+    h = hours.clamp(5.0, 20.0)
+    day_frac = (h - 6.0) / 12.0
+    phi = day_frac * math.pi
+    sin_phi = torch.sin(phi)
+
+    u = day_frac.clamp(0.0, 1.0) * 2.0 - 1.0
+    arc_y = 0.46 + 0.54 * torch.cos(u * (math.pi * 0.5))
+    raw_dir = torch.stack([-u * 0.68, arc_y, -u * 0.42 + 0.08], dim=-1)
+    sun_dir = F.normalize(raw_dir, dim=-1)
+
+    elev = sin_phi.clamp(0.0, 1.0)
+    t_mask = (elev / 0.12).clamp(0.0, 1.0)
+    sun_mask = t_mask * t_mask * (3.0 - 2.0 * t_mask)
+
+    tint_t = elev.pow(0.55)[:, None]
+    horizon_tint = torch.tensor([[1.00, 0.34, 0.10]], device=h.device)
+    noon_tint = torch.tensor([[1.00, 0.94, 0.84]], device=h.device)
+    sun_tint = horizon_tint * (1.0 - tint_t) + noon_tint * tint_t
+    sun_power = sun_mask * (2.65 + (4.20 - 2.65) * elev.pow(0.45))
+    sun_rad = sun_tint * sun_power[:, None]
+
+    t_tw = ((sin_phi + 0.28) / 0.42).clamp(0.0, 1.0)
+    twilight = t_tw * t_tw * (3.0 - 2.0 * t_tw)
+    t_gb = ((sin_phi + 0.16) / 0.18).clamp(0.0, 1.0)
+    gb_fade = t_gb * t_gb * (3.0 - 2.0 * t_gb)
+    g_dist = (elev - 0.12) / 0.15
+    golden_band = torch.exp(-(g_dist * g_dist)) * gb_fade
+
+    night_sky = torch.tensor([[0.014, 0.024, 0.062]], device=h.device)
+    day_sky = torch.tensor([[0.20, 0.34, 0.58]], device=h.device)
+    golden_sky = torch.tensor([[0.42, 0.20, 0.14]], device=h.device)
+    sky_rad = (
+        night_sky * (1.0 - twilight[:, None])
+        + day_sky * twilight[:, None]
+        + golden_sky * (golden_band[:, None] * 0.50)
+    )
+    return sun_dir, sun_rad, sky_rad
 
 
 # ==============================================================================
@@ -108,7 +144,7 @@ class VectorizedPathTracer:
         self.area_light_center = (0.0, H - 0.085, -0.1)
         self.area_light_size = (1.7, 1.5)
         self.area_light_radiance = light_emit
-        self.sun_dir = None
+        self.has_tod_sun = False
         self.sky_miss = (0.035, 0.045, 0.065)
 
     def _build_sponza_atrium(self):
@@ -121,7 +157,7 @@ class VectorizedPathTracer:
         banner_red = (0.82, 0.22, 0.18)
         banner_blue = (0.20, 0.36, 0.76)
         banner_green = (0.20, 0.58, 0.34)
-        lantern_emit = (6.5, 4.0, 1.8)
+        lantern_emit = (2.6, 1.4, 0.55)
 
         self.obbs = [
             ObbPrimitive((0.0, -0.125, 0.0), (18.0, 0.25, 11.0), 0.0, limestone),  # Courtyard floor
@@ -162,10 +198,7 @@ class VectorizedPathTracer:
             self.spheres.append(SpherePrimitive((lx, 1.55, lz), 0.21, (1.0, 0.82, 0.42), lantern_emit))
 
         self.area_light_center = None
-        sun = np.array([0.55, 0.82, 0.45], dtype=np.float32)
-        sun /= np.linalg.norm(sun)
-        self.sun_dir = tuple(sun.tolist())
-        self.sun_radiance = (2.7, 2.42, 2.02)
+        self.has_tod_sun = True
         self.sky_miss = (0.20, 0.31, 0.48)
 
     def _upload_to_device(self):
@@ -349,7 +382,9 @@ class VectorizedPathTracer:
         return F.normalize(t * x[:, None] + b * y[:, None] + n * z[:, None], dim=-1)
 
     @torch.no_grad()
-    def eval_direct_nee(self, pos: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    def eval_direct_nee(self, pos: torch.Tensor, n: torch.Tensor,
+                        sun_dir: torch.Tensor | None = None,
+                        sun_rad: torch.Tensor | None = None) -> torch.Tensor:
         B = pos.shape[0]
         dev = pos.device
         out = torch.zeros((B, 3), device=dev)
@@ -379,15 +414,16 @@ class VectorizedPathTracer:
                         geom = (ndotl * light_cos * area) / (math.pi * dist2 + 0.05)
                         out += 0.25 * rad * (geom * (vis_mask & unoccluded).float())[:, None]
 
-        if self.sun_dir is not None:
-            sun = torch.tensor(self.sun_dir, dtype=torch.float32, device=dev)[None, :].expand(B, 3)
-            ndotl = (n * sun).sum(dim=-1).clamp(min=0.0)
-            hit, _, _, _, _, _ = self.intersect(pos + n * 1e-3, sun, max_t=100.0)
-            vis = (~hit) & (ndotl > 1e-4)
-            rad = torch.tensor(self.sun_radiance, device=dev)[None, :]
-            out += (rad / math.pi) * (ndotl * vis.float())[:, None]
+        if self.has_tod_sun and sun_dir is not None and sun_rad is not None:
+            ndotl = (n * sun_dir).sum(dim=-1).clamp(min=0.0)
+            has_sun = (sun_rad.sum(dim=-1) > 1e-4) & (ndotl > 1e-4)
+            if has_sun.any():
+                hit, _, _, _, _, _ = self.intersect(pos + n * 1e-3, sun_dir, max_t=100.0)
+                vis = (~hit) & has_sun
+                out += (sun_rad * (0.88 / math.pi)) * (ndotl * vis.float())[:, None]
 
-            for lpos in ((-4.0, 1.7, -2.4), (1.6, 1.7, 2.4)):
+            # All 4 corridor pedestal lanterns (localized cozy warm pools matched 1:1 with gbuffer_pbr.frag!)
+            for lpos in ((-4.0, 1.7, -2.4), (-1.2, 1.7, 2.4), (1.6, 1.7, -2.4), (4.4, 1.7, 2.4)):
                 lp = torch.tensor(lpos, device=dev)[None, :]
                 to_l = lp - pos
                 d2 = (to_l * to_l).sum(dim=-1)
@@ -396,18 +432,18 @@ class VectorizedPathTracer:
                 nl = (n * L).sum(dim=-1).clamp(min=0.0)
                 hit_l, ht_l, _, _, _, _ = self.intersect(pos + n * 1e-3, L, max_t=20.0)
                 vis_l = ((~hit_l) | (ht_l >= (d - 0.3))) & (nl > 1e-4)
-                lrad = torch.tensor((1.2, 0.72, 0.34), device=dev)[None, :] * (8.0 / (d2 + 1.2))[:, None]
+                lrad = torch.tensor((1.35, 0.72, 0.28), device=dev)[None, :] * (2.6 / (d2 + 0.8))[:, None]
                 out += (lrad / math.pi) * (nl * vis_l.float())[:, None]
 
         return out
 
     @torch.no_grad()
     def trace_indirect_irradiance(self, pos: torch.Tensor, normal: torch.Tensor,
+                                  sun_dir: torch.Tensor, sun_rad: torch.Tensor, sky_rad: torch.Tensor,
                                   spp: int = 256, max_bounces: int = 4, batch_rays: int = 131072) -> torch.Tensor:
         N = pos.shape[0]
         dev = self.device
         accum = torch.zeros((N, 3), device=dev)
-        sky = torch.tensor(self.sky_miss, dtype=torch.float32, device=dev)[None, :]
 
         pts_per_chunk = max(128, batch_rays // spp)
         for s in range(0, N, pts_per_chunk):
@@ -415,6 +451,9 @@ class VectorizedPathTracer:
             C = e - s
             p0 = pos[s:e].repeat_interleave(spp, dim=0)
             n0 = normal[s:e].repeat_interleave(spp, dim=0)
+            sd0 = sun_dir[s:e].repeat_interleave(spp, dim=0)
+            sr0 = sun_rad[s:e].repeat_interleave(spp, dim=0)
+            sky0 = sky_rad[s:e].repeat_interleave(spp, dim=0)
 
             ro = p0 + n0 * 3e-3
             rd = self.sample_cosine_hemisphere(n0)
@@ -429,7 +468,7 @@ class VectorizedPathTracer:
 
                 missed = alive & (~hit)
                 if missed.any():
-                    radiance += torch.where(missed[:, None], throughput * sky, torch.zeros_like(radiance))
+                    radiance += torch.where(missed[:, None], throughput * sky0, torch.zeros_like(radiance))
 
                 hit_alive = alive & hit
                 is_emitter = hemit.sum(dim=-1) > 1e-3
@@ -441,7 +480,7 @@ class VectorizedPathTracer:
 
                 surf_hit = hit_alive & (~is_emitter)
                 if surf_hit.any():
-                    direct_over_pi = self.eval_direct_nee(hp, hn)
+                    direct_over_pi = self.eval_direct_nee(hp, hn, sd0, sr0)
                     contrib = throughput * halb * direct_over_pi
                     radiance += torch.where(surf_hit[:, None], contrib, torch.zeros_like(radiance))
 
@@ -565,18 +604,18 @@ class VectorizedPathTracer:
 
 
 # ==============================================================================
-# 2. Hybrid GPU Tri-Plane (3x 64x64x4) + NPU Pure Conv1x1 Residual MLP
+# 2. Hybrid GPU Tri-Plane (3x 64x64x4) + NPU Pure Conv1x1 Residual MLP (32->64->64->64->3)
 # ==============================================================================
 class NpuConvDecoder(nn.Module):
-    """Pure Conv2d(1x1) + ReLU + Add decoder exported directly to .onnx for 100% native NPU speed."""
+    """Pure Conv2d(1x1) + ReLU + Add decoder (32->64->64->64->3 = 41.5 KB) exported to .onnx."""
 
     def __init__(self):
         super().__init__()
-        self.c1 = nn.Conv2d(24, 48, kernel_size=1)
-        self.c2 = nn.Conv2d(48, 48, kernel_size=1)
-        self.c3 = nn.Conv2d(48, 48, kernel_size=1)
-        self.c4 = nn.Conv2d(48, 3, kernel_size=1)
-        nn.init.constant_(self.c4.bias, 0.12)
+        self.c1 = nn.Conv2d(32, 64, kernel_size=1)
+        self.c2 = nn.Conv2d(64, 64, kernel_size=1)
+        self.c3 = nn.Conv2d(64, 64, kernel_size=1)
+        self.c4 = nn.Conv2d(64, 3, kernel_size=1)
+        nn.init.constant_(self.c4.bias, 0.10)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h1 = F.relu(self.c1(x))
@@ -589,19 +628,20 @@ class NpuConvDecoder(nn.Module):
 
 
 class TriPlaneNeuralGi(nn.Module):
-    """Jointly trains GPU Tri-Plane 2D textures (96 KB FP16) + NPU Conv1x1 MLP (24 KB)."""
+    """Jointly trains GPU Tri-Plane PRT textures (96 KB FP16) + NPU Conv1x1 TOD MLP (41.5 KB)."""
 
     def __init__(self, res: int = TRI_RES):
         super().__init__()
         self.res = res
-        # Zero init so Tri-Planes start perfectly smooth and only grow where real GI variation exists
+        # Zero init so Tri-Planes start perfectly smooth and only grow where real GI/PRT variation exists
         self.tri_xy = nn.Parameter(torch.zeros(1, 4, res, res))
         self.tri_xz = nn.Parameter(torch.zeros(1, 4, res, res))
         self.tri_yz = nn.Parameter(torch.zeros(1, 4, res, res))
         self.decoder = NpuConvDecoder()
 
-    def encode_24(self, p: torch.Tensor, n: torch.Tensor, use_fp16_planes: bool = False) -> torch.Tensor:
-        """Exact mathematical match to shaders/gi_pack.comp (align_corners=False, border clamp)."""
+    def encode_32(self, p: torch.Tensor, n: torch.Tensor, tod_feat: torch.Tensor,
+                  use_fp16_planes: bool = False) -> torch.Tensor:
+        """Exact mathematical match to shaders/gi_pack.comp (32 channels, align_corners=False)."""
         pi = math.pi
         s1 = torch.sin(pi * p)
         c1 = torch.cos(pi * p)
@@ -621,10 +661,11 @@ class TriPlaneNeuralGi(nn.Module):
         f_xz = F.grid_sample(txz, g_xz, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0, :].T
         f_yz = F.grid_sample(tyz, g_yz, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0, :].T
 
-        return torch.cat([p, n, s1, c1, f_xy, f_xz, f_yz], dim=-1)
+        return torch.cat([p, n, s1, c1, f_xy, f_xz, f_yz, tod_feat], dim=-1)
 
-    def forward(self, p: torch.Tensor, n: torch.Tensor, use_fp16_planes: bool = False) -> torch.Tensor:
-        x = self.encode_24(p, n, use_fp16_planes=use_fp16_planes)
+    def forward(self, p: torch.Tensor, n: torch.Tensor, tod_feat: torch.Tensor,
+                use_fp16_planes: bool = False) -> torch.Tensor:
+        x = self.encode_32(p, n, tod_feat, use_fp16_planes=use_fp16_planes)
         return self.decoder(x[:, :, None, None]).squeeze(-1).squeeze(-1)
 
     def tv_smoothness_loss(self) -> torch.Tensor:
@@ -672,10 +713,11 @@ def normalize_pos_and_normal(pos: torch.Tensor, normal: torch.Tensor,
     return p, n
 
 
-def evaluate_quantization_metrics(model: TriPlaneNeuralGi, val_p: torch.Tensor, val_n: torch.Tensor, val_y: torch.Tensor):
+def evaluate_quantization_metrics(model: TriPlaneNeuralGi, val_p: torch.Tensor, val_n: torch.Tensor,
+                                  val_tod: torch.Tensor, val_y: torch.Tensor):
     model.eval()
     with torch.no_grad():
-        x32 = model.encode_24(val_p, val_n, use_fp16_planes=True)  # Reflects actual GPU RGBA16F Tri-Planes!
+        x32 = model.encode_32(val_p, val_n, val_tod, use_fp16_planes=True)  # Reflects actual GPU RGBA16F Tri-Planes!
         pred32 = model.decoder(x32[:, :, None, None]).squeeze(-1).squeeze(-1)
         mse32 = F.mse_loss(pred32, val_y).item()
         mae32 = F.l1_loss(pred32, val_y).item()
@@ -700,7 +742,7 @@ def evaluate_quantization_metrics(model: TriPlaneNeuralGi, val_p: torch.Tensor, 
         pred8 = d8(x32[:, :, None, None]).squeeze(-1).squeeze(-1)
         psnr8 = 10.0 * math.log10(1.0 / max(F.mse_loss(pred8, val_y).item(), 1e-8))
 
-    print(f"  [Eval] FP16-TriPlane + NPU MLP: FP32 PSNR={psnr32:.2f} dB (MAE={mae32:.4f}) | FP16 PSNR={psnr16:.2f} dB | INT8-W PSNR={psnr8:.2f} dB")
+    print(f"  [Eval] FP16-TriPlane + NPU TOD MLP: FP32 PSNR={psnr32:.2f} dB (MAE={mae32:.4f}) | FP16 PSNR={psnr16:.2f} dB | INT8-W PSNR={psnr8:.2f} dB")
 
 
 def export_and_verify_onnx(decoder: NpuConvDecoder, onnx_path: str):
@@ -711,7 +753,7 @@ def export_and_verify_onnx(decoder: NpuConvDecoder, onnx_path: str):
     dec_cpu.load_state_dict({k: v.detach().cpu() for k, v in decoder.state_dict().items()})
     dec_cpu.eval()
 
-    dummy = torch.randn(1, 24, 180, 320, dtype=torch.float32)
+    dummy = torch.randn(1, 32, 180, 320, dtype=torch.float32)
     torch.onnx.export(
         dec_cpu,
         dummy,
@@ -723,7 +765,7 @@ def export_and_verify_onnx(decoder: NpuConvDecoder, onnx_path: str):
         do_constant_folding=True,
     )
 
-    test_in = np.random.randn(1, 24, 96, 168).astype(np.float32)
+    test_in = np.random.randn(1, 32, 96, 168).astype(np.float32)
     with torch.no_grad():
         ref = dec_cpu(torch.from_numpy(test_in)).numpy()
     sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
@@ -732,37 +774,69 @@ def export_and_verify_onnx(decoder: NpuConvDecoder, onnx_path: str):
     print(f"  [ONNX] Exported {onnx_path} ({os.path.getsize(onnx_path) / 1024.0:.1f} KB), verified max_abs_err={max_diff:.2e}")
 
 
+def sample_tod_conditions(pt: VectorizedPathTracer, n_pts: int, device: torch.device):
+    """Build per-sample (sun_dir, sun_rad, sky_rad, tod_feat[8]) covering full 5:00..20:00 TOD arc."""
+    if pt.has_tod_sun:
+        # Stratified TOD sampling:
+        #   70% uniform continuous [5.0, 20.0]
+        #   15% anchored on default static hour 10.2 (+/- 0.25h) so TOD-Off stays razor-sharp
+        #   15% focused on rapid-transition Dawn [6.0, 7.2], Sunset [16.8, 18.0], and Night [19.0, 20.0]
+        r = torch.rand(n_pts, device=device)
+        hours = 5.0 + torch.rand(n_pts, device=device) * 15.0
+        m_def = (r >= 0.70) & (r < 0.85)
+        hours[m_def] = 10.2 + (torch.rand(int(m_def.sum().item()), device=device) - 0.5) * 0.5
+        m_dawn = (r >= 0.85) & (r < 0.90)
+        hours[m_dawn] = 6.0 + torch.rand(int(m_dawn.sum().item()), device=device) * 1.2
+        m_sunset = (r >= 0.90) & (r < 0.95)
+        hours[m_sunset] = 16.8 + torch.rand(int(m_sunset.sum().item()), device=device) * 1.2
+        m_night = (r >= 0.95)
+        hours[m_night] = 19.0 + torch.rand(int(m_night.sum().item()), device=device) * 1.0
+
+        sun_dir, sun_rad, sky_rad = compute_tod_lighting_torch(hours)
+    else:
+        # Indoor scene (Cornell Box): constant neutral conditioning channels
+        sun_dir = torch.tensor([[0.0, 1.0, 0.0]], device=device).expand(n_pts, 3)
+        sun_rad = torch.zeros((n_pts, 3), device=device)
+        sky_rad = torch.tensor([pt.sky_miss], dtype=torch.float32, device=device).expand(n_pts, 3)
+
+    tod_feat = torch.cat([sun_dir, sun_rad / 3.5, sky_rad[:, 0:1], sky_rad[:, 2:3]], dim=-1)
+    return sun_dir, sun_rad, sky_rad, tod_feat
+
+
 def train_scene(scene_name: str, out_dir: str, samples: int, spp: int, epochs: int, device: torch.device):
-    print(f"\n================ Training Hybrid Tri-Plane + NPU GI: {scene_name} ================")
+    print(f"\n================ Training Hybrid Tri-Plane + NPU TOD GI: {scene_name} ================")
     t0 = time.time()
     pt = VectorizedPathTracer(scene_name, device)
 
-    print(f"  Sampling {samples} points (with buried-point rejection) & tracing {spp} spp x 4 bounces on {device}...")
-    pos, nrm = pt.sample_scene_surfaces(samples)
-    gt_gi = pt.trace_indirect_irradiance(pos, nrm, spp=spp, max_bounces=4)
-    print(f"  Path traced {pos.shape[0]} clean exterior points in {time.time() - t0:.2f}s "
+    scene_samples = int(samples * 1.6) if pt.has_tod_sun else samples
+    scene_spp = max(256, int(spp * 0.75)) if pt.has_tod_sun else spp
+    print(f"  Sampling {scene_samples} points (buried-point rejection + {'full 5..20h TOD' if pt.has_tod_sun else 'indoor'}) "
+          f"& tracing {scene_spp} spp x 4 bounces on {device}...")
+    pos, nrm = pt.sample_scene_surfaces(scene_samples)
+    sun_dir, sun_rad, sky_rad, tod_feat = sample_tod_conditions(pt, pos.shape[0], device)
+    gt_gi = pt.trace_indirect_irradiance(pos, nrm, sun_dir, sun_rad, sky_rad, spp=scene_spp, max_bounces=4)
+    print(f"  Path traced {pos.shape[0]} clean exterior samples in {time.time() - t0:.2f}s "
           f"(GI mean={gt_gi.mean(dim=0).tolist()}, max={gt_gi.max().item():.2f})")
 
     p_norm, n_norm = normalize_pos_and_normal(pos, nrm, pt.aabb_center, pt.aabb_half)
 
     perm = torch.randperm(p_norm.shape[0], device=device)
-    n_val = max(2048, int(p_norm.shape[0] * 0.08))
+    n_val = max(4096, int(p_norm.shape[0] * 0.08))
     val_idx, tr_idx = perm[:n_val], perm[n_val:]
 
-    tr_p, tr_n, tr_y = p_norm[tr_idx], n_norm[tr_idx], gt_gi[tr_idx]
-    val_p, val_n, val_y = p_norm[val_idx], n_norm[val_idx], gt_gi[val_idx]
+    tr_p, tr_n, tr_tod, tr_y = p_norm[tr_idx], n_norm[tr_idx], tod_feat[tr_idx], gt_gi[tr_idx]
+    val_p, val_n, val_tod, val_y = p_norm[val_idx], n_norm[val_idx], tod_feat[val_idx], gt_gi[val_idx]
 
     model = TriPlaneNeuralGi(res=TRI_RES).to(device)
     opt = torch.optim.AdamW([
-        {"params": [model.tri_xy, model.tri_xz, model.tri_yz], "lr": 5.0e-3, "weight_decay": 5e-4},
-        {"params": model.decoder.parameters(), "lr": 3.0e-3, "weight_decay": 2e-4},
+        {"params": [model.tri_xy, model.tri_xz, model.tri_yz], "lr": 5.0e-3, "weight_decay": 4e-4},
+        {"params": model.decoder.parameters(), "lr": 3.0e-3, "weight_decay": 1.5e-4},
     ])
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=8e-5)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=6e-5)
 
     batch_size = 4096
     t_train = time.time()
-    # Properly scaled smoothness weight (matches loss scale ~0.015 so texels stay silky-smooth!)
-    tv_weight = 0.25 if scene_name == "cornell" else 0.12
+    tv_weight = 0.22 if scene_name == "cornell" else 0.08
     for ep in range(1, epochs + 1):
         model.train()
         order = torch.randperm(tr_p.shape[0], device=device)
@@ -770,10 +844,13 @@ def train_scene(scene_name: str, out_dir: str, samples: int, spp: int, epochs: i
         steps = 0
         for i in range(0, tr_p.shape[0], batch_size):
             b = order[i:i + batch_size]
-            pred = model(tr_p[b], tr_n[b], use_fp16_planes=False)
+            pred = model(tr_p[b], tr_n[b], tr_tod[b], use_fp16_planes=False)
             yb = tr_y[b]
-            rel_denom = (pred.detach().clamp(min=0.0) ** 2 + 0.04)
-            loss = ((pred - yb) ** 2 / rel_denom).mean() + 0.45 * F.mse_loss(pred, yb) + tv_weight * model.tv_smoothness_loss()
+            # Tighter dark-corridor relative denominator (+0.012) + gamma perceptual L1 suppresses dark color tint!
+            rel_denom = (pred.detach().clamp(min=0.0) ** 2 + 0.012)
+            rel_l2 = ((pred - yb) ** 2 / rel_denom).mean()
+            gamma_l1 = F.l1_loss(torch.sqrt(pred.clamp(min=0.0) + 1e-4), torch.sqrt(yb + 1e-4))
+            loss = rel_l2 + 0.45 * F.mse_loss(pred, yb) + 0.18 * gamma_l1 + tv_weight * model.tv_smoothness_loss()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -789,7 +866,7 @@ def train_scene(scene_name: str, out_dir: str, samples: int, spp: int, epochs: i
             tp.clamp_(-6.0, 6.0)
 
     print(f"  Training complete in {time.time() - t_train:.2f}s")
-    evaluate_quantization_metrics(model, val_p, val_n, val_y)
+    evaluate_quantization_metrics(model, val_p, val_n, val_tod, val_y)
 
     os.makedirs(out_dir, exist_ok=True)
     mnrw_path = os.path.join(out_dir, f"default_{scene_name}_gi.mnrw")
@@ -801,12 +878,12 @@ def train_scene(scene_name: str, out_dir: str, samples: int, spp: int, epochs: i
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train Hybrid GPU Tri-Plane + NPU Conv1x1 Neural GI")
+    parser = argparse.ArgumentParser(description="Train Hybrid GPU Tri-Plane + NPU Conv1x1 TOD Neural GI")
     parser.add_argument("--scene", choices=["cornell", "sponza", "all"], default="all")
     parser.add_argument("--out-dir", default="assets/weights")
     parser.add_argument("--samples", type=int, default=200000)
     parser.add_argument("--spp", type=int, default=384)
-    parser.add_argument("--epochs", type=int, default=90)
+    parser.add_argument("--epochs", type=int, default=110)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
