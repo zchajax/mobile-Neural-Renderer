@@ -20,6 +20,7 @@ namespace mnr {
 
 class ShadowMapPass;
 class GBufferPbrPass;
+class TranslucentPass;
 class NeuralUpscalePass;
 class NeuralMaterialMlpPass;
 class CompositePass;
@@ -81,6 +82,7 @@ private:
     // Direct pointers to default passes (owned by mGraph)
     ShadowMapPass* mShadowPass = nullptr;
     GBufferPbrPass* mGBufferPass = nullptr;
+    TranslucentPass* mTranslucentPass = nullptr;
     NeuralUpscalePass* mUpscalePass = nullptr;
     NeuralMaterialMlpPass* mMlpPass = nullptr;
     CompositePass* mCompositePass = nullptr;

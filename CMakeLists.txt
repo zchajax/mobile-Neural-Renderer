@@ -41,6 +41,7 @@ set(MNR_CORE_SOURCES
     src/neural/NeuralWeightBank.cpp
     src/passes/ShadowMapPass.cpp
     src/passes/GBufferPbrPass.cpp
+    src/passes/TranslucentPass.cpp
     src/passes/NeuralUpscalePass.cpp
     src/passes/NeuralMaterialMlpPass.cpp
     src/passes/CompositePass.cpp

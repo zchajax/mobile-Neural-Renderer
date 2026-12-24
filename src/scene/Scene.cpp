@@ -400,6 +400,17 @@ void Scene::BuildSubPixelStressScene(VulkanContext& ctx) {
         mObjects.push_back(orb);
     }
 
+    // 6. Translucent tinted glass barrier in front of thin grates (classic TAA / NSS translucency test!)
+    {
+        SceneObject glass{};
+        glass.meshIndex = boxMesh;
+        glass.basePos = {-2.15f, 1.55f, -1.6f};
+        glass.scale = {2.1f, 2.7f, 0.05f};
+        glass.rotationEulerDeg = {0.0f, 12.0f, 0.0f};
+        glass.material = {{0.28f, 0.78f, 0.96f, 0.28f}, 0.08f, 0.0f, 0.05f, 0};
+        mObjects.push_back(glass);
+    }
+
     mCameraTarget = {0.0f, 1.75f, -0.8f};
     mCameraDistance = 7.4f;
     mCameraYawDeg = 14.0f;
@@ -466,14 +477,14 @@ void Scene::BuildCornellBoxScene(VulkanContext& ctx) {
         mObjects.push_back(mirror);
     }
 
-    // Matte clay diffuse probe sphere on floor (color-bleeding probe near red wall)
+    // Translucent glass sphere on floor (classic Cornell refractive/translucency GI probe)
     {
-        SceneObject clay{};
-        clay.meshIndex = sphereMesh;
-        clay.basePos = {-1.25f, 0.55f, 1.25f};
-        clay.scale = glm::vec3(1.1f);
-        clay.material = {{0.88f, 0.87f, 0.85f, 1.0f}, 0.88f, 0.0f, 0.0f, 0};
-        mObjects.push_back(clay);
+        SceneObject glassSphere{};
+        glassSphere.meshIndex = sphereMesh;
+        glassSphere.basePos = {-1.25f, 0.60f, 1.25f};
+        glassSphere.scale = glm::vec3(1.2f);
+        glassSphere.material = {{0.76f, 0.94f, 1.0f, 0.28f}, 0.06f, 0.0f, 0.0f, 0};
+        mObjects.push_back(glassSphere);
     }
 
     // Subtle floating GI dynamic probe orb
@@ -608,6 +619,10 @@ void Scene::BuildSponzaAtriumScene(VulkanContext& ctx) {
         addPart(sphereMesh, {lx, 1.55f, lz}, {0.65f, 0.65f, 0.65f}, lanternMat);
     }
 
+    // Translucent stained-glass arch partitions across two nave bays (tests Sponza translucency + depth layering)
+    addPart(boxMesh, { 4.2f, 2.0f, -1.75f}, {0.06f, 3.2f, 2.2f}, {{0.95f, 0.58f, 0.22f, 0.30f}, 0.10f, 0.0f, 0.12f, 0});
+    addPart(boxMesh, { 4.2f, 2.0f,  1.75f}, {0.06f, 3.2f, 2.2f}, {{0.24f, 0.72f, 0.96f, 0.30f}, 0.10f, 0.0f, 0.12f, 0});
+
     // Gliding motion-vector lantern orb down the nave
     {
         SceneObject orb{};
@@ -705,6 +720,22 @@ void Scene::BuildMaterialGalleryScene(VulkanContext& ctx) {
         t.animated = true;
         t.spinSpeed = side * 0.65f;
         mObjects.push_back(t);
+    }
+
+    // Three translucent glass material showcase panes (Clear, Frosted Cyan, Warm Amber)
+    const glm::vec4 glassCols[3] = {
+        {0.85f, 0.94f, 1.00f, 0.22f},
+        {0.25f, 0.82f, 0.96f, 0.36f},
+        {0.98f, 0.62f, 0.24f, 0.42f}
+    };
+    const float glassRough[3] = {0.05f, 0.22f, 0.12f};
+    for (int i = 0; i < 3; ++i) {
+        SceneObject g{};
+        g.meshIndex = boxMesh;
+        g.basePos = {-2.4f + i * 2.4f, 1.25f, 2.45f};
+        g.scale = {1.5f, 1.9f, 0.05f};
+        g.material = {glassCols[i], glassRough[i], 0.0f, 0.04f, 0};
+        mObjects.push_back(g);
     }
 
     mCameraTarget = {0.0f, 2.7f, 0.0f};

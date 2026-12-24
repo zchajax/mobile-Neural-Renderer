@@ -6,6 +6,7 @@
 #include "passes/NeuralMaterialMlpPass.h"
 #include "passes/NeuralUpscalePass.h"
 #include "passes/ShadowMapPass.h"
+#include "passes/TranslucentPass.h"
 #include "research/DatasetDumper.h"
 #include "rhi/VulkanResources.h"
 
@@ -81,6 +82,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     // Build UE RDG-inspired default research pipeline
     mShadowPass = mGraph.AddPass<ShadowMapPass>();
     mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
+    mTranslucentPass = mGraph.AddPass<TranslucentPass>();
     mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
     mMlpPass = mGraph.AddPass<NeuralMaterialMlpPass>();
     mCompositePass = mGraph.AddPass<CompositePass>();

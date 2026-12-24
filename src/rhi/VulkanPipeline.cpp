@@ -93,7 +93,17 @@ VkPipeline CreateGraphicsPipeline(VulkanContext& ctx, const GraphicsPipelineDesc
     for (auto& a : blendAtts) {
         a.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-        a.blendEnable = VK_FALSE;
+        if (desc.alphaBlend) {
+            a.blendEnable = VK_TRUE;
+            a.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            a.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            a.colorBlendOp = VK_BLEND_OP_ADD;
+            a.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            a.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            a.alphaBlendOp = VK_BLEND_OP_ADD;
+        } else {
+            a.blendEnable = VK_FALSE;
+        }
     }
 
     VkPipelineColorBlendStateCreateInfo cb{};
