@@ -23,6 +23,8 @@ class GBufferPbrPass;
 class TranslucentPass;
 class NeuralUpscalePass;
 class NeuralMaterialMlpPass;
+class TaaPass;
+class BloomPass;
 class CompositePass;
 
 struct AppConfig {
@@ -85,6 +87,8 @@ private:
     TranslucentPass* mTranslucentPass = nullptr;
     NeuralUpscalePass* mUpscalePass = nullptr;
     NeuralMaterialMlpPass* mMlpPass = nullptr;
+    TaaPass* mTaaPass = nullptr;
+    BloomPass* mBloomPass = nullptr;
     CompositePass* mCompositePass = nullptr;
 
     VkCommandPool mCmdPool = VK_NULL_HANDLE;
@@ -96,6 +100,7 @@ private:
     RenderSettings mSettings;
     float mAppliedRenderScale = 0.5f;
     NeuralMode mLastNeuralMode = NeuralMode::TemporalUpscale;
+    bool mLastTaaEnabled = false;
     VkExtent2D mPendingExtent{1280, 720};
     bool mPendingResize = false;
     bool mVsync = true;

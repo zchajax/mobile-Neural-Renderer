@@ -44,6 +44,8 @@ set(MNR_CORE_SOURCES
     src/passes/TranslucentPass.cpp
     src/passes/NeuralUpscalePass.cpp
     src/passes/NeuralMaterialMlpPass.cpp
+    src/passes/TaaPass.cpp
+    src/passes/BloomPass.cpp
     src/passes/CompositePass.cpp
     src/research/DatasetDumper.cpp
     src/research/BenchmarkRunner.cpp

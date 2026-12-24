@@ -4,42 +4,84 @@
 layout(location = 0) in vec2 inUv;
 
 layout(set = 0, binding = 0) uniform sampler2D uBaselineColor;
-layout(set = 0, binding = 1) uniform sampler2D uNeuralColor;
+layout(set = 0, binding = 1) uniform sampler2D uResolvedColor;
 layout(set = 0, binding = 2) uniform sampler2D uAlbedo;
 layout(set = 0, binding = 3) uniform sampler2D uNormalRoughness;
 layout(set = 0, binding = 4) uniform sampler2D uMotionVectors;
 layout(set = 0, binding = 5) uniform sampler2D uDepth;
+layout(set = 0, binding = 6) uniform sampler2D uBloom;
 
-// 48 bytes (well under 128B mobile Vulkan 1.1 limit)
+// 64 bytes (half of 128B mobile Vulkan 1.1 push constant limit)
 layout(push_constant) uniform CompositePush {
-    vec4 params;          // x = debugViewMode, y = splitPosition, z = exposure, w = neuralActive
+    vec4 params;          // x = debugViewMode, y = splitPosition, z = exposure, w = resolvedActive
     vec4 jitterAndScreen; // xy = jitterUv, z = displayWidth, w = displayHeight
     vec4 loupeParams;     // xy = loupeCenterUv, z = loupeZoom (<= 1.0 disabled), w = unused
+    vec4 postParams;      // x = bloomIntensity (0 if off), y = tonemapMode (0=ACES,1=Neutral,2=Reinhard,3=None), z = vignetteStrength, w = postEnabled
 } uPC;
 
 layout(location = 0) out vec4 outColor;
 
-vec3 ToneAndSrgb(vec3 hdr, float exposure) {
-    return LinearToSrgb(AcesTonemap(max(hdr * exposure, vec3(0.0))));
+// Khronos PBR Neutral Tonemapper (Unity URP / glTF reference - minimal hue shift on mobile)
+vec3 NeutralTonemap(vec3 color) {
+    const float startCompression = 0.8 - 0.04;
+    const float desaturation = 0.15;
+    float x = min(color.r, min(color.g, color.b));
+    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    color -= offset;
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak < startCompression) return clamp(color, 0.0, 1.0);
+    float d = 1.0 - startCompression;
+    float newPeak = 1.0 - d * d / (peak + d - startCompression);
+    color *= newPeak / peak;
+    float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+    return clamp(mix(color, vec3(newPeak), g), 0.0, 1.0);
 }
 
-vec3 EvalView(vec2 uv, int mode, float splitPos, float exposure, bool neuralActive) {
+vec3 ReinhardTonemap(vec3 c) {
+    return c / (vec3(1.0) + c);
+}
+
+vec3 ApplyPostAndSrgb(vec3 hdr, vec2 uv) {
+    vec3 col = max(hdr, vec3(0.0));
+    if (uPC.postParams.w > 0.5) {
+        if (uPC.postParams.x > 0.001) {
+            col += texture(uBloom, uv).rgb * uPC.postParams.x;
+        }
+        col *= uPC.params.z; // exposure
+        int tm = int(uPC.postParams.y + 0.5);
+        if (tm == 0) col = AcesTonemap(col);
+        else if (tm == 1) col = NeutralTonemap(col);
+        else if (tm == 2) col = ReinhardTonemap(col);
+        else col = clamp(col, 0.0, 1.0);
+
+        if (uPC.postParams.z > 0.001) {
+            vec2 d = (uv - 0.5) * 1.45;
+            float vig = clamp(1.0 - dot(d, d) * uPC.postParams.z, 0.25, 1.0);
+            col *= vig;
+        }
+    } else {
+        col = clamp(col * uPC.params.z, 0.0, 1.0);
+    }
+    return LinearToSrgb(col);
+}
+
+vec3 EvalView(vec2 uv, int mode, float splitPos, bool resolvedActive) {
     vec2 lowUv = clamp(uv - uPC.jitterAndScreen.xy, vec2(0.0), vec2(1.0));
     vec3 baselineHdr = texture(uBaselineColor, lowUv).rgb;
-    vec3 neuralHdr = neuralActive ? texture(uNeuralColor, uv).rgb : baselineHdr;
+    vec3 resolvedHdr = resolvedActive ? texture(uResolvedColor, uv).rgb : baselineHdr;
 
     if (mode == 0) {
-        return ToneAndSrgb(neuralHdr, exposure);
+        return ApplyPostAndSrgb(resolvedHdr, uv);
     } else if (mode == 1) {
-        vec3 chosen = (uv.x < splitPos) ? baselineHdr : neuralHdr;
-        vec3 srgb = ToneAndSrgb(chosen, exposure);
+        vec3 chosen = (uv.x < splitPos) ? baselineHdr : resolvedHdr;
+        vec3 srgb = ApplyPostAndSrgb(chosen, uv);
         float distPx = abs(uv.x - splitPos) * max(uPC.jitterAndScreen.z, 1.0);
         if (distPx < 1.25) {
             srgb = mix(srgb, vec3(0.85, 0.96, 1.0), 0.85);
         }
         return srgb;
     } else if (mode == 2) {
-        return ToneAndSrgb(baselineHdr, exposure);
+        return ApplyPostAndSrgb(baselineHdr, uv);
     } else if (mode == 3) {
         return LinearToSrgb(texture(uAlbedo, lowUv).rgb);
     } else if (mode == 4) {
@@ -52,33 +94,29 @@ vec3 EvalView(vec2 uv, int mode, float splitPos, float exposure, bool neuralActi
     } else if (mode == 7) {
         return vec3(pow(clamp(texture(uDepth, lowUv).r, 0.0, 1.0), 0.35));
     } else if (mode == 8) {
-        vec3 diff = abs(ToneAndSrgb(neuralHdr, exposure) - ToneAndSrgb(baselineHdr, exposure));
+        vec3 diff = abs(ApplyPostAndSrgb(resolvedHdr, uv) - ApplyPostAndSrgb(baselineHdr, uv));
         return HeatColor(length(diff) * 4.5);
     }
-    return ToneAndSrgb(neuralHdr, exposure);
+    return ApplyPostAndSrgb(resolvedHdr, uv);
 }
 
 void main() {
     int mode = int(uPC.params.x + 0.5);
     float splitPos = uPC.params.y;
-    float exposure = uPC.params.z;
-    bool neuralActive = uPC.params.w > 0.5;
+    bool resolvedActive = uPC.params.w > 0.5;
 
-    vec3 finalSrgb = EvalView(inUv, mode, splitPos, exposure, neuralActive);
+    vec3 finalSrgb = EvalView(inUv, mode, splitPos, resolvedActive);
 
-    // 4K Research Magnifier Loupe (bottom-right picture-in-picture: Left = zoomed Baseline, Right = zoomed Neural)
     float zoom = uPC.loupeParams.z;
     if (zoom > 1.01) {
         vec2 screenSz = max(uPC.jitterAndScreen.zw, vec2(1.0));
         vec2 centerUv = clamp(uPC.loupeParams.xy, vec2(0.05), vec2(0.95));
 
-        // Loupe panel box in bottom-right corner (30% width x 36% height)
         vec2 boxMin = vec2(0.68, 0.61);
         vec2 boxMax = vec2(0.985, 0.975);
         vec2 boxSize = boxMax - boxMin;
         vec2 halfSourceUv = (boxSize * 0.5) / zoom;
 
-        // Draw subtle target reticle box around centerUv on the main viewport
         vec2 dTarget = abs(inUv - centerUv);
         vec2 borderUv = 1.5 / screenSz;
         bool onReticle = (dTarget.x <= halfSourceUv.x + borderUv.x && dTarget.y <= halfSourceUv.y + borderUv.y) &&
@@ -87,22 +125,18 @@ void main() {
             finalSrgb = mix(finalSrgb, vec3(0.2, 0.95, 1.0), 0.85);
         }
 
-        // Render zoomed side-by-side Baseline | Neural inside bottom-right Loupe box
         if (inUv.x >= boxMin.x && inUv.x <= boxMax.x && inUv.y >= boxMin.y && inUv.y <= boxMax.y) {
-            vec2 local = (inUv - boxMin) / boxSize; // [0..1]
-            // Snap zoomed sampling to display pixel grid so pixel sharpness differences are unmistakably clear
+            vec2 local = (inUv - boxMin) / boxSize;
             vec2 srcUv = clamp(centerUv + (local - 0.5) * (boxSize / zoom), vec2(0.0), vec2(1.0));
             vec2 srcLowUv = clamp(srcUv - uPC.jitterAndScreen.xy, vec2(0.0), vec2(1.0));
 
             vec3 baseHdr = texture(uBaselineColor, srcLowUv).rgb;
-            vec3 neuHdr = neuralActive ? texture(uNeuralColor, srcUv).rgb : baseHdr;
-            finalSrgb = ToneAndSrgb((local.x < 0.5) ? baseHdr : neuHdr, exposure);
+            vec3 resHdr = resolvedActive ? texture(uResolvedColor, srcUv).rgb : baseHdr;
+            finalSrgb = ApplyPostAndSrgb((local.x < 0.5) ? baseHdr : resHdr, srcUv);
 
-            // Crisp 2px center split divider inside the Loupe
             if (abs(local.x - 0.5) * boxSize.x * screenSz.x < 1.25) {
                 finalSrgb = vec3(0.2, 0.95, 1.0);
             }
-            // Crisp 2px outer frame border
             vec2 edgePx = min(inUv - boxMin, boxMax - inUv) * screenSz;
             if (edgePx.x < 2.0 || edgePx.y < 2.0) {
                 finalSrgb = vec3(0.88, 0.95, 1.0);

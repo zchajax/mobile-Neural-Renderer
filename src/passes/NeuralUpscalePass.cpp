@@ -141,9 +141,10 @@ void NeuralUpscalePass::Execute(FrameContext& fc) {
     uint32_t gy = (targets.displayExtent.height + 7) / 8;
     vkCmdDispatch(fc.cmd, gx, gy, 1);
 
-    // Transition written output to shader-readable for CompositePass
+    // Transition written output to shader-readable for BloomPass (Compute) & CompositePass (Fragment)
     rhi::TransitionImage(fc.cmd, writeImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_ACCESS_SHADER_READ_BIT);
     targets.historyValid = true;
 }
 

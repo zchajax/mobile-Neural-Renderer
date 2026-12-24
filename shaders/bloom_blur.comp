@@ -1,0 +1,30 @@
+#version 450
+
+// Fast Mobile Separable 9-tap Gaussian Bloom Blur (5 bilinear taps = 9 physical texels!)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uInputBloom;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uOutputBloom;
+
+layout(push_constant) uniform BloomBlurPush {
+    vec4 bloomSizeInvSize;
+    vec4 direction; // xy = (1, 0) horizontal or (0, 1) vertical
+} uPC;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = ivec2(uPC.bloomSizeInvSize.xy + 0.5);
+    if (px.x >= outSize.x || px.y >= outSize.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * uPC.bloomSizeInvSize.zw;
+    vec2 stepUv = uPC.direction.xy * uPC.bloomSizeInvSize.zw;
+
+    // 5-tap linear-sampled Gaussian approximation (covers 9 texels with only 5 texture fetches on mobile!)
+    vec3 acc = texture(uInputBloom, uv).rgb * 0.227027;
+    acc += texture(uInputBloom, clamp(uv + stepUv * 1.384615, vec2(0.0), vec2(1.0))).rgb * 0.316216;
+    acc += texture(uInputBloom, clamp(uv - stepUv * 1.384615, vec2(0.0), vec2(1.0))).rgb * 0.316216;
+    acc += texture(uInputBloom, clamp(uv + stepUv * 3.230769, vec2(0.0), vec2(1.0))).rgb * 0.070270;
+    acc += texture(uInputBloom, clamp(uv - stepUv * 3.230769, vec2(0.0), vec2(1.0))).rgb * 0.070270;
+
+    imageStore(uOutputBloom, px, vec4(acc, 1.0));
+}

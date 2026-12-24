@@ -1,0 +1,45 @@
+#version 450
+#include "common/scene_common.glsl"
+
+// Mobile Quarter-Res Bloom Prefilter (4-tap Karis-weighted soft-knee threshold - UE5 Mobile / Unity URP standard)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uInputHdr;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uBloomOut;
+
+layout(push_constant) uniform BloomPrefilterPush {
+    vec4 bloomSizeInvSize; // xy = bloomExtent, zw = 1 / bloomExtent
+    vec4 params;           // x = threshold, y = knee, z = clampMax
+} uPC;
+
+vec3 SoftThreshold(vec3 c, float threshold, float knee) {
+    float br = max(c.r, max(c.g, c.b));
+    float soft = clamp(br - threshold + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / max(4.0 * knee, 1e-4);
+    float contrib = max(soft, br - threshold) / max(br, 1e-4);
+    return c * max(contrib, 0.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = ivec2(uPC.bloomSizeInvSize.xy + 0.5);
+    if (px.x >= outSize.x || px.y >= outSize.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * uPC.bloomSizeInvSize.zw;
+    vec2 halfTexel = 0.25 * uPC.bloomSizeInvSize.zw;
+
+    // 4-tap box downsample with Karis luminance weighting (prevents specular bloom fireflies on mobile!)
+    vec3 s0 = min(max(texture(uInputHdr, uv + vec2(-halfTexel.x, -halfTexel.y)).rgb, vec3(0.0)), vec3(uPC.params.z));
+    vec3 s1 = min(max(texture(uInputHdr, uv + vec2( halfTexel.x, -halfTexel.y)).rgb, vec3(0.0)), vec3(uPC.params.z));
+    vec3 s2 = min(max(texture(uInputHdr, uv + vec2(-halfTexel.x,  halfTexel.y)).rgb, vec3(0.0)), vec3(uPC.params.z));
+    vec3 s3 = min(max(texture(uInputHdr, uv + vec2( halfTexel.x,  halfTexel.y)).rgb, vec3(0.0)), vec3(uPC.params.z));
+
+    float w0 = 1.0 / (1.0 + Luminance(s0));
+    float w1 = 1.0 / (1.0 + Luminance(s1));
+    float w2 = 1.0 / (1.0 + Luminance(s2));
+    float w3 = 1.0 / (1.0 + Luminance(s3));
+
+    vec3 avg = (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / max(w0 + w1 + w2 + w3, 1e-4);
+    vec3 bloom = SoftThreshold(avg, uPC.params.x, uPC.params.y);
+    imageStore(uBloomOut, px, vec4(bloom, 1.0));
+}

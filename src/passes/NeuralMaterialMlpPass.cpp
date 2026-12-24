@@ -117,7 +117,8 @@ void NeuralMaterialMlpPass::Execute(FrameContext& fc) {
     vkCmdDispatch(fc.cmd, gx, gy, 1);
 
     rhi::TransitionImage(fc.cmd, targets.neuralOutput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_ACCESS_SHADER_READ_BIT);
 }
 
 void NeuralMaterialMlpPass::Destroy(VulkanContext& ctx) {

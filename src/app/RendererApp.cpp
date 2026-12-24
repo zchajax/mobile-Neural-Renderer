@@ -1,11 +1,13 @@
 #include "app/RendererApp.h"
 #include "core/FileSystem.h"
 #include "core/Log.h"
+#include "passes/BloomPass.h"
 #include "passes/CompositePass.h"
 #include "passes/GBufferPbrPass.h"
 #include "passes/NeuralMaterialMlpPass.h"
 #include "passes/NeuralUpscalePass.h"
 #include "passes/ShadowMapPass.h"
+#include "passes/TaaPass.h"
 #include "passes/TranslucentPass.h"
 #include "research/DatasetDumper.h"
 #include "rhi/VulkanResources.h"
@@ -85,6 +87,8 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mTranslucentPass = mGraph.AddPass<TranslucentPass>();
     mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
     mMlpPass = mGraph.AddPass<NeuralMaterialMlpPass>();
+    mTaaPass = mGraph.AddPass<TaaPass>();
+    mBloomPass = mGraph.AddPass<BloomPass>();
     mCompositePass = mGraph.AddPass<CompositePass>();
 
     mGraph.InitializeAll(mCtx, mTargets, outputFormat);
@@ -308,8 +312,9 @@ void RendererApp::RenderFrame() {
         mStatusBanner = "Reloaded .mnrw weights cleanly.";
     }
 
-    if (mSettings.neuralMode != mLastNeuralMode) {
+    if (mSettings.neuralMode != mLastNeuralMode || mSettings.enableTaa != mLastTaaEnabled) {
         mLastNeuralMode = mSettings.neuralMode;
+        mLastTaaEnabled = mSettings.enableTaa;
         mTargets.historyValid = false;
     }
 
@@ -333,7 +338,8 @@ void RendererApp::RenderFrame() {
         mScene.Update(dt, mSettings.animateScene);
     }
 
-    bool useJitter = mSettings.enableJitter && (mSettings.neuralMode == NeuralMode::TemporalUpscale);
+    bool useJitter = mSettings.enableJitter &&
+                     (mSettings.neuralMode == NeuralMode::TemporalUpscale || mSettings.enableTaa);
     mCamera.PrepareFrame(mFrameNumber, mTargets.renderExtent, useJitter);
 
     uint32_t imageIndex = 0;

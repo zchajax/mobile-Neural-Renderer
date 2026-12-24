@@ -51,8 +51,8 @@ void CompositePass::CreateRenderPass(VulkanContext& ctx, VkFormat outputFormat, 
 void CompositePass::Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) {
     CreateRenderPass(ctx, outputFormat, ctx.IsHeadless());
 
-    VkDescriptorSetLayoutBinding bindings[6]{};
-    for (int i = 0; i < 6; ++i) {
+    VkDescriptorSetLayoutBinding bindings[7]{};
+    for (int i = 0; i < 7; ++i) {
         bindings[i].binding = static_cast<uint32_t>(i);
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[i].descriptorCount = 1;
@@ -61,11 +61,11 @@ void CompositePass::Initialize(VulkanContext& ctx, const RenderTargets& targets,
 
     VkDescriptorSetLayoutCreateInfo dsl{};
     dsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dsl.bindingCount = 6;
+    dsl.bindingCount = 7;
     dsl.pBindings = bindings;
     MNR_VK_CHECK(vkCreateDescriptorSetLayout(ctx.GetDevice(), &dsl, nullptr, &mDescLayout));
 
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 18};
+    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 21};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.maxSets = 3;
@@ -109,17 +109,18 @@ void CompositePass::UpdateDescriptors(VulkanContext& ctx, const RenderTargets& t
     };
 
     for (int s = 0; s < 3; ++s) {
-        VkDescriptorImageInfo imgs[6] = {
+        VkDescriptorImageInfo imgs[7] = {
             {targets.linearSampler, targets.sceneColor.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {targets.linearSampler, neuralViews[s], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {targets.linearSampler, targets.albedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {targets.linearSampler, targets.normalRoughness.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {targets.nearestSampler, targets.motionVectors.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            {targets.nearestSampler, targets.depth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+            {targets.nearestSampler, targets.depth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {targets.linearSampler, targets.bloomPing.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
         };
 
-        VkWriteDescriptorSet writes[6]{};
-        for (int i = 0; i < 6; ++i) {
+        VkWriteDescriptorSet writes[7]{};
+        for (int i = 0; i < 7; ++i) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = mDescSets[s];
             writes[i].dstBinding = static_cast<uint32_t>(i);
@@ -127,7 +128,7 @@ void CompositePass::UpdateDescriptors(VulkanContext& ctx, const RenderTargets& t
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[i].pImageInfo = &imgs[i];
         }
-        vkUpdateDescriptorSets(ctx.GetDevice(), 6, writes, 0, nullptr);
+        vkUpdateDescriptorSets(ctx.GetDevice(), 7, writes, 0, nullptr);
     }
 }
 
@@ -176,18 +177,22 @@ void CompositePass::Execute(FrameContext& fc) {
     if (fc.swapchainImageIndex >= mFramebuffers.size()) return;
     auto& targets = *fc.targets;
 
-    // Pick which pre-bound descriptor set corresponds to the active neural output
+    // Pick which pre-bound descriptor set holds the resolved HDR color (NSS / TAA / Inline MLP)
     uint32_t descIdx = 2;
-    bool neuralActive = false;
-    if (fc.settings->neuralMode == NeuralMode::TemporalUpscale) {
-        descIdx = targets.historyIndex; // The history buffer written by NeuralUpscalePass this frame
-        neuralActive = true;
+    bool resolvedActive = false;
+    if (fc.settings->neuralMode == NeuralMode::TemporalUpscale || fc.settings->enableTaa) {
+        descIdx = targets.historyIndex; // History buffer just written by NSS or Mobile TAA
+        resolvedActive = true;
     } else if (fc.settings->neuralMode == NeuralMode::InlineMaterialMlp) {
         descIdx = 2; // targets.neuralOutput
-        neuralActive = true;
+        resolvedActive = true;
     } else {
-        // Ensure binding 1 is still in SHADER_READ_ONLY_OPTIMAL when neuralMode == Off
         rhi::TransitionImage(fc.cmd, targets.neuralOutput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+
+    if (!fc.settings->enablePostProcess || !fc.settings->enableBloom) {
+        rhi::TransitionImage(fc.cmd, targets.bloomPing, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
 
@@ -213,7 +218,7 @@ void CompositePass::Execute(FrameContext& fc) {
         static_cast<float>(fc.settings->debugView),
         fc.settings->splitPosition,
         fc.settings->exposure,
-        neuralActive ? 1.0f : 0.0f
+        resolvedActive ? 1.0f : 0.0f
     };
     pc.jitterAndScreen = {
         fc.camera ? fc.camera->GetJitterUv().x : 0.0f,
@@ -226,6 +231,12 @@ void CompositePass::Execute(FrameContext& fc) {
         fc.settings->loupeCenterUv.y,
         fc.settings->enableLoupe ? fc.settings->loupeZoom : 0.0f,
         0.0f
+    };
+    pc.postParams = {
+        fc.settings->enableBloom ? fc.settings->bloomIntensity : 0.0f,
+        static_cast<float>(fc.settings->tonemapMode),
+        fc.settings->enableVignette ? 0.45f : 0.0f,
+        fc.settings->enablePostProcess ? 1.0f : 0.0f
     };
     vkCmdPushConstants(fc.cmd, mPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
 
