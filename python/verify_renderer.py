@@ -167,9 +167,11 @@ def main() -> int:
             ("Sponza East 16.7h | GI",   "sponza_east_gi.png",     ["--scene", "sponza", "--tod-hour", "16.67", "--cam", SPONZA_EAST_CAM, "--gi-backend", "dml", "--view", "gi"]),
             ("Cornell | AO",             "cornell_ao.png",         ["--scene", "cornell", "--gi-backend", "gpu", "--view", "ao"]),
             ("Cornell | GI + GTAO",      "cornell_gi.png",         ["--scene", "cornell", "--gi-backend", "gpu", "--view", "gi"]),
+            ("Cornell | Specular IBL",   "cornell_ibl.png",        ["--scene", "cornell", "--gi-backend", "gpu", "--view", "ibl"]),
             ("Cornell | Final",          "cornell_final.png",      ["--scene", "cornell", "--gi-backend", "gpu", "--view", "final"]),
             ("Studio NSS | AO",          "nss_ao.png",             ["--scene", "nss", "--view", "ao"]),
             ("Studio NSS | Final",       "nss_final.png",          ["--scene", "nss", "--view", "final"]),
+            ("Materials | Specular IBL", "materials_ibl.png",      ["--scene", "materials", "--view", "ibl"]),
             ("Materials | Final",        "materials_final.png",    ["--scene", "materials", "--view", "final"]),
         ]
         tiles: List[Tuple[str, Path]] = []
@@ -182,12 +184,13 @@ def main() -> int:
 
         sheet_path = work_dir / "contact_sheet.png"
         build_contact_sheet(tiles, sheet_path, cols=4)
-        print(f"  Saved 4x4 visual contact sheet -> {sheet_path}")
+        print(f"  Saved 4x5 visual contact sheet -> {sheet_path}")
 
         print("\n=== 2. Quantitative Visual & AO/GI Sanity Gates ===")
         for fname, arr in imgs.items():
             mean_v, std_v = float(arr.mean()), float(arr.std())
-            ok = np.isfinite(arr).all() and (0.04 <= mean_v <= 0.995) and (std_v >= 0.015)
+            min_mean = 0.015 if fname.endswith("_ibl.png") else 0.04
+            ok = np.isfinite(arr).all() and (min_mean <= mean_v <= 0.995) and (std_v >= 0.015)
             check_gate(failures, f"Frame sanity ({fname})", ok, f"mean={mean_v:.3f}, std={std_v:.3f}")
 
         for ao_name in ("sponza_2f_ao.png", "sponza_nave_ao.png", "cornell_ao.png", "nss_ao.png"):
@@ -224,6 +227,28 @@ def main() -> int:
         nr, ng, nb = float(night_gi[:, :, 0].mean()), float(night_gi[:, :, 1].mean()), float(night_gi[:, :, 2].mean())
         check_gate(failures, "Night 19:30 GI warm lantern bounce", nr > ng > nb and 0.10 <= night_gi.mean() <= 0.45,
                    f"meanRGB=({nr:.3f},{ng:.3f},{nb:.3f})")
+
+        # Verify Mobile Split-Sum IBL toggle adds crisp specular energy on Material Gallery metallic spheres
+        mat_noibl_p = work_dir / "materials_noibl.png"
+        run_capture(exe, mat_noibl_p, ["--scene", "materials", "--no-ibl", "--view", "final"], frames=12)
+        mat_ibl_diff = imgs["materials_final.png"] - load_rgb01(mat_noibl_p)
+        check_gate(
+            failures, "Mobile IBL enriches Material Gallery PBR",
+            float(mat_ibl_diff.mean()) > 0.02 and float(np.percentile(mat_ibl_diff, 99)) > 0.25,
+            f"mean_gain={mat_ibl_diff.mean():.4f}, p99={np.percentile(mat_ibl_diff, 99):.4f}",
+        )
+
+        # Verify Cornell Box chrome mirror sphere reflects Left Red Wall (R > G) and Right Green Wall (G > R)
+        c_ibl = imgs["cornell_ibl.png"]
+        sphere_left = c_ibl[360:435, 695:740]
+        sphere_right = c_ibl[360:435, 760:805]
+        l_rg = float(sphere_left[:, :, 0].mean() - sphere_left[:, :, 1].mean())
+        r_gr = float(sphere_right[:, :, 1].mean() - sphere_right[:, :, 0].mean())
+        check_gate(
+            failures, "Cornell chrome sphere box-IBL orientation",
+            l_rg > 0.03 and r_gr > 0.03,
+            f"left(R-G)={l_rg:+.4f}, right(G-R)={r_gr:+.4f} (both need > +0.03)",
+        )
 
         # Verify TOD actually changes lighting between 06:30 Dawn and 17:40 Golden Hour
         tod_diff = float(np.abs(imgs["sponza_nave_final.png"] - imgs["sponza_dawn_final.png"]).mean())
@@ -263,6 +288,16 @@ def main() -> int:
             f"mean={m_gi:.5f}, p99={p99_gi:.4f}, max={max_gi:.4f}, >0.03={gt_gi:.3f}%",
         )
 
+        m_ibl, p99_ibl, max_ibl, gt_ibl = measure_flicker(
+            exe, work_dir, "ibl_default",
+            ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "dml", "--view", "ibl"],
+        )
+        check_gate(
+            failures, "Flicker: Debug IBL (Default NSS+DML)",
+            m_ibl < 0.0005 and p99_ibl <= 0.005,
+            f"mean={m_ibl:.5f}, p99={p99_ibl:.4f}, max={max_ibl:.4f}, >0.03={gt_ibl:.3f}%",
+        )
+
         m_fin, p99_fin, max_fin, gt_fin = measure_flicker(
             exe, work_dir, "final_default",
             ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "dml", "--view", "final"],
@@ -286,12 +321,18 @@ def main() -> int:
             gpu = run_benchmark_4k(exe, work_dir / "bench_4k_gpu", "gpu", [])
             for tag, m in (("4K DirectML NPU", dml), ("4K Vulkan FP16 GPU", gpu)):
                 gtao_ms = m.get("GtaoPass (Mobile GTAO)", -1.0)
+                ibl_ms = m.get("IblPass (Mobile Split-Sum IBL)", -1.0)
                 tot_ms = m.get("gpu_total_ms", -1.0)
                 npu_ms = m.get("npu_infer_ms", 0.0)
                 check_gate(
                     failures, f"{tag} | GtaoPass budget",
                     0.0 < gtao_ms < 0.60,
-                    f"GtaoPass={gtao_ms:.3f} ms, TotalGPU={tot_ms:.3f} ms, NPU={npu_ms:.3f} ms",
+                    f"GtaoPass={gtao_ms:.3f} ms, IblPass={ibl_ms:.3f} ms, TotalGPU={tot_ms:.3f} ms, NPU={npu_ms:.3f} ms",
+                )
+                check_gate(
+                    failures, f"{tag} | IblPass budget",
+                    0.0 < ibl_ms < 0.30,
+                    f"IblPass={ibl_ms:.3f} ms (limit < 0.30 ms)",
                 )
                 check_gate(
                     failures, f"{tag} | Total GPU budget",
