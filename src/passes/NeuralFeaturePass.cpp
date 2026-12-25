@@ -131,6 +131,7 @@ void NeuralFeaturePass::ApplyRuntimePackage(VulkanContext& ctx,
     mAtomicAvgInferMs.store(0.0f, std::memory_order_relaxed);
 
     mLoadedFeatureId = pkg.featureId;
+    mLoadedGridExtent = mGridExtent;
     mAppliedPreference = preference;
     mStats.requestedBackend = preference;
     mStats.modelSource = !pkg.onnxPath.empty() ? pkg.onnxPath : pkg.mnrwPath;
@@ -168,9 +169,12 @@ void NeuralFeaturePass::EnsureRuntimeMatchesRequest(FrameContext& fc) {
     NeuralModelPackage pkg = BuildModelPackage(&fc);
     NeuralBackendKind desiredPref = GetRequestedBackend(fc);
 
+    const bool gridChanged = (mGridExtent.width != mLoadedGridExtent.width) ||
+                             (mGridExtent.height != mLoadedGridExtent.height);
     bool needReload = !mRuntimeInitialized ||
                       (pkg.featureId != mLoadedFeatureId) ||
-                      (desiredPref != mAppliedPreference);
+                      (desiredPref != mAppliedPreference) ||
+                      (gridChanged && mRuntime && !mRuntime->SupportsDynamicShapes());
 
     if (mAsyncRuntimeError.exchange(false, std::memory_order_acq_rel)) {
         std::string errCopy;

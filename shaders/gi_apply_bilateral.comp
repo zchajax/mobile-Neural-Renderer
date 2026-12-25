@@ -122,6 +122,12 @@ void main() {
         ivec2 centerGp = ivec2(floor(gPos + 0.5));
         vec2 frac = gPos - vec2(centerGp);
 
+        // Adapt in-plane tangent decay to the GI-to-render grid ratio (1.0 at 1/2 grid, 1.5 at 1/3, 2.0 at 1/4)
+        // while keeping coplanar planeDist decay razor-tight (160.0) so walls/corners stay leak-free without
+        // spilling flat wall pixels into the sparse infill MLP!
+        float gridRatio = max(float(rw) / max(float(giW), 1.0), float(rh) / max(float(giH), 1.0)) * 0.5;
+        float posDecay = 6.0 / max(gridRatio * gridRatio, 1.0);
+
         vec3 giSum = vec3(0.0);
         float wSum = 0.0;
         float maxGeomScore = 0.0;
@@ -151,7 +157,7 @@ void main() {
                 vec3 dWorld = (pCurr - pTap) * halfExtent;
                 float distSq = dot(dWorld, dWorld);
                 float planeDist = abs(dot(dWorld, N));
-                float wPos = exp(-distSq * 6.0) * exp(-planeDist * planeDist * 160.0);
+                float wPos = exp(-distSq * posDecay) * exp(-planeDist * planeDist * 160.0);
                 float nDot = max(dot(N, nTap), 0.0);
                 float wNorm = pow(nDot, 16.0);
                 float geomScore = wPos * wNorm;

@@ -16,7 +16,8 @@ public:
     static constexpr uint32_t kTriPlaneRes = 64;
     static constexpr uint32_t kSinglePlaneFloats = kTriPlaneRes * kTriPlaneRes * 4; // 16,384 floats
     static constexpr uint32_t kTriPlaneFloats = 3 * kSinglePlaneFloats;             // 49,152 floats (96 KB FP16)
-    static constexpr uint32_t kWeightFloats = 10627;                                // 32->64->64->64->3 Residual Conv1x1 MLP (~41.5 KB)
+    static constexpr uint32_t kWeightFloats = 10627;                                // 32->64->64->64->3 Residual Conv1x1 MLP (~41.5 KB FP32)
+    static constexpr uint32_t kWeightVec4Count = (kWeightFloats + 3u) / 4u;         // 2657 vec4s = 21.2 KB packed FP16 (fits 32KB mobile L1!)
     static constexpr uint32_t kTotalMnrwFloats = kTriPlaneFloats + kWeightFloats;   // 59,779 floats
 
     const char* GetName() const override { return "NeuralGiPass (NPU/Fallback GI)"; }
@@ -26,6 +27,15 @@ public:
     static bool SceneHasGiModel(ScenePreset preset);
     bool HasUv2Lightmap() const { return mHasUv2Lightmap; }
     uint32_t GetLightmapRes() const { return mLightmapRes; }
+    bool IsUsingInt8Lightmap() const { return mUseInt8Lightmap; }
+    float GetLightmapVramKb() const {
+        if (!mHasUv2Lightmap) return 0.0f;
+        const uint32_t bytesPerTexel = mUseInt8Lightmap ? 4u : 8u;
+        return static_cast<float>(3u * mLightmapRes * mLightmapRes * bytesPerTexel) / 1024.0f;
+    }
+    void SetGridScaleMode(int mode) { mGridScaleMode = (mode < 0) ? 0 : (mode > 2 ? 2 : mode); }
+    int GetGridScaleMode() const { return mGridScaleMode; }
+    void SetUseInt8Lightmap(VulkanContext& ctx, bool useInt8);
 
 protected:
     void OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& targets) override;
@@ -59,10 +69,14 @@ private:
         glm::vec4 todSunDirSkyR;      // xyz = sunDir, w = skyRadiance.r
         glm::vec4 todSunRadSkyB;      // xyz = sunRadiance / 3.5, w = skyRadiance.b
         glm::vec4 uv2Params;          // x = hasUv2Lightmap (1.0/0.0), y = lmRes, zw = unused
+        glm::vec4 lmScale[3];         // Per-channel dequantization scale (1.0 for FP16, range for INT8 RGBA8_UNORM)
+        glm::vec4 lmBias[3];          // Per-channel dequantization bias  (0.0 for FP16, min   for INT8 RGBA8_UNORM)
     };
 
     void RecreateInfillQueueBuffer(VulkanContext& ctx, VkExtent2D renderExtent);
-    void RecreateLightmapPlanes(VulkanContext& ctx, uint32_t res);
+    void RecreateLightmapPlanes(VulkanContext& ctx, uint32_t res, bool useInt8, bool clearToZero = true);
+    void UploadCachedLightmapPlanes(VulkanContext& ctx, uint32_t res);
+    void UploadMlpWeightsBoth(VulkanContext& ctx, const std::vector<float>& flatWeights);
     void UpdateLightmapDescriptors(VulkanContext& ctx);
     void UpdateStaticDescriptors(VulkanContext& ctx, const RenderTargets& targets);
     void UploadFallbackBootstrapWeights(VulkanContext& ctx, ScenePreset preset);
@@ -96,12 +110,19 @@ private:
 
     std::array<GpuBuffer, kSlotCount> mParamsUbos{};
     std::array<GpuBuffer, kSlotCount> mApplyUbos{}; // Separate UBO so Apply & Pack never overwrite each other in same cmd!
-    GpuBuffer mFallbackWeightsBuf;
+    GpuBuffer mFallbackWeightsBuf;     // FP32 weights (42.5 KB) for FP32 fallback/infill
+    GpuBuffer mFallbackWeightsFp16Buf; // Packed FP16 uvec2 weights (21.2 KB -> 100% mobile 32KB L1 cache resident!)
     std::array<GpuBuffer, kSlotCount> mInfillQueueBufs{}; // Per-slot indirect queues (zero cross-frame WAR/WAW race!)
     std::array<GpuImage, 3> mTriPlanes{}; // XY, XZ, YZ 64x64 RGBA16F 3D Volumetric Probe fallback
-    std::array<GpuImage, 3> mLightmapPlanes{}; // 3x RxR RGBA16F UV2 Lightmap Neural PRT (zero cross-talk!)
+    std::array<GpuImage, 3> mLightmapPlanes{}; // 3x RxR RGBA16F or RGBA8_UNORM UV2 Lightmap Neural PRT
+    std::array<std::vector<float>, 3> mCachedLmFloats{}; // Kept for instant runtime FP16 <-> INT8 toggle
+    std::array<glm::vec4, 3> mLmScale{glm::vec4(1.0f), glm::vec4(1.0f), glm::vec4(1.0f)};
+    std::array<glm::vec4, 3> mLmBias{glm::vec4(0.0f), glm::vec4(0.0f), glm::vec4(0.0f)};
     VkSampler mLinearSampler = VK_NULL_HANDLE;
     uint32_t mLightmapRes = 0;
+    bool mLightmapIsInt8Format = false;
+    bool mUseInt8Lightmap = false;
+    int mGridScaleMode = 0;
     bool mHasUv2Lightmap = false;
     ScenePreset mActiveScenePreset = ScenePreset::CornellBox_GI;
 };

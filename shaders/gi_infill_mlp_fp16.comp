@@ -17,6 +17,8 @@ layout(set = 0, binding = 0) uniform GiParamsUBO {
     vec4 todSunDirSkyR;       // xyz = sunDir, w = skyRadiance.r
     vec4 todSunRadSkyB;       // xyz = sunRadiance / 3.5, w = skyRadiance.b
     vec4 uv2Params;           // x = hasUv2Lightmap (1.0/0.0), y = lmRes, zw = unused
+    vec4 lmScale[3];
+    vec4 lmBias[3];
 } uGi;
 
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
@@ -25,10 +27,6 @@ layout(set = 0, binding = 3) uniform sampler2D uAlbedo;
 layout(set = 0, binding = 4) uniform sampler2D uTriXY;
 layout(set = 0, binding = 5) uniform sampler2D uTriXZ;
 layout(set = 0, binding = 6) uniform sampler2D uTriYZ;
-
-layout(std430, set = 0, binding = 7) readonly buffer GiWeightsSSBO {
-    float W[];
-};
 
 layout(std430, set = 0, binding = 8) readonly buffer InfillQueueSSBO {
     uint dispatchX;
@@ -45,25 +43,34 @@ layout(set = 0, binding = 12) uniform sampler2D uLm0;
 layout(set = 0, binding = 13) uniform sampler2D uLm1;
 layout(set = 0, binding = 14) uniform sampler2D uLm2;
 layout(set = 0, binding = 15) uniform sampler2D uAoBuffer;
+// 21.2 KB packed FP16 weights (4x FP16 per uvec2 -> 100% resident in mobile 32 KB L1 cache!)
+layout(std430, set = 0, binding = 16) readonly buffer GiWeightsFp16SSBO {
+    uvec2 W16[];
+};
 
 const float PI = 3.14159265359;
-const uint OFF_W1 = 0u;
-const uint OFF_B1 = 2048u;
-const uint OFF_W2 = 2112u;
-const uint OFF_B2 = 6208u;
-const uint OFF_W3 = 6272u;
-const uint OFF_B3 = 10368u;
-const uint OFF_W4 = 10432u;
-const uint OFF_B4 = 10624u;
+const uint OFF4_W1 = 0u;    // 512 uvec2 (64 x 8)
+const uint OFF4_B1 = 512u;  // 16  uvec2
+const uint OFF4_W2 = 528u;  // 1024 uvec2 (64 x 16)
+const uint OFF4_B2 = 1552u; // 16  uvec2
+const uint OFF4_W3 = 1568u; // 1024 uvec2 (64 x 16)
+const uint OFF4_B3 = 2592u; // 16  uvec2
+const uint OFF4_W4 = 2608u; // 48  uvec2 (3 x 16)
+const uint OFF4_B4 = 2656u; // 1   uvec2
+
+f16vec4 UnpackW4(uint idx4) {
+    uvec2 p = W16[idx4];
+    return f16vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
 
 vec3 EvalExactGiFp16(vec3 p, vec3 N, vec2 uv2) {
     vec3 s1 = sin(PI * p);
     vec3 c1 = cos(PI * p);
     vec4 fXY, fXZ, fYZ;
     if (uGi.uv2Params.x > 0.5 && uv2.x >= 0.0 && uv2.y >= 0.0) {
-        fXY = texture(uLm0, uv2);
-        fXZ = texture(uLm1, uv2);
-        fYZ = texture(uLm2, uv2);
+        fXY = texture(uLm0, uv2) * uGi.lmScale[0] + uGi.lmBias[0];
+        fXZ = texture(uLm1, uv2) * uGi.lmScale[1] + uGi.lmBias[1];
+        fYZ = texture(uLm2, uv2) * uGi.lmScale[2] + uGi.lmBias[2];
     } else {
         fXY = texture(uTriXY, p.xy * 0.5 + 0.5);
         fXZ = texture(uTriXZ, p.xz * 0.5 + 0.5);
@@ -87,15 +94,14 @@ vec3 EvalExactGiFp16(vec3 p, vec3 N, vec2 uv2) {
     const float16_t ZERO_H = float16_t(0.0);
 
     for (uint og = 0u; og < 16u; ++og) {
+        f16vec4 b4 = UnpackW4(OFF4_B1 + og);
         f16vec4 out4;
         for (uint k = 0u; k < 4u; ++k) {
             uint o = og * 4u + k;
-            float16_t acc = float16_t(W[OFF_B1 + o]);
-            uint row = OFF_W1 + o * 32u;
+            float16_t acc = b4[k];
+            uint row4 = OFF4_W1 + o * 8u;
             for (uint ig = 0u; ig < 8u; ++ig) {
-                uint r = row + ig * 4u;
-                f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
-                acc += dot(w4, x[ig]);
+                acc += dot(UnpackW4(row4 + ig), x[ig]);
             }
             out4[k] = max(acc, ZERO_H);
         }
@@ -103,15 +109,14 @@ vec3 EvalExactGiFp16(vec3 p, vec3 N, vec2 uv2) {
     }
 
     for (uint og = 0u; og < 16u; ++og) {
+        f16vec4 b4 = UnpackW4(OFF4_B2 + og);
         f16vec4 out4;
         for (uint k = 0u; k < 4u; ++k) {
             uint o = og * 4u + k;
-            float16_t acc = float16_t(W[OFF_B2 + o]);
-            uint row = OFF_W2 + o * 64u;
+            float16_t acc = b4[k];
+            uint row4 = OFF4_W2 + o * 16u;
             for (uint ig = 0u; ig < 16u; ++ig) {
-                uint r = row + ig * 4u;
-                f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
-                acc += dot(w4, hA[ig]);
+                acc += dot(UnpackW4(row4 + ig), hA[ig]);
             }
             out4[k] = max(acc + hA[og][k], ZERO_H);
         }
@@ -119,29 +124,27 @@ vec3 EvalExactGiFp16(vec3 p, vec3 N, vec2 uv2) {
     }
 
     for (uint og = 0u; og < 16u; ++og) {
+        f16vec4 b4 = UnpackW4(OFF4_B3 + og);
         f16vec4 out4;
         for (uint k = 0u; k < 4u; ++k) {
             uint o = og * 4u + k;
-            float16_t acc = float16_t(W[OFF_B3 + o]);
-            uint row = OFF_W3 + o * 64u;
+            float16_t acc = b4[k];
+            uint row4 = OFF4_W3 + o * 16u;
             for (uint ig = 0u; ig < 16u; ++ig) {
-                uint r = row + ig * 4u;
-                f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
-                acc += dot(w4, hB[ig]);
+                acc += dot(UnpackW4(row4 + ig), hB[ig]);
             }
             out4[k] = max(acc + hB[og][k], ZERO_H);
         }
         hA[og] = out4;
     }
 
+    f16vec4 bOut = UnpackW4(OFF4_B4);
     vec3 outRgb;
     for (uint o = 0u; o < 3u; ++o) {
-        float16_t acc = float16_t(W[OFF_B4 + o]);
-        uint row = OFF_W4 + o * 64u;
+        float16_t acc = bOut[o];
+        uint row4 = OFF4_W4 + o * 16u;
         for (uint ig = 0u; ig < 16u; ++ig) {
-            uint r = row + ig * 4u;
-            f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
-            acc += dot(w4, hA[ig]);
+            acc += dot(UnpackW4(row4 + ig), hA[ig]);
         }
         outRgb[o] = max(float(acc), 0.0);
     }

@@ -93,6 +93,7 @@ private:
 
     std::unique_ptr<INeuralRuntime> mRuntime;
     std::string mLoadedFeatureId;
+    VkExtent2D mLoadedGridExtent{0, 0};
     NeuralBackendKind mAppliedPreference = NeuralBackendKind::Auto;
     NeuralExecMode mLastExecMode = NeuralExecMode::AsyncPipelined;
     bool mWasEnabledLastFrame = false;

@@ -21,22 +21,28 @@ layout(std430, set = 0, binding = 1) readonly buffer InputTensorSSBO {
     float uInTensor[]; // NCHW [1, 32, giH, giW]
 };
 
-layout(std430, set = 0, binding = 2) readonly buffer GiWeightsSSBO {
-    float W[];
-};
-
 layout(std430, set = 0, binding = 3) writeonly buffer OutputTensorSSBO {
     float uOutTensor[]; // NCHW [1, 3, giH, giW]
 };
 
-const uint OFF_W1 = 0u;
-const uint OFF_B1 = 2048u;
-const uint OFF_W2 = 2112u;
-const uint OFF_B2 = 6208u;
-const uint OFF_W3 = 6272u;
-const uint OFF_B3 = 10368u;
-const uint OFF_W4 = 10432u;
-const uint OFF_B4 = 10624u;
+// 21.2 KB packed FP16 weights (4x FP16 per uvec2 -> 100% resident in mobile 32 KB L1 cache!)
+layout(std430, set = 0, binding = 4) readonly buffer GiWeightsFp16SSBO {
+    uvec2 W16[];
+};
+
+const uint OFF4_W1 = 0u;    // 512 uvec2 (64 x 8)
+const uint OFF4_B1 = 512u;  // 16  uvec2
+const uint OFF4_W2 = 528u;  // 1024 uvec2 (64 x 16)
+const uint OFF4_B2 = 1552u; // 16  uvec2
+const uint OFF4_W3 = 1568u; // 1024 uvec2 (64 x 16)
+const uint OFF4_B3 = 2592u; // 16  uvec2
+const uint OFF4_W4 = 2608u; // 48  uvec2 (3 x 16)
+const uint OFF4_B4 = 2656u; // 1   uvec2
+
+f16vec4 UnpackW4(uint idx4) {
+    uvec2 p = W16[idx4];
+    return f16vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
 
 void main() {
     uint gx = gl_GlobalInvocationID.x;
@@ -78,15 +84,14 @@ void main() {
 
     // Layer 1: 32 -> 64 + ReLU (hA)
     for (uint og = 0u; og < 16u; ++og) {
+        f16vec4 b4 = UnpackW4(OFF4_B1 + og);
         f16vec4 out4;
         for (uint k = 0u; k < 4u; ++k) {
             uint o = og * 4u + k;
-            float16_t acc = float16_t(W[OFF_B1 + o]);
-            uint row = OFF_W1 + o * 32u;
+            float16_t acc = b4[k];
+            uint row4 = OFF4_W1 + o * 8u;
             for (uint ig = 0u; ig < 8u; ++ig) {
-                uint r = row + ig * 4u;
-                f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
-                acc += dot(w4, x[ig]);
+                acc += dot(UnpackW4(row4 + ig), x[ig]);
             }
             out4[k] = max(acc, ZERO_H);
         }
@@ -95,15 +100,14 @@ void main() {
 
     // Layer 2: 64 -> 64 + Residual Skip + ReLU (hA -> hB)
     for (uint og = 0u; og < 16u; ++og) {
+        f16vec4 b4 = UnpackW4(OFF4_B2 + og);
         f16vec4 out4;
         for (uint k = 0u; k < 4u; ++k) {
             uint o = og * 4u + k;
-            float16_t acc = float16_t(W[OFF_B2 + o]);
-            uint row = OFF_W2 + o * 64u;
+            float16_t acc = b4[k];
+            uint row4 = OFF4_W2 + o * 16u;
             for (uint ig = 0u; ig < 16u; ++ig) {
-                uint r = row + ig * 4u;
-                f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
-                acc += dot(w4, hA[ig]);
+                acc += dot(UnpackW4(row4 + ig), hA[ig]);
             }
             out4[k] = max(acc + hA[og][k], ZERO_H);
         }
@@ -112,15 +116,14 @@ void main() {
 
     // Layer 3: 64 -> 64 + Residual Skip + ReLU (hB -> hA)
     for (uint og = 0u; og < 16u; ++og) {
+        f16vec4 b4 = UnpackW4(OFF4_B3 + og);
         f16vec4 out4;
         for (uint k = 0u; k < 4u; ++k) {
             uint o = og * 4u + k;
-            float16_t acc = float16_t(W[OFF_B3 + o]);
-            uint row = OFF_W3 + o * 64u;
+            float16_t acc = b4[k];
+            uint row4 = OFF4_W3 + o * 16u;
             for (uint ig = 0u; ig < 16u; ++ig) {
-                uint r = row + ig * 4u;
-                f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
-                acc += dot(w4, hB[ig]);
+                acc += dot(UnpackW4(row4 + ig), hB[ig]);
             }
             out4[k] = max(acc + hB[og][k], ZERO_H);
         }
@@ -128,13 +131,12 @@ void main() {
     }
 
     // Layer 4: 64 -> 3 + ReLU (hA -> FP32 output tensor)
+    f16vec4 bOut = UnpackW4(OFF4_B4);
     for (uint o = 0u; o < 3u; ++o) {
-        float16_t acc = float16_t(W[OFF_B4 + o]);
-        uint row = OFF_W4 + o * 64u;
+        float16_t acc = bOut[o];
+        uint row4 = OFF4_W4 + o * 16u;
         for (uint ig = 0u; ig < 16u; ++ig) {
-            uint r = row + ig * 4u;
-            f16vec4 w4 = f16vec4(float16_t(W[r]), float16_t(W[r + 1u]), float16_t(W[r + 2u]), float16_t(W[r + 3u]));
-            acc += dot(w4, hA[ig]);
+            acc += dot(UnpackW4(row4 + ig), hA[ig]);
         }
         uOutTensor[o * stride + pixIdx] = max(float(acc), 0.0);
     }
