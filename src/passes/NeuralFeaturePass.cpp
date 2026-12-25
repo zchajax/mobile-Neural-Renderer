@@ -318,7 +318,11 @@ void NeuralFeaturePass::ExecuteHostSync(FrameContext& fc) {
     float ms = mRuntime->InferSync(mInputSlots[s].HostPtr(), mInputSlots[s].desc,
                                    mOutputSlots[s].HostPtr(), mOutputSlots[s].desc, err);
     if (ms < 0.0f) {
-        MNR_LOG_WARN("Sync NPU infer failed in '%s' (%s) -> falling back to GPU Compute", GetName(), err.c_str());
+        MNR_LOG_WARN("Sync NPU infer failed in '%s' (%s) -> unloading runtime & falling back to GPU Compute", GetName(), err.c_str());
+        if (mRuntime) {
+            mRuntime->Unload();
+            mRuntime.reset();
+        }
         mUseGpuFallbackThisFrame = true;
         mStats.activeBackend = NeuralBackendKind::VulkanComputeFallback;
         mStats.usingNpuPath = false;

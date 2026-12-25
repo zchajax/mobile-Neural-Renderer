@@ -23,15 +23,17 @@ layout(push_constant) uniform UpscalePush {
     vec4 jitterYPad; // x=jitterY
 } uPC;
 
-// Reversible Karis luminance tonemapping (UE5 TSR standard - prevents bright specular fireflies)
+// Strictly invertible max-RGB Karis tonemapping (UE5 TSR standard - preserves saturated HDR hues cleanly!)
 vec3 KarisForward(vec3 c) {
-    c = max(c, vec3(0.0));
-    return c / (1.0 + Luminance(c));
+    c = clamp(c, vec3(0.0), vec3(256.0));
+    float peak = max(c.r, max(c.g, c.b));
+    return c / (1.0 + peak);
 }
 
 vec3 KarisInverse(vec3 c) {
     c = clamp(c, vec3(0.0), vec3(0.995));
-    return c / max(1.0 - Luminance(c), 0.005);
+    float peak = max(c.r, max(c.g, c.b));
+    return c / max(1.0 - peak, 0.005);
 }
 
 vec3 RgbToYCoCg(vec3 c) {

@@ -165,10 +165,13 @@ bool DatasetDumper::DumpFrameBundle(VulkanContext& ctx, RenderTargets& targets,
         WritePfm(FileSystem::JoinPath(dir, "depth.pfm"), rw, rh, 1, d);
     }
 
-    // 6. Full-res Neural Output (.pfm + .png)
-    GpuImage& neuralSrc = (settings.neuralMode == NeuralMode::TemporalUpscale)
+    // 6. Full-res Resolved / Neural Output (.pfm + .png)
+    const bool usesTemporalHistory = (settings.neuralMode == NeuralMode::TemporalUpscale) || settings.enableTaa;
+    GpuImage& neuralSrc = usesTemporalHistory
                               ? targets.neuralHistory[1 - targets.historyIndex] // Most recently written
-                              : targets.neuralOutput;
+                              : (settings.neuralMode == NeuralMode::InlineMaterialMlp
+                                     ? targets.neuralOutput
+                                     : targets.sceneColor);
     if (neuralSrc.IsValid() && neuralSrc.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
         const uint32_t dw = neuralSrc.extent.width;
         const uint32_t dh = neuralSrc.extent.height;
@@ -229,7 +232,8 @@ bool DatasetDumper::SaveScreenshotPng(VulkanContext& ctx, RenderTargets& targets
     }
 
     // Windowed mode: read back active HDR output and apply ACES + sRGB
-    GpuImage& src = (settings.neuralMode == NeuralMode::TemporalUpscale)
+    const bool usesTemporalHistory = (settings.neuralMode == NeuralMode::TemporalUpscale) || settings.enableTaa;
+    GpuImage& src = usesTemporalHistory
                         ? targets.neuralHistory[1 - targets.historyIndex]
                         : (settings.neuralMode == NeuralMode::InlineMaterialMlp
                                ? targets.neuralOutput

@@ -173,13 +173,17 @@ void main() {
     float ao = clamp(texelFetch(uAoBuffer, px, 0).r, 0.04, 1.0);
     vec2 uv2 = texelFetch(uMotionUv2, px, 0).zw;
     vec3 exactGi = EvalExactGiPingPong(pCurr, N, uv2);
+    if (any(isnan(exactGi)) || any(isinf(exactGi))) exactGi = vec3(0.0);
     vec4 pre = imageLoad(uIndirectGi, px); // pre.rgb = preliminary NPU GI, pre.a = trust
-    vec3 indirectIrradiance = max(mix(exactGi, pre.rgb, pre.a), vec3(0.0)) * uGi.sceneCenter.w;
+    vec3 preRgb = (any(isnan(pre.rgb)) || any(isinf(pre.rgb))) ? vec3(0.0) : pre.rgb;
+    vec3 indirectIrradiance = clamp(mix(exactGi, preRgb, clamp(pre.a, 0.0, 1.0)) * uGi.sceneCenter.w, vec3(0.0), vec3(32.0));
 
     imageStore(uIndirectGi, px, vec4(indirectIrradiance * ao, 1.0));
 
     vec4 directRgba = imageLoad(uSceneColor, px);
-    vec3 mbAo = MultiBounceAO(ao, albedo);
-    vec3 diffuseGi = indirectIrradiance * mbAo * albedo * (1.0 - metallic);
-    imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi, directRgba.a));
+    if (directRgba.a < 0.5) {
+        vec3 mbAo = MultiBounceAO(ao, albedo);
+        vec3 diffuseGi = indirectIrradiance * mbAo * albedo * (1.0 - metallic);
+        imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi, directRgba.a));
+    }
 }

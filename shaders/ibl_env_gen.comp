@@ -48,7 +48,8 @@ vec3 EvalTodSky(vec3 dir, vec3 sunDir, vec3 sunRad, vec3 skyRad) {
 
 // Ray-AABB interior intersection (returns hit position & inward normal for box reflection capture)
 void IntersectInteriorBox(vec3 orig, vec3 dir, vec3 bMin, vec3 bMax, out vec3 hitPos, out vec3 hitNormal) {
-    vec3 invD = 1.0 / (dir + vec3(lessThan(abs(dir), vec3(1e-5))) * 1e-5);
+    vec3 safeDir = mix(dir, vec3(1e-5), lessThan(abs(dir), vec3(1e-5)));
+    vec3 invD = 1.0 / safeDir;
     vec3 t0 = (bMin - orig) * invD;
     vec3 t1 = (bMax - orig) * invD;
     vec3 tFar = max(t0, t1);
@@ -120,8 +121,8 @@ vec3 EvalCornellEnv(vec3 dir, vec3 probePos) {
 }
 
 vec3 EvalSponzaEnv(vec3 dir, vec3 probePos, vec3 sunDir, vec3 sunRad, vec3 skyRad) {
-    vec3 bMin = vec3(-8.5, 0.0, -5.4);
-    vec3 bMax = vec3( 8.5, 8.4,  5.4);
+    vec3 bMin = vec3(-8.75, 0.0, -5.4);
+    vec3 bMax = vec3( 8.75, 8.4,  5.4);
     vec3 hitP, hitN;
     IntersectInteriorBox(probePos, dir, bMin, bMax, hitP, hitN);
 

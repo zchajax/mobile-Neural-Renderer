@@ -292,9 +292,9 @@ void IblPass::Execute(FrameContext& fc) {
         probeCenter = {0.0f, 2.5f, 0.0f};
         useBoxParallax = true;
     } else if (lightingProfile == 2) {
-        // Sponza Atrium courtyard reflection capture volume
-        boxMin = {-8.5f, 0.0f, -5.4f};
-        boxMax = { 8.5f, 8.4f,  5.4f};
+        // Sponza Atrium courtyard reflection capture volume (matches Scene.cpp inner walls +/-8.75)
+        boxMin = {-8.75f, 0.0f, -5.4f};
+        boxMax = { 8.75f, 8.4f,  5.4f};
         probeCenter = {0.0f, 2.6f, 0.0f};
         useBoxParallax = true;
     }

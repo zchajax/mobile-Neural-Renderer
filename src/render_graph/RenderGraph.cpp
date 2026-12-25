@@ -17,7 +17,8 @@ void RenderGraph::ResizeAll(VulkanContext& ctx, const RenderTargets& targets, Vk
 
 void RenderGraph::PreFrameAll(FrameContext& fc) {
     for (auto& p : mPasses) {
-        if (!p->IsEnabled(fc)) continue;
+        // Always notify passes (even when currently disabled) so stateful async NPU passes
+        // observe enabled -> disabled transitions and flush/reset their pipeline cleanly.
         p->OnPreFrame(fc);
     }
 }

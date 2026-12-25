@@ -25,6 +25,8 @@ void NeuralWeightBank::Initialize(VulkanContext& ctx) {
     // Automatically pick up default trained weights if present in assets/weights/
     if (LoadUpscalerWeights(ctx, "assets/weights/upscaler.mnrw")) {
         MNR_LOG_INFO("Loaded custom upscaler weights from assets/weights/upscaler.mnrw");
+    } else if (LoadUpscalerWeights(ctx, "assets/weights/default_upscaler.mnrw")) {
+        MNR_LOG_INFO("Loaded default upscaler weights from assets/weights/default_upscaler.mnrw");
     }
     if (LoadInlineMlpWeights(ctx, "assets/weights/inline_mlp.mnrw")) {
         MNR_LOG_INFO("Loaded custom inline MLP weights from assets/weights/inline_mlp.mnrw");
@@ -51,15 +53,21 @@ bool NeuralWeightBank::LoadRawMnrwFloats(const std::string& path, uint32_t expec
         return false;
     }
 
-    size_t tableBytes = static_cast<size_t>(hdr.numTensors) * sizeof(MnrwTensorDesc);
-    size_t payloadOffset = sizeof(MnrwHeader) + tableBytes;
-    if (bytes.size() < payloadOffset + expectedFloats * sizeof(float)) {
+    const uint64_t availAfterHdr = static_cast<uint64_t>(bytes.size() - sizeof(MnrwHeader));
+    if (static_cast<uint64_t>(hdr.numTensors) > availAfterHdr / sizeof(MnrwTensorDesc)) {
+        MNR_LOG_WARN("Corrupt .mnrw tensor count (%u) in %s", hdr.numTensors, path.c_str());
+        return false;
+    }
+    const uint64_t tableBytes = static_cast<uint64_t>(hdr.numTensors) * sizeof(MnrwTensorDesc);
+    const uint64_t payloadOffset = sizeof(MnrwHeader) + tableBytes;
+    const uint64_t neededBytes = static_cast<uint64_t>(expectedFloats) * sizeof(float);
+    if (static_cast<uint64_t>(bytes.size()) - payloadOffset < neededBytes) {
         MNR_LOG_WARN(".mnrw payload too small in %s (need %u floats)", path.c_str(), expectedFloats);
         return false;
     }
 
     outFloats.resize(expectedFloats);
-    std::memcpy(outFloats.data(), bytes.data() + payloadOffset, expectedFloats * sizeof(float));
+    std::memcpy(outFloats.data(), bytes.data() + static_cast<size_t>(payloadOffset), static_cast<size_t>(neededBytes));
     return true;
 }
 
@@ -80,27 +88,32 @@ bool NeuralWeightBank::LoadNamedMnrwTensors(const std::string& path,
         return false;
     }
 
-    const size_t tableBytes = static_cast<size_t>(hdr.numTensors) * sizeof(MnrwTensorDesc);
-    const size_t payloadOffset = sizeof(MnrwHeader) + tableBytes;
-    if (bytes.size() < payloadOffset) {
-        MNR_LOG_WARN("Truncated .mnrw tensor table in %s", path.c_str());
+    const uint64_t availAfterHdr = static_cast<uint64_t>(bytes.size() - sizeof(MnrwHeader));
+    if (static_cast<uint64_t>(hdr.numTensors) > availAfterHdr / sizeof(MnrwTensorDesc)) {
+        MNR_LOG_WARN("Truncated .mnrw tensor table (%u tensors) in %s", hdr.numTensors, path.c_str());
         return false;
     }
+    const uint64_t tableBytes = static_cast<uint64_t>(hdr.numTensors) * sizeof(MnrwTensorDesc);
+    const uint64_t payloadOffset = sizeof(MnrwHeader) + tableBytes;
 
-    const size_t totalPayloadFloats = (bytes.size() - payloadOffset) / sizeof(float);
+    const uint64_t totalPayloadFloats = (static_cast<uint64_t>(bytes.size()) - payloadOffset) / sizeof(float);
     for (uint32_t i = 0; i < hdr.numTensors; ++i) {
         MnrwTensorDesc desc{};
-        std::memcpy(&desc, bytes.data() + sizeof(MnrwHeader) + i * sizeof(MnrwTensorDesc), sizeof(MnrwTensorDesc));
+        std::memcpy(&desc, bytes.data() + sizeof(MnrwHeader) + static_cast<size_t>(i) * sizeof(MnrwTensorDesc),
+                    sizeof(MnrwTensorDesc));
         if (desc.dtype != 0) continue; // FP32 payload
-        if (static_cast<size_t>(desc.floatOffset) + static_cast<size_t>(desc.count) > totalPayloadFloats) {
+        const uint64_t off64 = static_cast<uint64_t>(desc.floatOffset);
+        const uint64_t cnt64 = static_cast<uint64_t>(desc.count);
+        if (off64 > totalPayloadFloats || cnt64 > totalPayloadFloats - off64) {
             MNR_LOG_WARN("Out-of-bounds tensor '%.*s' in %s", 32, desc.name, path.c_str());
             return false;
         }
         char nameBuf[33]{};
         std::memcpy(nameBuf, desc.name, 32);
-        std::vector<float> vals(desc.count);
-        std::memcpy(vals.data(), bytes.data() + payloadOffset + static_cast<size_t>(desc.floatOffset) * sizeof(float),
-                    static_cast<size_t>(desc.count) * sizeof(float));
+        std::vector<float> vals(static_cast<size_t>(cnt64));
+        std::memcpy(vals.data(),
+                    bytes.data() + static_cast<size_t>(payloadOffset + off64 * sizeof(float)),
+                    static_cast<size_t>(cnt64 * sizeof(float)));
         outTensors.emplace(std::string(nameBuf), std::move(vals));
     }
     return !outTensors.empty();
@@ -135,7 +148,8 @@ bool NeuralWeightBank::LoadInlineMlpWeights(VulkanContext& ctx, const std::strin
 void NeuralWeightBank::Reload(VulkanContext& ctx) {
     if (!mUpscalerPath.empty()) {
         LoadUpscalerWeights(ctx, mUpscalerPath);
-    } else if (!LoadUpscalerWeights(ctx, "assets/weights/upscaler.mnrw")) {
+    } else if (!LoadUpscalerWeights(ctx, "assets/weights/upscaler.mnrw") &&
+               !LoadUpscalerWeights(ctx, "assets/weights/default_upscaler.mnrw")) {
         auto w = BuildDefaultUpscalerWeights();
         rhi::UpdateBuffer(ctx, mUpscalerBuffer, w.data(), w.size() * sizeof(float));
         mUpscalerSource = "Built-in Analytic Bootstrap";

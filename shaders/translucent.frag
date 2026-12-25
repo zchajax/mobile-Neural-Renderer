@@ -27,12 +27,14 @@ const float PI = 3.14159265359;
 
 void main() {
     ObjectData obj = uObjects[inObjectIndex];
-    vec3 N = normalize(inWorldNormal);
+    vec3 N = (dot(inWorldNormal, inWorldNormal) > 1e-8) ? normalize(inWorldNormal) : vec3(0.0, 1.0, 0.0);
     if (!gl_FrontFacing) N = -N; // Double-sided glass panels
 
-    vec3 V = normalize(uFrame.cameraPosTime.xyz - inWorldPos);
+    vec3 toCam = uFrame.cameraPosTime.xyz - inWorldPos;
+    vec3 V = (dot(toCam, toCam) > 1e-8) ? normalize(toCam) : N;
     vec3 L = normalize(uFrame.sunDirIntensity.xyz);
-    vec3 H = normalize(V + L);
+    vec3 h = V + L;
+    vec3 H = (dot(h, h) > 1e-8) ? normalize(h) : N;
 
     float NdotV = max(dot(N, V), 1e-4);
     float NdotL = max(dot(N, L), 0.0);
