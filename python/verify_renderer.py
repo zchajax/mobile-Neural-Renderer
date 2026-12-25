@@ -175,8 +175,10 @@ def main() -> int:
             ("Materials | Final",        "materials_final.png",    ["--scene", "materials", "--view", "final"]),
             ("TexLab 12x | Raw PBR",     "texlab_raw.png",         ["--scene", "texlab", "--tex-mode", "raw", "--view", "final"]),
             ("TexLab 12x | ASTC 6x6",    "texlab_astc6x6.png",     ["--scene", "texlab", "--tex-mode", "astc6x6", "--view", "final"]),
-            ("TexLab 12x | Raw|ASTC6x6", "texlab_split.png",       ["--scene", "texlab", "--tex-mode", "astc6x6", "--tex-split"]),
-            ("TexLab 12x | ErrHeat 10x", "texlab_texerr.png",      ["--scene", "texlab", "--tex-mode", "astc6x6", "--view", "texerr"]),
+            ("TexLab 12x | Mobile NTC",  "texlab_ntc.png",         ["--scene", "texlab", "--tex-mode", "ntc", "--ntc-backend", "gpu", "--view", "final"]),
+            ("TexLab 12x | Raw|NTC",     "texlab_ntc_split.png",   ["--scene", "texlab", "--tex-mode", "ntc", "--ntc-backend", "gpu", "--tex-split"]),
+            ("TexLab 12x | ASTC Err10x", "texlab_texerr.png",      ["--scene", "texlab", "--tex-mode", "astc6x6", "--view", "texerr"]),
+            ("TexLab 12x | NTC Err10x",  "texlab_ntc_err.png",     ["--scene", "texlab", "--tex-mode", "ntc", "--ntc-backend", "gpu", "--view", "texerr"]),
         ]
         tiles: List[Tuple[str, Path]] = []
         imgs: Dict[str, np.ndarray] = {}
@@ -402,6 +404,45 @@ def main() -> int:
             failures, "TexLab: ASTC 6x6 error heatmap highlights artifacts",
             heat_delta > 0.08,
             f"warm_delta={heat_delta:+.4f} (need > +0.08)",
+        )
+
+        # 4e. Mobile NTC (4.78 bpp Unified .mntc): Quality vs Raw, Backend Parity (NPU DirectML vs GPU FP16 vs GPU FP32),
+        #     and Low-End Mip 1 (512px) Direct Decode sanity!
+        tl_ntc_gpu_p = work_dir / "texlab_cu_ntc_gpu.png"
+        tl_ntc_npu_p = work_dir / "texlab_cu_ntc_npu.png"
+        tl_ntc_f32_p = work_dir / "texlab_cu_ntc_f32.png"
+        tl_ntc_m1_p = work_dir / "texlab_cu_ntc_mip1.png"
+        run_capture(exe, tl_ntc_gpu_p, ["--scene", "texlab", "--tex-mode", "ntc", "--ntc-backend", "gpu", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_ntc_npu_p, ["--scene", "texlab", "--tex-mode", "ntc", "--ntc-backend", "npu", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_ntc_f32_p, ["--scene", "texlab", "--tex-mode", "ntc", "--ntc-backend", "gpu32", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_ntc_m1_p, ["--scene", "texlab", "--tex-mode", "ntc", "--ntc-backend", "gpu", "--ntc-mip", "1", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        ntc_gpu = load_rgb01(tl_ntc_gpu_p)
+        ntc_npu = load_rgb01(tl_ntc_npu_p)
+        ntc_f32 = load_rgb01(tl_ntc_f32_p)
+        ntc_m1 = load_rgb01(tl_ntc_m1_p)
+        psnr_ntc_raw = compute_psnr(raw_t, ntc_gpu)
+        psnr_ntc_npu_par = compute_psnr(ntc_npu, ntc_f32)
+        psnr_ntc_f16_par = compute_psnr(ntc_gpu, ntc_f32)
+        psnr_ntc_m1_raw = compute_psnr(raw_t, ntc_m1)
+        check_gate(
+            failures, "TexLab: Mobile NTC (4.78 bpp) shaded quality",
+            psnr_ntc_raw >= 34.0,
+            f"NTC={psnr_ntc_raw:.2f} dB vs Raw (ASTC8x8={psnr_a8:.2f} dB, ASTC6x6={psnr_a6:.2f} dB)",
+        )
+        check_gate(
+            failures, "TexLab: NTC NPU (DirectML) vs GPU FP32 parity",
+            psnr_ntc_npu_par >= 48.0,
+            f"PSNR={psnr_ntc_npu_par:.2f} dB (need >= 48 dB)",
+        )
+        check_gate(
+            failures, "TexLab: NTC GPU FP16 vs GPU FP32 parity",
+            psnr_ntc_f16_par >= 48.0,
+            f"PSNR={psnr_ntc_f16_par:.2f} dB (need >= 48 dB)",
+        )
+        check_gate(
+            failures, "TexLab: NTC Low-End Mip1 (512px) direct decode",
+            psnr_ntc_m1_raw >= 30.0,
+            f"Mip1(512px) vs Raw={psnr_ntc_m1_raw:.2f} dB (need >= 30 dB)",
         )
 
         if args.full:

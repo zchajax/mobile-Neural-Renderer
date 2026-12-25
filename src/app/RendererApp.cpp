@@ -39,6 +39,9 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mLastNeuralMode = mSettings.neuralMode;
     mLastGiMode = mSettings.giMode;
     mLastTexCompressionMode = mSettings.texCompressionMode;
+    mLastNtcBackendPref = mSettings.ntcBackendPref;
+    mLastNtcTargetMip = mSettings.ntcTargetMip;
+    mLastUseFp16Hint = mSettings.useFp16Hint;
     mLastGtaoEnabled = mSettings.enableGtao;
     mLastShadowsEnabled = mSettings.enableShadows;
     mLastTaaEnabled = mSettings.enableTaa;
@@ -82,6 +85,11 @@ bool RendererApp::Initialize(const AppConfig& config) {
 
     CreateRenderTargets(displayExtent, mAppliedRenderScale);
 
+    // Initialize pluggable NPU / ONNX / Fallback runtime manager & async worker thread
+    // BEFORE Scene::LoadPreset so --tex-mode ntc can use Hardware NPU / DirectML on boot!
+    mNeuralRuntime.Initialize();
+    mNeuralScheduler.Initialize();
+
     // Load scene (custom glTF or chosen classic benchmark preset)
     if (!config.gltfPath.empty()) {
         if (mScene.LoadGltf(mCtx, config.gltfPath)) {
@@ -93,7 +101,10 @@ bool RendererApp::Initialize(const AppConfig& config) {
         mScene.LoadPreset(mCtx, mSettings.scenePreset);
     }
     if (mScene.HasPbrLabMaterials()) {
-        mScene.SwitchPbrCompressionMode(mCtx, mSettings.texCompressionMode);
+        mScene.SwitchPbrCompressionMode(mCtx, mSettings.texCompressionMode,
+                                        &mNeuralRuntime, &mNeuralScheduler,
+                                        mSettings.ntcBackendPref, mSettings.ntcTargetMip,
+                                        mSettings.useFp16Hint, false);
         mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
         mLastTexCompressionMode = mSettings.texCompressionMode;
     }
@@ -103,10 +114,6 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mCamera.SetAspect(static_cast<float>(displayExtent.width) / static_cast<float>(displayExtent.height));
     mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
                       mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
-
-    // Initialize pluggable NPU / ONNX / Fallback runtime manager & async worker thread
-    mNeuralRuntime.Initialize();
-    mNeuralScheduler.Initialize();
 
     // Initialize neural weights (.mnrw or analytic bootstrap)
     mWeights.Initialize(mCtx);
@@ -440,10 +447,17 @@ void RendererApp::RenderFrame() {
             // so 0.50x bilinear blur never masks pixel-level ASTC / NTC compression differences.
             if (!mCtx.IsHeadless() && mSettings.renderScale < 0.99f) {
                 mSettings.renderScale = 1.0f;
+                mSettings.qualityPreset = MobileQualityPreset::Custom;
             }
-            mScene.SwitchPbrCompressionMode(mCtx, mSettings.texCompressionMode);
+            mScene.SwitchPbrCompressionMode(mCtx, mSettings.texCompressionMode,
+                                            &mNeuralRuntime, &mNeuralScheduler,
+                                            mSettings.ntcBackendPref, mSettings.ntcTargetMip,
+                                            mSettings.useFp16Hint, false);
             mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
             mLastTexCompressionMode = mSettings.texCompressionMode;
+            mLastNtcBackendPref = mSettings.ntcBackendPref;
+            mLastNtcTargetMip = mSettings.ntcTargetMip;
+            mLastUseFp16Hint = mSettings.useFp16Hint;
         }
         ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
         mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
@@ -454,22 +468,50 @@ void RendererApp::RenderFrame() {
         mStatusBanner = "Switched scene to: " + mScene.GetName();
     }
 
-    if (mSettings.texCompressionMode != mLastTexCompressionMode) {
+    const bool ntcConfigChanged =
+        (mSettings.texCompressionMode == TextureCompressionMode::NtcStreaming) &&
+        (mSettings.ntcBackendPref != mLastNtcBackendPref ||
+         mSettings.ntcTargetMip != mLastNtcTargetMip ||
+         mSettings.useFp16Hint != mLastUseFp16Hint ||
+         mSettings.requestNtcBenchmark);
+    const bool forceRedecode = mSettings.requestNtcBenchmark;
+    mSettings.requestNtcBenchmark = false;
+
+    if (mSettings.texCompressionMode != mLastTexCompressionMode || ntcConfigChanged) {
         mLastTexCompressionMode = mSettings.texCompressionMode;
+        mLastNtcBackendPref = mSettings.ntcBackendPref;
+        mLastNtcTargetMip = mSettings.ntcTargetMip;
+        mLastUseFp16Hint = mSettings.useFp16Hint;
         if (mScene.HasPbrLabMaterials()) {
             mNeuralScheduler.FlushAll();
             mCtx.WaitIdle();
-            if (mScene.SwitchPbrCompressionMode(mCtx, mSettings.texCompressionMode)) {
-                mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
-                mLastTexCompressionMode = mSettings.texCompressionMode;
-                mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
-                mTargets.historyValid = false;
-                mTargets.aoHistoryValid = false;
+            const bool switchedOk = mScene.SwitchPbrCompressionMode(
+                mCtx, mSettings.texCompressionMode,
+                &mNeuralRuntime, &mNeuralScheduler,
+                mSettings.ntcBackendPref, mSettings.ntcTargetMip,
+                mSettings.useFp16Hint, forceRedecode);
+            // Unconditionally sync UI + Scene + GBufferPbrPass descriptors even on fallback so
+            // destroyed NTC cache VkImageViews can NEVER remain bound in GBufferPbrPass!
+            mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
+            mLastTexCompressionMode = mSettings.texCompressionMode;
+            mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
+            mTargets.historyValid = false;
+            mTargets.aoHistoryValid = false;
+            if (switchedOk) {
                 const auto& pbrSet = mScene.GetActivePbrArraySet();
-                char buf[128];
-                std::snprintf(buf, sizeof(buf), "Texture mode switched (%.1f ms load, %.1f MB disk)",
-                              pbrSet.loadTimeMs, static_cast<double>(pbrSet.diskBytes) / (1024.0 * 1024.0));
+                char buf[160];
+                if (mSettings.texCompressionMode == TextureCompressionMode::NtcStreaming) {
+                    const auto& ntc = mScene.GetNtcDecodeStats();
+                    std::snprintf(buf, sizeof(buf), "NTC decoded %ux %upx in %.1f ms (%.2f ms/mat, %.0f MPix/s)",
+                                  ntc.materialCount, ntc.decodedRes, ntc.totalDecodeMs,
+                                  ntc.avgPerMaterialMs, ntc.throughputMPixPerSec);
+                } else {
+                    std::snprintf(buf, sizeof(buf), "Texture mode switched (%.1f ms load, %.1f MB disk)",
+                                  pbrSet.loadTimeMs, static_cast<double>(pbrSet.diskBytes) / (1024.0 * 1024.0));
+                }
                 mStatusBanner = buf;
+            } else {
+                mStatusBanner = "Texture mode fallback to Uncompressed (check logs / .mntc assets)";
             }
         }
     }
@@ -488,7 +530,16 @@ void RendererApp::RenderFrame() {
             mGiPass->ReloadRuntime(mCtx, &mNeuralRuntime, &mNeuralScheduler,
                                    BackendPrefIndexToKind(mSettings.giBackendPref));
         }
-        mStatusBanner = "Reloaded .mnrw / .onnx neural models cleanly.";
+        if (mScene.HasPbrLabMaterials()) {
+            mScene.ReloadNtcAssets(mCtx, &mNeuralRuntime, &mNeuralScheduler,
+                                   mSettings.ntcBackendPref, mSettings.ntcTargetMip, mSettings.useFp16Hint);
+            mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
+            mLastTexCompressionMode = mSettings.texCompressionMode;
+            mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
+            mTargets.historyValid = false;
+            mTargets.aoHistoryValid = false;
+        }
+        mStatusBanner = "Reloaded .mnrw / .onnx / .mntc neural models cleanly.";
     }
 
     if (mSettings.neuralMode != mLastNeuralMode || mSettings.enableTaa != mLastTaaEnabled ||
@@ -602,6 +653,7 @@ void RendererApp::RenderFrame() {
             tel.texLab.vramMb = static_cast<float>(activeSet.vramBytes) / (1024.0f * 1024.0f);
             tel.texLab.loadTimeMs = activeSet.loadTimeMs;
             tel.texLab.nativeHardwareCompressed = activeSet.nativeHardwareCompressed;
+            tel.texLab.ntcStats = mScene.GetNtcDecodeStats();
             tel.texLab.materials.reserve(metas.size());
             double sumAlb = 0.0, sumNor = 0.0, sumOrm = 0.0, sumBpp = 0.0;
             for (const auto& m : metas) {
@@ -626,6 +678,17 @@ void RendererApp::RenderFrame() {
                     st.ormPsnrDb = m.astc8x8.ormPsnrDb;
                     st.bppWithMips = m.astc8x8.bppWithMips;
                     st.sizeKb = static_cast<float>(m.astc8x8.compressedBytes) / 1024.0f;
+                } else if (mode == TextureCompressionMode::NtcStreaming) {
+                    const bool useMip1 = (mSettings.ntcTargetMip == 1);
+                    st.albedoPsnrDb = (useMip1 && m.ntcMip1AlbedoPsnrDb > 0.0f)
+                                          ? m.ntcMip1AlbedoPsnrDb
+                                          : m.ntc.albedoPsnrDb;
+                    st.normalAngErrDeg = (useMip1 && m.ntcMip1NormalAngErrDeg > 0.0f)
+                                             ? m.ntcMip1NormalAngErrDeg
+                                             : m.ntc.normalAngErrDeg;
+                    st.ormPsnrDb = m.ntc.ormPsnrDb;
+                    st.bppWithMips = m.ntc.bppWithMips;
+                    st.sizeKb = static_cast<float>(m.ntc.compressedBytes) / 1024.0f;
                 } else {
                     st.albedoPsnrDb = 99.0f;
                     st.normalAngErrDeg = 0.0f;
@@ -644,7 +707,14 @@ void RendererApp::RenderFrame() {
                 tel.texLab.avgAlbedoPsnrDb = static_cast<float>(sumAlb * invN);
                 tel.texLab.avgNormalAngErrDeg = static_cast<float>(sumNor * invN);
                 tel.texLab.avgOrmPsnrDb = static_cast<float>(sumOrm * invN);
-                tel.texLab.avgBppWithMips = static_cast<float>(sumBpp * invN);
+                // Include amortized shared decoder weights in NTC effective bpp (matches manifest summary 4.78 bpp!)
+                if (mode == TextureCompressionMode::NtcStreaming && activeSet.diskBytes > 0) {
+                    tel.texLab.avgBppWithMips = static_cast<float>(
+                        (static_cast<double>(activeSet.diskBytes) * 8.0) /
+                        (1024.0 * 1024.0 * static_cast<double>(metas.size())));
+                } else {
+                    tel.texLab.avgBppWithMips = static_cast<float>(sumBpp * invN);
+                }
             }
         }
         tel.runtimeProbes = mNeuralRuntime.GetProbeReport();
@@ -906,9 +976,9 @@ void RendererApp::Shutdown() {
     mCtx.WaitIdle();
     mUi.Shutdown(mCtx);
     mGraph.DestroyAll(mCtx);
+    mScene.Destroy(mCtx);
     mNeuralRuntime.Shutdown();
     mWeights.Destroy(mCtx);
-    mScene.Destroy(mCtx);
     DestroyRenderTargets();
 
     VkDevice dev = mCtx.GetDevice();

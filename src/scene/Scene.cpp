@@ -405,6 +405,9 @@ void Scene::DestroyPbrArraySet(VulkanContext& ctx, PbrTextureArraySet& set) {
 }
 
 const Scene::PbrTextureArraySet& Scene::GetActivePbrArraySet() const {
+    if (mActiveTexMode == TextureCompressionMode::NtcStreaming && mNtcViewSet.valid) {
+        return mNtcViewSet;
+    }
     const int idx = static_cast<int>(mActiveTexMode);
     if (idx >= 0 && idx < 4 && mPbrModeSets[idx].valid) {
         return mPbrModeSets[idx];
@@ -490,6 +493,19 @@ void Scene::LoadPbrLabManifest() {
         parseMetricsBlock("astc4x4", meta.astc4x4);
         parseMetricsBlock("astc6x6", meta.astc6x6);
         parseMetricsBlock("astc8x8", meta.astc8x8);
+        parseMetricsBlock("ntc", meta.ntc);
+        {
+            size_t kp = block.find("\"ntc\"");
+            if (kp != std::string::npos) {
+                size_t ob = block.find('{', kp);
+                size_t cb = block.find('}', ob);
+                if (ob != std::string::npos && cb != std::string::npos) {
+                    const std::string sub = block.substr(ob, cb - ob + 1);
+                    meta.ntcMip1AlbedoPsnrDb = ExtractJsonFloatField(sub, "mip1_albedo_psnr_db");
+                    meta.ntcMip1NormalAngErrDeg = ExtractJsonFloatField(sub, "mip1_normal_ang_err_deg");
+                }
+            }
+        }
     }
 }
 
@@ -615,14 +631,68 @@ bool Scene::EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode)
     return dst.valid;
 }
 
-bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx, TextureCompressionMode mode) {
+bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
+                                     TextureCompressionMode mode,
+                                     const NeuralRuntimeManager* runtimeMgr,
+                                     NeuralJobScheduler* scheduler,
+                                     int ntcBackendPref,
+                                     int ntcTargetMip,
+                                     bool allowFp16Compute,
+                                     bool forceNtcRedecode) {
     if (mPreset != ScenePreset::TextureCompressionLab || mPbrLabMaterials.empty()) {
         mActiveTexMode = mode;
         return false;
     }
+
+    if (mode == TextureCompressionMode::NtcStreaming) {
+        if (!mNtcDecoder.IsInitialized()) {
+            std::vector<std::string> slots;
+            slots.reserve(mPbrLabMaterials.size());
+            for (const auto& m : mPbrLabMaterials) slots.push_back(m.slot);
+            if (!mNtcDecoder.Initialize(ctx, slots)) {
+                MNR_LOG_WARN("NtcDecoder unavailable (missing assets/ntc_lab/ntc/*.mntc); staying on Uncompressed.");
+                if (EnsurePbrModeLoaded(ctx, TextureCompressionMode::Uncompressed)) {
+                    mActiveTexMode = TextureCompressionMode::Uncompressed;
+                }
+                return false;
+            }
+        }
+        const int clampedMip = std::clamp(ntcTargetMip, 0, 2);
+        const bool needDecode = forceNtcRedecode || !mNtcDecoder.HasDecodedCache() ||
+                                (mLastNtcBackendPref != ntcBackendPref) ||
+                                (mLastNtcTargetMip != clampedMip) ||
+                                (mLastNtcAllowFp16 != allowFp16Compute);
+        if (needDecode) {
+            if (!mNtcDecoder.DecodeAllMaterials(ctx, runtimeMgr, scheduler, ntcBackendPref, clampedMip, allowFp16Compute)) {
+                MNR_LOG_WARN("NtcDecoder cold-start decode failed; falling back to Uncompressed.");
+                mNtcViewSet = PbrTextureArraySet{};
+                if (EnsurePbrModeLoaded(ctx, TextureCompressionMode::Uncompressed)) {
+                    mActiveTexMode = TextureCompressionMode::Uncompressed;
+                }
+                return false;
+            }
+            mLastNtcBackendPref = ntcBackendPref;
+            mLastNtcTargetMip = clampedMip;
+            mLastNtcAllowFp16 = allowFp16Compute;
+        }
+        const auto& st = mNtcDecoder.GetStats();
+        mNtcViewSet.albedoArray = mNtcDecoder.GetAlbedoArray();
+        mNtcViewSet.normalArray = mNtcDecoder.GetNormalArray();
+        mNtcViewSet.ormArray = mNtcDecoder.GetOrmArray();
+        mNtcViewSet.layerCount = st.materialCount;
+        mNtcViewSet.resolution = st.decodedRes;
+        mNtcViewSet.diskBytes = st.diskBytes;
+        mNtcViewSet.vramBytes = st.cacheVramBytes;
+        mNtcViewSet.loadTimeMs = st.totalDecodeMs;
+        mNtcViewSet.nativeHardwareCompressed = false;
+        mNtcViewSet.valid = mNtcDecoder.HasDecodedCache();
+        mActiveTexMode = TextureCompressionMode::NtcStreaming;
+        return mNtcViewSet.valid;
+    }
+
     TextureCompressionMode clamped = mode;
-    if (clamped == TextureCompressionMode::NtcStreaming || clamped == TextureCompressionMode::NtcInline) {
-        // Phase 2/3 NTC runtime will activate these; stay safely on Uncompressed in Phase 1
+    if (clamped == TextureCompressionMode::NtcInline) {
+        // Optional Phase 4 inline shader mode falls back cleanly to NTC-Streaming or Uncompressed
         clamped = TextureCompressionMode::Uncompressed;
     }
     if (!EnsurePbrModeLoaded(ctx, clamped)) {
@@ -630,6 +700,28 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx, TextureCompressionMode 
     }
     mActiveTexMode = clamped;
     return true;
+}
+
+bool Scene::ReloadNtcAssets(VulkanContext& ctx,
+                            const NeuralRuntimeManager* runtimeMgr,
+                            NeuralJobScheduler* scheduler,
+                            int ntcBackendPref,
+                            int ntcTargetMip,
+                            bool allowFp16Compute) {
+    if (mPreset != ScenePreset::TextureCompressionLab || mPbrLabMaterials.empty()) {
+        return false;
+    }
+    const bool wasNtc = (mActiveTexMode == TextureCompressionMode::NtcStreaming);
+    mNtcViewSet = PbrTextureArraySet{};
+    mNtcDecoder.Destroy(ctx);
+    mLastNtcBackendPref = -1;
+    mLastNtcTargetMip = -1;
+    mLastNtcAllowFp16 = true;
+    LoadPbrLabManifest();
+    if (!wasNtc) return true;
+    return SwitchPbrCompressionMode(ctx, TextureCompressionMode::NtcStreaming,
+                                    runtimeMgr, scheduler, ntcBackendPref, ntcTargetMip,
+                                    allowFp16Compute, true);
 }
 
 uint32_t Scene::UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices) {
@@ -1691,6 +1783,11 @@ void Scene::Destroy(VulkanContext& ctx) {
     for (auto& s : mPbrModeSets) {
         DestroyPbrArraySet(ctx, s);
     }
+    mNtcViewSet = PbrTextureArraySet{};
+    mNtcDecoder.Destroy(ctx);
+    mLastNtcBackendPref = -1;
+    mLastNtcTargetMip = -1;
+    mLastNtcAllowFp16 = true;
     mPbrLabMaterials.clear();
     mActiveTexMode = TextureCompressionMode::Uncompressed;
     mObjects.clear();

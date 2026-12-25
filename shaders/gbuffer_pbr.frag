@@ -151,7 +151,8 @@ void main() {
         bool useRef = (uDraw.forceRef != 0u);
 
         vec3 activeAlb = texture(uPbrAlbedoArray, uvw, mipBias).rgb;
-        vec3 activeNor = texture(uPbrNormalArray, uvw, mipBias).xyz * 2.0 - 1.0;
+        vec2 activeNorXy = texture(uPbrNormalArray, uvw, mipBias).xy * 2.0 - 1.0;
+        vec3 activeNor = vec3(activeNorXy, sqrt(max(1.0 - dot(activeNorXy, activeNorXy), 0.0025)));
         vec3 activeOrm = texture(uPbrOrmArray, uvw, mipBias).rgb;
 
         vec3 sampleAlb = activeAlb;
@@ -160,7 +161,8 @@ void main() {
 
         if (useRef || texErrorView) {
             vec3 refAlb = texture(uRefAlbedoArray, uvw, mipBias).rgb;
-            vec3 refNor = texture(uRefNormalArray, uvw, mipBias).xyz * 2.0 - 1.0;
+            vec2 refNorXy = texture(uRefNormalArray, uvw, mipBias).xy * 2.0 - 1.0;
+            vec3 refNor = vec3(refNorXy, sqrt(max(1.0 - dot(refNorXy, refNorXy), 0.0025)));
             vec3 refOrm = texture(uRefOrmArray, uvw, mipBias).rgb;
             if (useRef) {
                 sampleAlb = refAlb;
@@ -169,8 +171,8 @@ void main() {
             }
             if (texErrorView) {
                 vec3 dAlb = abs(LinearToSrgb(max(activeAlb, vec3(0.0))) - LinearToSrgb(max(refAlb, vec3(0.0))));
-                vec3 na = normalize(vec3(activeNor.xy, max(activeNor.z, 0.05)));
-                vec3 nr = normalize(vec3(refNor.xy, max(refNor.z, 0.05)));
+                vec3 na = normalize(activeNor);
+                vec3 nr = normalize(refNor);
                 float norErr = length(na - nr) * 0.5;
                 float ormErr = length(activeOrm - refOrm);
                 float combined = length(dAlb) + norErr * 0.85 + ormErr * 0.65;

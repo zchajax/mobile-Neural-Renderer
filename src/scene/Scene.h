@@ -2,6 +2,7 @@
 
 #include "scene/Mesh.h"
 #include "scene/LightmapAtlas.h"
+#include "neural/NtcDecoder.h"
 #include "rhi/VulkanContext.h"
 
 #include <string>
@@ -33,6 +34,9 @@ public:
         PbrCompressionMetrics astc4x4;
         PbrCompressionMetrics astc6x6;
         PbrCompressionMetrics astc8x8;
+        PbrCompressionMetrics ntc;
+        float ntcMip1AlbedoPsnrDb = 0.0f;
+        float ntcMip1NormalAngErrDeg = 0.0f;
     };
 
     struct PbrTextureArraySet {
@@ -56,7 +60,22 @@ public:
     bool LoadGltf(VulkanContext& ctx, const std::string& gltfPath);
 
     // Switches active multi-channel PBR texture compression mode in TextureCompressionLab
-    bool SwitchPbrCompressionMode(VulkanContext& ctx, TextureCompressionMode mode);
+    bool SwitchPbrCompressionMode(VulkanContext& ctx,
+                                  TextureCompressionMode mode,
+                                  const NeuralRuntimeManager* runtimeMgr = nullptr,
+                                  NeuralJobScheduler* scheduler = nullptr,
+                                  int ntcBackendPref = 0,
+                                  int ntcTargetMip = 0,
+                                  bool allowFp16Compute = true,
+                                  bool forceNtcRedecode = false);
+
+    // Reloads .mntc / shared NTC decoder weights from disk (used by Hot-Reload button)
+    bool ReloadNtcAssets(VulkanContext& ctx,
+                         const NeuralRuntimeManager* runtimeMgr,
+                         NeuralJobScheduler* scheduler,
+                         int ntcBackendPref,
+                         int ntcTargetMip,
+                         bool allowFp16Compute);
 
     void Update(float dt, bool animate);
     void SetDeterministicTime(float timeSec);
@@ -69,6 +88,7 @@ public:
     const PbrTextureArraySet& GetReferencePbrArraySet() const;
     const std::vector<PbrMaterialMeta>& GetPbrLabMaterials() const { return mPbrLabMaterials; }
     TextureCompressionMode GetActiveTexCompressionMode() const { return mActiveTexMode; }
+    const NtcDecodeStats& GetNtcDecodeStats() const { return mNtcDecoder.GetStats(); }
     bool HasPbrLabMaterials() const { return !mPbrLabMaterials.empty(); }
     const std::string& GetName() const { return mSceneName; }
     ScenePreset GetPreset() const { return mPreset; }
@@ -107,7 +127,12 @@ private:
     std::vector<SceneObject> mObjects;
     std::vector<GpuImage> mTextures;
     PbrTextureArraySet mDummyPbrSet;
-    PbrTextureArraySet mPbrModeSets[4]; // 0=Uncompressed, 1=Astc4x4, 2=Astc6x6, 3=Astc8x8
+    PbrTextureArraySet mPbrModeSets[4]; // 0=Uncompressed, 1=Astc4x4, 2=Astc6x6, 3=Astc8x8 (owned by Scene)
+    PbrTextureArraySet mNtcViewSet;     // Non-owning view into mNtcDecoder's physical 2D_ARRAY cache
+    NtcDecoder mNtcDecoder;             // Single owner of unified .mntc NPU/GPU tile cache
+    int mLastNtcBackendPref = -1;
+    int mLastNtcTargetMip = -1;
+    bool mLastNtcAllowFp16 = true;
     TextureCompressionMode mActiveTexMode = TextureCompressionMode::Uncompressed;
     std::vector<PbrMaterialMeta> mPbrLabMaterials;
     std::vector<GiPrimitiveLayout> mGiPrimitives;

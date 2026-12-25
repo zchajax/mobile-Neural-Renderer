@@ -33,6 +33,7 @@ struct HardwareCapabilities {
     bool supportsExternalMemoryForeign = false;
     bool supportsExternalMemoryHost = false;
     bool supportsAstcLdr = false;
+    bool supportsStorageImageExtendedFormats = false;
     bool supportsTimestampQueries = false;
 
     uint32_t subgroupSize = 32;

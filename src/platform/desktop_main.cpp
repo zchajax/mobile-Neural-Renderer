@@ -63,7 +63,9 @@ void PrintHelp() {
         "  --scale <0.25..1.0>     Internal render scale (default 0.5)\n"
         "  --gltf <path>           Load custom glTF 2.0 / .glb scene\n"
         "  --scene <nss|cornell|sponza|materials|texlab> Select built-in benchmark scene\n"
-        "  --tex-mode <raw|astc4x4|astc6x6|astc8x8> Select Texture Compression Lab PBR mode\n"
+        "  --tex-mode <raw|astc4x4|astc6x6|astc8x8|ntc> Select Texture Compression Lab PBR mode\n"
+        "  --ntc-backend <auto|gpu|npu|gpu32>      Select Mobile NTC tile decoder backend\n"
+        "  --ntc-mip <0|1|2>                       Select unified .mntc device-tier mip cap (1024/512/256)\n"
         "  --tex-split                             A/B split compares Raw vs Compressed PBR in TexLab\n"
         "  --gi <off|ambient|neural>               Select GI mode (default neural)\n"
         "  --gi-backend <auto|gpu|dml|cpu|nnapi>   Select Neural GI runtime backend\n"
@@ -79,7 +81,8 @@ void PrintHelp() {
         "  --tod-hour <5.0..20.0>                  Enable TOD at exact solar hour (e.g. 6.4, 12.0, 17.4, 19.5)\n"
         "  --tod-auto                              Enable automatic Time-Of-Day progression\n"
         "  --mode <off|upscale|mlp>                Neural upscale/post pass mode (default off)\n"
-        "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error|gi|ao|ibl>\n"
+        "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error|gi|ao|ibl|texerr>\n"
+        "  --loupe                 Enable 4x Twin Same-Pixel Magnifier Loupe\n"
         "  --weights-upscaler <f>  Load .mnrw upscaler weights\n"
         "  --weights-mlp <f>       Load .mnrw inline MLP weights\n"
         "  --headless              Run offscreen without a window\n"
@@ -135,6 +138,15 @@ int main(int argc, char** argv) {
             else if (tm == "astc4x4") cfg.initialSettings.texCompressionMode = mnr::TextureCompressionMode::Astc4x4;
             else if (tm == "astc6x6") cfg.initialSettings.texCompressionMode = mnr::TextureCompressionMode::Astc6x6;
             else if (tm == "astc8x8") cfg.initialSettings.texCompressionMode = mnr::TextureCompressionMode::Astc8x8;
+            else if (tm == "ntc" || tm == "ntc_streaming") cfg.initialSettings.texCompressionMode = mnr::TextureCompressionMode::NtcStreaming;
+        } else if (a == "--ntc-backend") {
+            std::string nb = nextArg();
+            if (nb == "auto") cfg.initialSettings.ntcBackendPref = 0;
+            else if (nb == "gpu" || nb == "fp16") cfg.initialSettings.ntcBackendPref = 1;
+            else if (nb == "npu" || nb == "dml") cfg.initialSettings.ntcBackendPref = 2;
+            else if (nb == "gpu32" || nb == "fp32") cfg.initialSettings.ntcBackendPref = 3;
+        } else if (a == "--ntc-mip") {
+            cfg.initialSettings.ntcTargetMip = std::clamp(std::atoi(nextArg().c_str()), 0, 2);
         } else if (a == "--tex-split") {
             cfg.initialSettings.texSplitCompare = true;
             cfg.initialSettings.debugView = mnr::DebugViewMode::SplitCompare;

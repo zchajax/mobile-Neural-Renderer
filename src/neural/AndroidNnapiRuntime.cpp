@@ -349,23 +349,25 @@ struct GraphModeConfig {
     const char* tag = "FP16 NCHW";
 };
 
-// Build the exact 4-layer residual 1x1 Conv2D Neural GI decoder graph matching gi_fallback_mlp_fp16.comp:
+// Build the exact 4-layer residual 1x1 Conv2D decoder graph (shared by Neural GI outC=3+ReLU and Mobile NTC outC=8 Linear):
 //   x  [1, 32, H, W] (or NHWC [1, H, W, 32])
 //   h1 = ReLU(Conv1x1(x,  W1[64,1,1,32], b1[64]))
 //   h2 = ReLU(Conv1x1(h1, W2[64,1,1,64], b2[64]) + h1)
 //   h3 = ReLU(Conv1x1(h2, W3[64,1,1,64], b3[64]) + h2)
-//   y  = ReLU(Conv1x1(h3, W4[3, 1,1,64], b4[3]))
+//   y  = Act(Conv1x1(h3, W4[outC,1,1,64], b4[outC]))   (ReLU when outC==3 GI, Linear NONE when outC==8 NTC)
 // Packs all 8 weight/bias tensors into `outWeightsMem` via setOperandValueFromMemory so the
 // backing memory strictly outlives model, compilation, and every execution (per NNAPI spec!).
-bool BuildGiDecoderModel(const NnapiApi& api,
-                         const std::array<const std::vector<float>*, 8>& weights,
-                         uint32_t H,
-                         uint32_t W,
-                         const GraphModeConfig& cfg,
-                         ANeuralNetworksModel** outModel,
-                         SharedNnapiBuffer& outWeightsMem,
-                         uint32_t& outOpCount,
-                         std::string& outError) {
+bool BuildResMlpDecoderModel(const NnapiApi& api,
+                             const std::array<const std::vector<float>*, 8>& weights,
+                             uint32_t H,
+                             uint32_t W,
+                             uint32_t outC,
+                             bool finalRelu,
+                             const GraphModeConfig& cfg,
+                             ANeuralNetworksModel** outModel,
+                             SharedNnapiBuffer& outWeightsMem,
+                             uint32_t& outOpCount,
+                             std::string& outError) {
     *outModel = nullptr;
     outOpCount = 0;
     outWeightsMem.Destroy(api);
@@ -476,17 +478,17 @@ bool BuildGiDecoderModel(const NnapiApi& api,
     const uint32_t tH2 = addActivation4D(64u);
     const uint32_t tPre3 = addActivation4D(64u);
     const uint32_t tH3 = addActivation4D(64u);
-    const uint32_t tOut = addActivation4D(3u);
+    const uint32_t tOut = addActivation4D(outC);
 
     // Filter & bias constants: NNAPI Conv2D filter shape is ALWAYS [C_out, kH=1, kW=1, C_in]
-    const uint32_t w1 = addTensor4D(64u, 1u, 1u, 32u); bindConstWeight(w1, 0);
-    const uint32_t b1 = addTensor1D(64u);              bindConstWeight(b1, 1);
-    const uint32_t w2 = addTensor4D(64u, 1u, 1u, 64u); bindConstWeight(w2, 2);
-    const uint32_t b2 = addTensor1D(64u);              bindConstWeight(b2, 3);
-    const uint32_t w3 = addTensor4D(64u, 1u, 1u, 64u); bindConstWeight(w3, 4);
-    const uint32_t b3 = addTensor1D(64u);              bindConstWeight(b3, 5);
-    const uint32_t w4 = addTensor4D(3u,  1u, 1u, 64u); bindConstWeight(w4, 6);
-    const uint32_t b4 = addTensor1D(3u);               bindConstWeight(b4, 7);
+    const uint32_t w1 = addTensor4D(64u, 1u, 1u, 32u);  bindConstWeight(w1, 0);
+    const uint32_t b1 = addTensor1D(64u);               bindConstWeight(b1, 1);
+    const uint32_t w2 = addTensor4D(64u, 1u, 1u, 64u);  bindConstWeight(w2, 2);
+    const uint32_t b2 = addTensor1D(64u);               bindConstWeight(b2, 3);
+    const uint32_t w3 = addTensor4D(64u, 1u, 1u, 64u);  bindConstWeight(w3, 4);
+    const uint32_t b3 = addTensor1D(64u);               bindConstWeight(b3, 5);
+    const uint32_t w4 = addTensor4D(outC, 1u, 1u, 64u); bindConstWeight(w4, 6);
+    const uint32_t b4 = addTensor1D(outC);              bindConstWeight(b4, 7);
 
     auto addConv1x1 = [&](uint32_t inT, uint32_t filtT, uint32_t biasT, uint32_t fuseOp, uint32_t outT) {
         if (cfg.useNchwLayout) {
@@ -520,7 +522,7 @@ bool BuildGiDecoderModel(const NnapiApi& api,
     addResidualRelu(tPre2, tH1, tH2);              // Op 2: Residual Add + ReLU
     addConv1x1(tH2, w3, b3, opFuseNone, tPre3);    // Op 3: Layer 3 (64->64)
     addResidualRelu(tPre3, tH2, tH3);              // Op 4: Residual Add + ReLU
-    addConv1x1(tH3, w4, b4, opFuseRelu, tOut);     // Op 5: Layer 4 (64->3 + ReLU)
+    addConv1x1(tH3, w4, b4, finalRelu ? opFuseRelu : opFuseNone, tOut); // Op 5: Layer 4 (64->outC)
 
     uint32_t modelInputs[1] = {tIn};
     uint32_t modelOutputs[1] = {tOut};
@@ -624,70 +626,63 @@ void UnpackOutputTensor(const void* srcBuf,
                         uint32_t C,
                         uint32_t HW,
                         bool srcFp16,
-                        bool srcNchw) {
+                        bool srcNchw,
+                        bool clampNonNeg) {
+    auto sanitize = [clampNonNeg](float v) -> float {
+        if (!std::isfinite(v)) return 0.0f;
+        return (clampNonNeg && v < 0.0f) ? 0.0f : v;
+    };
     const size_t total = static_cast<size_t>(C) * HW;
     if (srcNchw) {
         if (srcFp16) {
 #if defined(__aarch64__)
             const auto* src = static_cast<const __fp16*>(srcBuf);
             for (size_t i = 0; i < total; ++i) {
-                float v = static_cast<float>(src[i]);
-                dstNchw[i] = (std::isfinite(v) && v > 0.0f) ? v : 0.0f;
+                dstNchw[i] = sanitize(static_cast<float>(src[i]));
             }
 #else
             const auto* src = static_cast<const uint16_t*>(srcBuf);
             for (size_t i = 0; i < total; ++i) {
-                float v = Fp16ToFloatSafe(src[i]);
-                dstNchw[i] = (v > 0.0f) ? v : 0.0f;
+                dstNchw[i] = sanitize(Fp16ToFloatSafe(src[i]));
             }
 #endif
         } else {
             const auto* src = static_cast<const float*>(srcBuf);
             for (size_t i = 0; i < total; ++i) {
-                float v = src[i];
-                dstNchw[i] = (std::isfinite(v) && v > 0.0f) ? v : 0.0f;
+                dstNchw[i] = sanitize(src[i]);
             }
         }
         return;
     }
 
-    // NHWC [HW, 3] -> NCHW [3, HW]
-    assert(C == 3u);
-    if (C != 3u) return;
-    float* dst0 = dstNchw;
-    float* dst1 = dstNchw + HW;
-    float* dst2 = dstNchw + static_cast<size_t>(HW) * 2u;
+    // Generic NHWC [HW, C] -> NCHW [C, HW] (supports GI C=3 and Mobile NTC C=8)
+    assert(C > 0u && C <= 32u);
+    if (C == 0u || C > 32u) return;
     if (srcFp16) {
 #if defined(__aarch64__)
         const auto* src = static_cast<const __fp16*>(srcBuf);
         for (uint32_t i = 0; i < HW; ++i) {
-            const float v0 = static_cast<float>(src[i * 3u + 0u]);
-            const float v1 = static_cast<float>(src[i * 3u + 1u]);
-            const float v2 = static_cast<float>(src[i * 3u + 2u]);
-            dst0[i] = (std::isfinite(v0) && v0 > 0.0f) ? v0 : 0.0f;
-            dst1[i] = (std::isfinite(v1) && v1 > 0.0f) ? v1 : 0.0f;
-            dst2[i] = (std::isfinite(v2) && v2 > 0.0f) ? v2 : 0.0f;
+            const __fp16* inPix = src + static_cast<size_t>(i) * C;
+            for (uint32_t c = 0; c < C; ++c) {
+                dstNchw[static_cast<size_t>(c) * HW + i] = sanitize(static_cast<float>(inPix[c]));
+            }
         }
 #else
         const auto* src = static_cast<const uint16_t*>(srcBuf);
         for (uint32_t i = 0; i < HW; ++i) {
-            const float v0 = Fp16ToFloatSafe(src[i * 3u + 0u]);
-            const float v1 = Fp16ToFloatSafe(src[i * 3u + 1u]);
-            const float v2 = Fp16ToFloatSafe(src[i * 3u + 2u]);
-            dst0[i] = (v0 > 0.0f) ? v0 : 0.0f;
-            dst1[i] = (v1 > 0.0f) ? v1 : 0.0f;
-            dst2[i] = (v2 > 0.0f) ? v2 : 0.0f;
+            const uint16_t* inPix = src + static_cast<size_t>(i) * C;
+            for (uint32_t c = 0; c < C; ++c) {
+                dstNchw[static_cast<size_t>(c) * HW + i] = sanitize(Fp16ToFloatSafe(inPix[c]));
+            }
         }
 #endif
     } else {
         const auto* src = static_cast<const float*>(srcBuf);
         for (uint32_t i = 0; i < HW; ++i) {
-            const float v0 = src[i * 3u + 0u];
-            const float v1 = src[i * 3u + 1u];
-            const float v2 = src[i * 3u + 2u];
-            dst0[i] = (std::isfinite(v0) && v0 > 0.0f) ? v0 : 0.0f;
-            dst1[i] = (std::isfinite(v1) && v1 > 0.0f) ? v1 : 0.0f;
-            dst2[i] = (std::isfinite(v2) && v2 > 0.0f) ? v2 : 0.0f;
+            const float* inPix = src + static_cast<size_t>(i) * C;
+            for (uint32_t c = 0; c < C; ++c) {
+                dstNchw[static_cast<size_t>(c) * HW + i] = sanitize(inPix[c]);
+            }
         }
     }
 }
@@ -736,6 +731,7 @@ struct AndroidNnapiRuntime::Impl {
     std::string activeModeTag;
     uint32_t compiledH = 0;
     uint32_t compiledW = 0;
+    uint32_t compiledOutC = 3;
     std::array<int64_t, 4> expectedInShape{0, 0, 0, 0};
     std::array<int64_t, 4> expectedOutShape{0, 0, 0, 0};
 
@@ -883,16 +879,21 @@ bool AndroidNnapiRuntime::LoadModel(const NeuralModelPackage& pkg, std::string& 
         return false;
     }
 
-    // Validate expected Neural GI tensor contract: [1, 32, H, W] -> [1, 3, H, W]
+    // Validate supported 4-layer Residual 1x1 Conv2D tensor contracts:
+    //   - Neural GI:  [1, 32, H, W] -> [1, 3, H, W] (ReLU final output)
+    //   - Mobile NTC: [1, 32, H, W] -> [1, 8, H, W] (Linear final output)
     const auto& inShape = pkg.inputDesc.shape;
     const auto& outShape = pkg.outputDesc.shape;
+    const bool validOutC = (outShape[1] == 3 || outShape[1] == 8);
     if (inShape[0] != 1 || inShape[1] != 32 || inShape[2] <= 0 || inShape[3] <= 0 ||
-        outShape[0] != 1 || outShape[1] != 3 || outShape[2] != inShape[2] || outShape[3] != inShape[3]) {
-        outError = "Unsupported tensor shape for NNAPI GI decoder";
+        outShape[0] != 1 || !validOutC || outShape[2] != inShape[2] || outShape[3] != inShape[3]) {
+        outError = "Unsupported tensor shape for NNAPI 4-layer ResMLP decoder";
         return false;
     }
     const uint32_t H = static_cast<uint32_t>(inShape[2]);
     const uint32_t W = static_cast<uint32_t>(inShape[3]);
+    const uint32_t outC = static_cast<uint32_t>(outShape[1]);
+    const bool finalRelu = (outC == 3u);
     if (H > 2048u || W > 2048u) {
         outError = "NNAPI grid extent exceeds safe mobile bounds";
         return false;
@@ -910,12 +911,12 @@ bool AndroidNnapiRuntime::LoadModel(const NeuralModelPackage& pkg, std::string& 
     }
 
     static constexpr const char* kNames[8] = {"W1", "b1", "W2", "b2", "W3", "b3", "W4", "b4"};
-    static constexpr size_t kSizes[8] = {2048, 64, 4096, 64, 4096, 64, 192, 3};
+    const size_t kSizes[8] = {2048, 64, 4096, 64, 4096, 64, static_cast<size_t>(outC) * 64u, outC};
     std::array<const std::vector<float>*, 8> weightPtrs{};
     for (int i = 0; i < 8; ++i) {
         auto it = tensors.find(kNames[i]);
         if (it == tensors.end() || it->second.size() != kSizes[i]) {
-            outError = std::string("Missing or mismatched GI MLP weight tensor '") + kNames[i] + "' in " + pkg.mnrwPath;
+            outError = std::string("Missing or mismatched ResMLP weight tensor '") + kNames[i] + "' in " + pkg.mnrwPath;
             return false;
         }
         for (float v : it->second) {
@@ -946,7 +947,7 @@ bool AndroidNnapiRuntime::LoadModel(const NeuralModelPackage& pkg, std::string& 
             SharedNnapiBuffer weightsMem;
             uint32_t opCount = 0;
             std::string buildErr;
-            if (!BuildGiDecoderModel(api, weightPtrs, H, W, mode, &model, weightsMem, opCount, buildErr)) {
+            if (!BuildResMlpDecoderModel(api, weightPtrs, H, W, outC, finalRelu, mode, &model, weightsMem, opCount, buildErr)) {
                 lastErr = buildErr;
                 continue;
             }
@@ -996,7 +997,7 @@ bool AndroidNnapiRuntime::LoadModel(const NeuralModelPackage& pkg, std::string& 
             const size_t elemBytes = mode.useFp16Tensors ? sizeof(uint16_t) : sizeof(float);
             const size_t hw = static_cast<size_t>(H) * static_cast<size_t>(W);
             const size_t inBytes = hw * 32u * elemBytes;
-            const size_t outBytes = hw * 3u * elemBytes;
+            const size_t outBytes = hw * static_cast<size_t>(outC) * elemBytes;
 
             std::string memErr;
             if (!mImpl->inShared.Allocate(api, "mnr_nnapi_in", inBytes, memErr) ||
@@ -1041,6 +1042,7 @@ bool AndroidNnapiRuntime::LoadModel(const NeuralModelPackage& pkg, std::string& 
             mImpl->useNchwLayout = mode.useNchwLayout;
             mImpl->compiledH = H;
             mImpl->compiledW = W;
+            mImpl->compiledOutC = outC;
             mImpl->compiledInBytes = inBytes;
             mImpl->compiledOutBytes = outBytes;
             mImpl->activeFeatureLevel = acc.featureLevel;
@@ -1054,14 +1056,14 @@ bool AndroidNnapiRuntime::LoadModel(const NeuralModelPackage& pkg, std::string& 
             const float compileMs = std::chrono::duration<float, std::milli>(
                 std::chrono::steady_clock::now() - compileStart).count();
 
-            MNR_LOG_INFO("Compiled Neural GI '%s' [%ux%u] on Hardware NPU %s in %.1f ms (in=%.1f KB, out=%.1f KB)",
-                         pkg.featureId.c_str(), W, H, mImpl->activeDeviceDetail.c_str(),
+            MNR_LOG_INFO("Compiled Neural ResMLP '%s' [%ux%u -> %uch] on Hardware NPU %s in %.1f ms (in=%.1f KB, out=%.1f KB)",
+                         pkg.featureId.c_str(), W, H, outC, mImpl->activeDeviceDetail.c_str(),
                          compileMs, inBytes / 1024.0, outBytes / 1024.0);
             return true;
         }
     }
 
-    outError = lastErr.empty() ? "All hardware NNAPI accelerators failed to compile GI model" : lastErr;
+    outError = lastErr.empty() ? "All hardware NNAPI accelerators failed to compile ResMLP model" : lastErr;
     return false;
 #else
     (void)pkg;
@@ -1478,7 +1480,7 @@ float AndroidNnapiRuntime::Impl::InferSyncHostLocked(const float* inputData,
 
     const auto tExec = std::chrono::steady_clock::now();
 
-    UnpackOutputTensor(outShared.mapped, outputData, 3u, HW, useFp16Tensors, useNchwLayout);
+    UnpackOutputTensor(outShared.mapped, outputData, compiledOutC, HW, useFp16Tensors, useNchwLayout, compiledOutC == 3u);
 
     const auto t1 = std::chrono::steady_clock::now();
     const float totalMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
@@ -1489,7 +1491,7 @@ float AndroidNnapiRuntime::Impl::InferSyncHostLocked(const float* inputData,
         const float unpackMs = std::chrono::duration<float, std::milli>(t1 - tExec).count();
         double sumOut = 0.0;
         float maxOut = 0.0f;
-        const size_t nOut = static_cast<size_t>(HW) * 3u;
+        const size_t nOut = static_cast<size_t>(HW) * compiledOutC;
         for (size_t i = 0; i < nOut; ++i) {
             sumOut += outputData[i];
             if (outputData[i] > maxOut) maxOut = outputData[i];

@@ -129,10 +129,13 @@ struct RenderSettings {
     int giGridScaleMode = 0;     // 0=High (320w / 1/2), 1=Medium (224w / 1/3), 2=Low (160w / 1/4)
     bool giUseInt8Lightmap = false; // Compress UV2 Lightmap to RGBA8_UNORM per-channel INT8 (50% VRAM & bandwidth)
 
-    // Texture Compression Lab (ASTC 4x4 / 6x6 vs Mobile NTC multi-channel PBR stress test)
+    // Texture Compression Lab (ASTC 4x4 / 6x6 / 8x8 vs Mobile NTC multi-channel PBR stress test)
     TextureCompressionMode texCompressionMode = TextureCompressionMode::Uncompressed;
     bool texSplitCompare = false; // When SplitCompare active in TexLab: Left = Raw Ground Truth, Right = Compressed
     float normalMapStrength = 1.0f;
+    int ntcBackendPref = 0;       // 0=Auto(NPU->GPU FP16), 1=GPU Compute FP16(No-NPU), 2=NPU Single-Graph, 3=GPU Compute FP32
+    int ntcTargetMip = 0;         // Unified .mntc Tier Cap: 0=1024px Flagship, 1=512px Low-End(1/4 Cost), 2=256px Ultra-Low(1/16)
+    bool requestNtcBenchmark = false; // One-shot trigger to run cold-start decode benchmark across all 12 materials
 
     MobileQualityPreset qualityPreset = MobileQualityPreset::Custom;
     int targetFpsCap = 0;        // 0=Uncapped/VSync, 60, 90, 120 (mobile thermal-sustained pacing)
@@ -180,6 +183,7 @@ inline void ApplyMobileQualityPreset(RenderSettings& s, MobileQualityPreset pres
         s.enableGtao = false;
         s.enableShadows = false;
         s.enableIbl = true;
+        s.ntcTargetMip = 1; // Low-End: direct 512px decode from unified .mntc (4x faster & 4x less VRAM!)
     } else if (preset == MobileQualityPreset::Medium) {
         s.renderScale = 0.50f;
         s.giMode = GiMode::NeuralGi;
@@ -189,6 +193,7 @@ inline void ApplyMobileQualityPreset(RenderSettings& s, MobileQualityPreset pres
         s.enableGtao = true;
         s.enableShadows = true;
         s.enableIbl = true;
+        s.ntcTargetMip = 1; // Mid-Range: direct 512px decode from unified .mntc
     } else if (preset == MobileQualityPreset::High) {
         s.renderScale = 0.50f;
         s.giMode = GiMode::NeuralGi;
@@ -198,6 +203,7 @@ inline void ApplyMobileQualityPreset(RenderSettings& s, MobileQualityPreset pres
         s.enableGtao = true;
         s.enableShadows = true;
         s.enableIbl = true;
+        s.ntcTargetMip = 0; // Flagship High: full 1024px decode from unified .mntc
     } else if (preset == MobileQualityPreset::Ultra) {
         s.renderScale = 0.67f;
         s.giMode = GiMode::NeuralGi;
@@ -207,6 +213,7 @@ inline void ApplyMobileQualityPreset(RenderSettings& s, MobileQualityPreset pres
         s.enableGtao = true;
         s.enableShadows = true;
         s.enableIbl = true;
+        s.ntcTargetMip = 0; // Flagship Ultra: full 1024px decode from unified .mntc
     }
 }
 

@@ -3,6 +3,7 @@
 #include "core/Types.h"
 #include "neural/INeuralRuntime.h"
 #include "neural/NeuralBackend.h"
+#include "neural/NtcDecoder.h"
 #include "rhi/VulkanContext.h"
 #include <string>
 #include <vector>
@@ -44,6 +45,7 @@ struct TexLabTelemetry {
     float avgNormalAngErrDeg = 0.0f;
     float avgOrmPsnrDb = 0.0f;
     bool nativeHardwareCompressed = false;
+    NtcDecodeStats ntcStats;
     std::vector<TexLabMaterialStat> materials;
 };
 

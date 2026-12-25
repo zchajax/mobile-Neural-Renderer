@@ -43,6 +43,7 @@ set(MNR_CORE_SOURCES
     src/scene/Scene.cpp
     src/neural/NeuralWeightBank.cpp
     src/neural/NeuralJobScheduler.cpp
+    src/neural/NtcDecoder.cpp
     src/neural/OnnxRuntimeBackend.cpp
     src/neural/AndroidNnapiRuntime.cpp
     src/neural/QualcommQnnRuntime.cpp

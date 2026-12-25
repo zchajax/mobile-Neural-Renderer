@@ -7,8 +7,14 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 
 namespace mnr {
+
+enum class NeuralJobPriority : uint8_t {
+    High = 0, // Real-time per-frame workloads (e.g., Neural GI) — always preempts background queue
+    Low = 1   // Background streaming workloads (e.g., NTC tile decode) — never starves per-frame GI
+};
 
 // Lightweight dedicated background worker thread for Async Pipelined NPU inference.
 // Completely decoupled from Vulkan command buffers so GPU & NPU execute in parallel.
@@ -23,9 +29,9 @@ public:
     void Initialize();
     void Shutdown();
 
-    // Queue an asynchronous NPU inference job associated with ping-pong slotIndex.
+    // Queue an asynchronous NPU inference job with optional priority.
     // Returns a monotonic job token that can be awaited with WaitJob().
-    uint64_t Submit(std::function<void()> fn);
+    uint64_t Submit(std::function<void()> fn, NeuralJobPriority priority = NeuralJobPriority::High);
 
     // Block until a previously submitted job token completes (returns immediately if already finished).
     void WaitJob(uint64_t token);
@@ -47,9 +53,10 @@ private:
     std::mutex mMutex;
     std::condition_variable mCvWake;
     std::condition_variable mCvDone;
-    std::deque<Job> mQueue;
+    std::deque<Job> mHighQueue;
+    std::deque<Job> mLowQueue;
+    std::unordered_set<uint64_t> mPendingTokens;
     uint64_t mNextToken = 1;
-    uint64_t mCompletedToken = 0;
     std::atomic<bool> mRunning{false};
 };
 

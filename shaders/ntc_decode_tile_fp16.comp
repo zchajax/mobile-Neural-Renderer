@@ -1,0 +1,195 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// Mobile Neural Texture Compression (NTC) — Native FP16 (f16vec4) Register-Resident Tile Decoder
+// Dual-issue FP16 SIMD math on Mali-G925 / Adreno / Apple / RTX while keeping 32-bit SSBO weights
+// (zero 16BitStorage extension requirement for maximum low-end mobile compatibility!).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform NtcTileUbo {
+    uvec4 tileRect;      // xy = tileOriginPx, zw = tileSizePx
+    uvec4 mipAndLayer;   // x = outRes, y = mipLevel (0/1/2), z = targetArrayLayer, w = g0ByteOffset
+    uvec4 gridOffsets;   // x = g1ByteOffset, y = g2ByteOffset, z = reserved, w = reserved
+    vec4 outScale0;
+    vec4 outScale1;
+    vec4 outBias0;
+    vec4 outBias1;
+} uTile;
+
+layout(std430, set = 0, binding = 1) readonly buffer LatentBuffer {
+    uint uLatents[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer SharedWeightBuffer {
+    float uW[];
+};
+
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2DArray uOutAlbedo;
+layout(set = 0, binding = 4, rg8)   writeonly uniform image2DArray uOutNormal;
+layout(set = 0, binding = 5, rgba8) writeonly uniform image2DArray uOutOrm;
+
+const uint kOffW1 = 0u;
+const uint kOffB1 = 2048u;
+const uint kOffW2 = 2112u;
+const uint kOffB2 = 6208u;
+const uint kOffW3 = 6272u;
+const uint kOffB3 = 10368u;
+const uint kOffW4 = 10432u;
+const uint kOffB4 = 10944u;
+
+uint ReadByte(uint byteOff) {
+    return (uLatents[byteOff >> 2u] >> ((byteOff & 3u) * 8u)) & 0xFFu;
+}
+
+f16vec2 UnpackNibblePair(uint byteOff) {
+    uint b = ReadByte(byteOff);
+    return f16vec2(float16_t(b & 0xFu), float16_t((b >> 4u) & 0xFu)) * float16_t(2.0 / 15.0) - float16_t(1.0);
+}
+
+f16vec4 FetchG0(uint x, uint y) {
+    uint off = uTile.mipAndLayer.w + ((y * 512u + x) * 2u);
+    return f16vec4(UnpackNibblePair(off), UnpackNibblePair(off + 1u));
+}
+
+f16vec2 FetchG1(uint x, uint y) {
+    uint off = uTile.gridOffsets.x + (y * 256u + x);
+    return UnpackNibblePair(off);
+}
+
+f16vec4 FetchG2(uint x, uint y) {
+    uint off = uTile.gridOffsets.y + ((y * 128u + x) * 2u);
+    return f16vec4(UnpackNibblePair(off), UnpackNibblePair(off + 1u));
+}
+
+void main() {
+    uvec2 localPx = gl_GlobalInvocationID.xy;
+    if (localPx.x >= uTile.tileRect.z || localPx.y >= uTile.tileRect.w) return;
+
+    uvec2 px = uTile.tileRect.xy + localPx;
+    uint outRes = uTile.mipAndLayer.x;
+    if (px.x >= outRes || px.y >= outRes) return;
+
+    uint mipLevel = uTile.mipAndLayer.y;
+    uint vx = px.x << mipLevel;
+    uint vy = px.y << mipLevel;
+
+    uint x0 = (vx >> 1u) & 511u;
+    uint y0 = (vy >> 1u) & 511u;
+    uint x0p = (x0 + 1u) & 511u;
+    uint y0p = (y0 + 1u) & 511u;
+
+    uint x1 = (vx >> 2u) & 255u;
+    uint y1 = (vy >> 2u) & 255u;
+    uint x1p = (x1 + 1u) & 255u;
+    uint y1p = (y1 + 1u) & 255u;
+
+    float scale2 = 128.0 / float(outRes);
+    float gx2 = (float(px.x) + 0.5) * scale2 - 0.5;
+    float gy2 = (float(px.y) + 0.5) * scale2 - 0.5;
+    int ix = int(floor(gx2));
+    int iy = int(floor(gy2));
+    float16_t fx = float16_t(gx2 - float(ix));
+    float16_t fy = float16_t(gy2 - float(iy));
+    uint ix0 = uint(ix & 127);
+    uint ix1 = uint((ix + 1) & 127);
+    uint iy0 = uint(iy & 127);
+    uint iy1 = uint((iy + 1) & 127);
+    f16vec4 g2 = mix(mix(FetchG2(ix0, iy0), FetchG2(ix1, iy0), fx),
+                     mix(FetchG2(ix0, iy1), FetchG2(ix1, iy1), fx), fy);
+
+    f16vec4 ph;
+    if (mipLevel == 0u) {
+        ph = f16vec4(float(px.x & 1u) * 2.0 - 1.0,
+                     float(px.y & 1u) * 2.0 - 1.0,
+                     float(px.x & 3u) * (2.0 / 3.0) - 1.0,
+                     float(px.y & 3u) * (2.0 / 3.0) - 1.0);
+    } else if (mipLevel == 1u) {
+        ph = f16vec4(0.0, 0.0,
+                     float(px.x & 1u) * (4.0 / 3.0) - (2.0 / 3.0),
+                     float(px.y & 1u) * (4.0 / 3.0) - (2.0 / 3.0));
+    } else {
+        ph = f16vec4(0.0);
+    }
+
+    f16vec4 inp[8];
+    inp[0] = FetchG0(x0,  y0);
+    inp[1] = FetchG0(x0p, y0);
+    inp[2] = FetchG0(x0,  y0p);
+    inp[3] = FetchG0(x0p, y0p);
+    inp[4] = f16vec4(FetchG1(x1, y1), FetchG1(x1p, y1));
+    inp[5] = f16vec4(FetchG1(x1, y1p), FetchG1(x1p, y1p));
+    inp[6] = g2;
+    inp[7] = ph;
+
+    // 16 x f16vec4 ping-pong register arrays (= 64 FP16 activations)
+    f16vec4 hA[16];
+    for (uint og = 0u; og < 16u; ++og) {
+        uint o0 = og * 4u;
+        f16vec4 acc = f16vec4(uW[kOffB1 + o0], uW[kOffB1 + o0 + 1u], uW[kOffB1 + o0 + 2u], uW[kOffB1 + o0 + 3u]);
+        for (uint lane = 0u; lane < 4u; ++lane) {
+            uint row = kOffW1 + (o0 + lane) * 32u;
+            float16_t s = acc[lane];
+            for (uint g = 0u; g < 8u; ++g) {
+                uint k = row + g * 4u;
+                s += dot(inp[g], f16vec4(uW[k], uW[k + 1u], uW[k + 2u], uW[k + 3u]));
+            }
+            acc[lane] = max(s, float16_t(0.0));
+        }
+        hA[og] = acc;
+    }
+
+    f16vec4 hB[16];
+    for (uint og = 0u; og < 16u; ++og) {
+        uint o0 = og * 4u;
+        f16vec4 acc = f16vec4(uW[kOffB2 + o0], uW[kOffB2 + o0 + 1u], uW[kOffB2 + o0 + 2u], uW[kOffB2 + o0 + 3u]) + hA[og];
+        for (uint lane = 0u; lane < 4u; ++lane) {
+            uint row = kOffW2 + (o0 + lane) * 64u;
+            float16_t s = acc[lane];
+            for (uint g = 0u; g < 16u; ++g) {
+                uint k = row + g * 4u;
+                s += dot(hA[g], f16vec4(uW[k], uW[k + 1u], uW[k + 2u], uW[k + 3u]));
+            }
+            acc[lane] = max(s, float16_t(0.0));
+        }
+        hB[og] = acc;
+    }
+
+    for (uint og = 0u; og < 16u; ++og) {
+        uint o0 = og * 4u;
+        f16vec4 acc = f16vec4(uW[kOffB3 + o0], uW[kOffB3 + o0 + 1u], uW[kOffB3 + o0 + 2u], uW[kOffB3 + o0 + 3u]) + hB[og];
+        for (uint lane = 0u; lane < 4u; ++lane) {
+            uint row = kOffW3 + (o0 + lane) * 64u;
+            float16_t s = acc[lane];
+            for (uint g = 0u; g < 16u; ++g) {
+                uint k = row + g * 4u;
+                s += dot(hB[g], f16vec4(uW[k], uW[k + 1u], uW[k + 2u], uW[k + 3u]));
+            }
+            acc[lane] = max(s, float16_t(0.0));
+        }
+        hA[og] = acc;
+    }
+
+    float outCh[8];
+    for (uint o = 0u; o < 8u; ++o) {
+        float acc = uW[kOffB4 + o];
+        uint row = kOffW4 + o * 64u;
+        for (uint g = 0u; g < 16u; ++g) {
+            uint k = row + g * 4u;
+            acc += float(dot(hA[g], f16vec4(uW[k], uW[k + 1u], uW[k + 2u], uW[k + 3u])));
+        }
+        outCh[o] = acc;
+    }
+
+    vec4 y0v = vec4(outCh[0], outCh[1], outCh[2], outCh[3]) * uTile.outScale0 + uTile.outBias0;
+    vec4 y1v = vec4(outCh[4], outCh[5], outCh[6], outCh[7]) * uTile.outScale1 + uTile.outBias1;
+
+    vec3 albSrgb = clamp(y0v.rgb, vec3(0.0), vec3(1.0));
+    vec2 norXy = clamp(vec2(y0v.a, y1v.x), vec2(-1.0), vec2(1.0));
+    vec2 norEnc = norXy * 0.5 + 0.5;
+    vec3 orm = clamp(y1v.yzw, vec3(0.0), vec3(1.0));
+
+    ivec3 coord = ivec3(int(px.x), int(px.y), int(uTile.mipAndLayer.z));
+    imageStore(uOutAlbedo, coord, vec4(albSrgb, 1.0));
+    imageStore(uOutNormal, coord, vec4(norEnc, 0.0, 1.0));
+    imageStore(uOutOrm,    coord, vec4(orm, 1.0));
+}

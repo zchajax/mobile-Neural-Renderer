@@ -34,25 +34,29 @@ def load_mnrw_numpy(path: Path) -> Dict[str, np.ndarray]:
 
 
 def build_torch_gi_decoder(tensors: Dict[str, np.ndarray]):
-    """Construct the exact 4-layer residual 1x1 Conv2D Neural GI decoder matching Android/iOS/GPU."""
+    """Construct the exact 4-layer residual 1x1 Conv2D decoder (GI out_c=3 ReLU or Mobile NTC out_c=8 Linear)."""
     import torch
     import torch.nn as nn
 
-    class GiConv1x1Decoder(nn.Module):
+    out_c = int(tensors["b4"].size)
+    final_relu = (out_c == 3)
+
+    class ResConv1x1Decoder(nn.Module):
         def __init__(self):
             super().__init__()
             self.c1 = nn.Conv2d(32, 64, kernel_size=1, bias=True)
             self.c2 = nn.Conv2d(64, 64, kernel_size=1, bias=True)
             self.c3 = nn.Conv2d(64, 64, kernel_size=1, bias=True)
-            self.c4 = nn.Conv2d(64, 3, kernel_size=1, bias=True)
+            self.c4 = nn.Conv2d(64, out_c, kernel_size=1, bias=True)
 
         def forward(self, x):
             h1 = torch.relu(self.c1(x))
             h2 = torch.relu(self.c2(h1) + h1)
             h3 = torch.relu(self.c3(h2) + h2)
-            return torch.relu(self.c4(h3))
+            y = self.c4(h3)
+            return torch.relu(y) if final_relu else y
 
-    model = GiConv1x1Decoder().eval()
+    model = ResConv1x1Decoder().eval()
     with torch.no_grad():
         model.c1.weight.copy_(torch.from_numpy(tensors["W1"].reshape(64, 32, 1, 1)))
         model.c1.bias.copy_(torch.from_numpy(tensors["b1"].reshape(64)))
@@ -60,8 +64,8 @@ def build_torch_gi_decoder(tensors: Dict[str, np.ndarray]):
         model.c2.bias.copy_(torch.from_numpy(tensors["b2"].reshape(64)))
         model.c3.weight.copy_(torch.from_numpy(tensors["W3"].reshape(64, 64, 1, 1)))
         model.c3.bias.copy_(torch.from_numpy(tensors["b3"].reshape(64)))
-        model.c4.weight.copy_(torch.from_numpy(tensors["W4"].reshape(3, 64, 1, 1)))
-        model.c4.bias.copy_(torch.from_numpy(tensors["b4"].reshape(3)))
+        model.c4.weight.copy_(torch.from_numpy(tensors["W4"].reshape(out_c, 64, 1, 1)))
+        model.c4.bias.copy_(torch.from_numpy(tensors["b4"].reshape(out_c)))
     return model
 
 

@@ -160,6 +160,7 @@ bool CopyMultiArrayToBuffer(MLMultiArray* srcArr,
         return true;
     }
 
+    const bool clampNonNeg = (C == 3); // Neural GI irradiance is non-negative; Mobile NTC (C=8) is signed!
     for (int64_t c = 0; c < C; ++c) {
         for (int64_t y = 0; y < H; ++y) {
             for (int64_t x = 0; x < W; ++x) {
@@ -167,9 +168,9 @@ bool CopyMultiArrayToBuffer(MLMultiArray* srcArr,
                 const size_t dstIdx = static_cast<size_t>((c * H + y) * W + x);
                 float v = srcFp16 ? static_cast<float>(static_cast<const __fp16*>(srcArr.dataPointer)[srcIdx])
                                   : static_cast<const float*>(srcArr.dataPointer)[srcIdx];
-                if (!std::isfinite(v) || v < 0.0f) v = 0.0f;
+                if (!std::isfinite(v) || (clampNonNeg && v < 0.0f)) v = 0.0f;
                 if (dstFp16) {
-                    static_cast<__fp16*>(dstPtr)[dstIdx] = static_cast<__fp16>(std::min(v, 65000.0f));
+                    static_cast<__fp16*>(dstPtr)[dstIdx] = static_cast<__fp16>(std::clamp(v, -65000.0f, 65000.0f));
                 } else {
                     static_cast<float*>(dstPtr)[dstIdx] = v;
                 }

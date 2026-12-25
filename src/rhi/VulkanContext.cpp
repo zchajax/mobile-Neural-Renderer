@@ -436,6 +436,12 @@ bool VulkanContext::CreateDevice() {
     } else {
         mCaps.supportsAstcLdr = false;
     }
+    if (supportedFeatures.shaderStorageImageExtendedFormats) {
+        enabledFeatures2.features.shaderStorageImageExtendedFormats = VK_TRUE;
+        mCaps.supportsStorageImageExtendedFormats = true;
+    } else {
+        mCaps.supportsStorageImageExtendedFormats = false;
+    }
 
     void** nextPtr = &enabledFeatures2.pNext;
     if (mCaps.supportsFloat16 || mCaps.supportsInt8) {

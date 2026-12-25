@@ -551,19 +551,39 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         } else {
                             const char* texModes[] = {
                                 "Uncompressed RGBA8 (128 bpp Ref)",
-                                "ASTC 4x4 (HW Mobile | 32 bpp)",
+                                "ASTC 4x4 (HW Mobile | 32.0 bpp)",
                                 "ASTC 6x6 (HW Mobile | 14.3 bpp)",
                                 "ASTC 8x8 (HW Mobile | 8.0 bpp)",
-                                "NTC-Streaming (Phase 3 - Coming)",
-                                "NTC-Inline (Phase 4 - Coming)"
+                                "Mobile NTC (Unified .mntc | 4.78 bpp)"
                             };
-                            int tmIdx = static_cast<int>(settings.texCompressionMode);
-                            if (ImGui::Combo("Tex Mode", &tmIdx, texModes, 6)) {
+                            int tmIdx = std::clamp(static_cast<int>(settings.texCompressionMode), 0, 4);
+                            if (ImGui::Combo("Tex Mode", &tmIdx, texModes, 5)) {
                                 settings.texCompressionMode = static_cast<TextureCompressionMode>(tmIdx);
+                            }
+                            if (settings.texCompressionMode == TextureCompressionMode::NtcStreaming) {
+                                const char* ntcBackends[] = {
+                                    "Auto (NPU -> GPU FP16 Fallback)",
+                                    "GPU Compute FP16 (No-NPU Mobile)",
+                                    "NPU Single-Graph (NNAPI/DirectML)",
+                                    "GPU Compute FP32 (Reference)"
+                                };
+                                ImGui::Combo("NTC Backend", &settings.ntcBackendPref, ntcBackends, 4);
+
+                                const char* ntcTiers[] = {
+                                    "Flagship (1024px Mip0 | 160 MB Cache)",
+                                    "Low-End  (512px Mip1  |  40 MB, 4x Fast)",
+                                    "UltraLow (256px Mip2  |  10 MB, 16x Fast)"
+                                };
+                                if (ImGui::Combo("Unified Mip Cap", &settings.ntcTargetMip, ntcTiers, 3)) {
+                                    settings.qualityPreset = MobileQualityPreset::Custom;
+                                }
+                                if (ImGui::Button("Benchmark Cold-Start Decode (12 Mats)")) {
+                                    settings.requestNtcBenchmark = true;
+                                }
                             }
                             if (settings.renderScale < 0.99f) {
                                 ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
-                                                   "Note: %.2fx scale blurs fine ASTC blocks!", settings.renderScale);
+                                                   "Note: %.2fx scale blurs fine ASTC/NTC detail!", settings.renderScale);
                                 if (ImGui::Button("Switch to 1.00x Native for Pixel Inspection")) {
                                     settings.renderScale = 1.0f;
                                 }
@@ -580,12 +600,29 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                             ImGui::SliderFloat("Normal Map Strength", &settings.normalMapStrength, 0.0f, 2.0f, "%.2f");
 
                             ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.85f, 1.0f),
-                                               "12x %upx PBR | %.2f MB Disk | %.1f bpp",
+                                               "12x %upx PBR | %.2f MB Disk | %.2f bpp",
                                                t.texLab.resolution, t.texLab.diskMb, t.texLab.avgBppWithMips);
-                            ImGui::Text("VRAM: %.2f MB (%s) | Load: %.1f ms",
-                                        t.texLab.vramMb,
-                                        t.texLab.nativeHardwareCompressed ? "Native HW ASTC" : "RGBA8 / Bit-Exact Preview",
-                                        t.texLab.loadTimeMs);
+                            if (settings.texCompressionMode == TextureCompressionMode::NtcStreaming && t.texLab.ntcStats.valid) {
+                                const auto& ntc = t.texLab.ntcStats;
+                                ImVec4 bCol = ntc.usingNpu ? ImVec4(0.35f, 0.95f, 0.55f, 1.0f)
+                                                           : ImVec4(0.45f, 0.82f, 1.00f, 1.0f);
+                                ImGui::TextColored(bCol, "Backend: %s", ntc.activeBackendName.c_str());
+                                ImGui::Text("Cold-Start (12 mats): %.1f ms (%.2f ms/mat | %.0f MPix/s)",
+                                            ntc.totalDecodeMs, ntc.avgPerMaterialMs, ntc.throughputMPixPerSec);
+                                if (ntc.usingNpu) {
+                                    ImGui::Text("NPU Infer (%u tiles): %.1f ms | %s",
+                                                ntc.totalTiles, ntc.npuInferMs, ntc.tensorMemoryPath.c_str());
+                                }
+                                ImGui::Text("Cache VRAM: %.1f MB (RG8 Nor) | Steady Shading: 0.00 ms", t.texLab.vramMb);
+                                if (!ntc.fallbackReason.empty()) {
+                                    ImGui::TextDisabled("%s", ntc.fallbackReason.c_str());
+                                }
+                            } else {
+                                ImGui::Text("VRAM: %.2f MB (%s) | Load: %.1f ms",
+                                            t.texLab.vramMb,
+                                            t.texLab.nativeHardwareCompressed ? "Native HW ASTC" : "RGBA8 / Bit-Exact Preview",
+                                            t.texLab.loadTimeMs);
+                            }
                             if (settings.texCompressionMode == TextureCompressionMode::Uncompressed) {
                                 ImGui::TextDisabled("Ground Truth: Lossless CC0 Reference");
                             } else {
@@ -769,7 +806,11 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
             if (settings.texCompressionMode == TextureCompressionMode::Astc4x4) outRight = "ASTC 4x4 (32 bpp)";
             else if (settings.texCompressionMode == TextureCompressionMode::Astc6x6) outRight = "ASTC 6x6 (14.3 bpp)";
             else if (settings.texCompressionMode == TextureCompressionMode::Astc8x8) outRight = "ASTC 8x8 (8.0 bpp)";
-            else outRight = "NTC Compressed";
+            else if (settings.texCompressionMode == TextureCompressionMode::NtcStreaming) {
+                if (settings.ntcTargetMip == 1) outRight = "Mobile NTC 512px (4.78 bpp)";
+                else if (settings.ntcTargetMip == 2) outRight = "Mobile NTC 256px (4.78 bpp)";
+                else outRight = "Mobile NTC (4.78 bpp)";
+            } else outRight = "NTC Compressed";
         } else if (giSplitActive) {
             outLeft = "Direct Only (No GI)";
             outRight = "With Neural GI";

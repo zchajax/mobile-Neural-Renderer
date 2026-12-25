@@ -1,0 +1,150 @@
+#version 450
+// Mobile NTC NPU Tile Feature Packer:
+// Unpacks INT4 G0/G1/G2 latent features for a 256x256 tile directly into an NPU input tensor buffer
+// supporting: format=0 (FP32 NCHW), format=1 (FP16 NHWC AHB zero-copy), format=2 (FP16 NCHW).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform NtcPackUbo {
+    uvec4 tileRect;      // xy = tileOriginPx, zw = tileSizePx (256x256)
+    uvec4 mipAndFormat;  // x = outRes, y = mipLevel, z = tensorFormat (0=FP32_NCHW, 1=FP16_NHWC, 2=FP16_NCHW), w = g0ByteOffset
+    uvec4 gridOffsets;   // x = g1ByteOffset, y = g2ByteOffset, z = reserved, w = reserved
+} uPack;
+
+layout(std430, set = 0, binding = 1) readonly buffer LatentBuffer {
+    uint uLatents[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer TensorOutBuffer {
+    uint uTensorOut[];
+};
+
+shared vec4 sGroup[8][8];
+
+uint ReadByte(uint byteOff) {
+    return (uLatents[byteOff >> 2u] >> ((byteOff & 3u) * 8u)) & 0xFFu;
+}
+
+vec2 UnpackNibblePair(uint byteOff) {
+    uint b = ReadByte(byteOff);
+    return vec2(float(b & 0xFu), float((b >> 4u) & 0xFu)) * (2.0 / 15.0) - 1.0;
+}
+
+vec4 FetchG0(uint x, uint y) {
+    uint off = uPack.mipAndFormat.w + ((y * 512u + x) * 2u);
+    return vec4(UnpackNibblePair(off), UnpackNibblePair(off + 1u));
+}
+
+vec2 FetchG1(uint x, uint y) {
+    uint off = uPack.gridOffsets.x + (y * 256u + x);
+    return UnpackNibblePair(off);
+}
+
+vec4 FetchG2(uint x, uint y) {
+    uint off = uPack.gridOffsets.y + ((y * 128u + x) * 2u);
+    return vec4(UnpackNibblePair(off), UnpackNibblePair(off + 1u));
+}
+
+void main() {
+    uvec2 lp = gl_GlobalInvocationID.xy;
+    uint tw = uPack.tileRect.z;
+    uint th = uPack.tileRect.w;
+    bool inBounds = (lp.x < tw && lp.y < th);
+    uvec2 safeLp = min(lp, uvec2(max(tw, 1u) - 1u, max(th, 1u) - 1u));
+
+    uint outRes = uPack.mipAndFormat.x;
+    uvec2 px = min(uPack.tileRect.xy + safeLp, uvec2(outRes - 1u));
+    uint mipLevel = uPack.mipAndFormat.y;
+    uint vx = px.x << mipLevel;
+    uint vy = px.y << mipLevel;
+
+    uint x0 = (vx >> 1u) & 511u;
+    uint y0 = (vy >> 1u) & 511u;
+    uint x0p = (x0 + 1u) & 511u;
+    uint y0p = (y0 + 1u) & 511u;
+
+    uint x1 = (vx >> 2u) & 255u;
+    uint y1 = (vy >> 2u) & 255u;
+    uint x1p = (x1 + 1u) & 255u;
+    uint y1p = (y1 + 1u) & 255u;
+
+    float scale2 = 128.0 / float(outRes);
+    float gx2 = (float(px.x) + 0.5) * scale2 - 0.5;
+    float gy2 = (float(px.y) + 0.5) * scale2 - 0.5;
+    int ix = int(floor(gx2));
+    int iy = int(floor(gy2));
+    float fx = gx2 - float(ix);
+    float fy = gy2 - float(iy);
+    vec4 g2 = mix(mix(FetchG2(uint(ix & 127), uint(iy & 127)), FetchG2(uint((ix + 1) & 127), uint(iy & 127)), fx),
+                  mix(FetchG2(uint(ix & 127), uint((iy + 1) & 127)), FetchG2(uint((ix + 1) & 127), uint((iy + 1) & 127)), fx), fy);
+
+    vec4 ph;
+    if (mipLevel == 0u) {
+        ph = vec4(float(px.x & 1u) * 2.0 - 1.0,
+                  float(px.y & 1u) * 2.0 - 1.0,
+                  float(px.x & 3u) * (2.0 / 3.0) - 1.0,
+                  float(px.y & 3u) * (2.0 / 3.0) - 1.0);
+    } else if (mipLevel == 1u) {
+        ph = vec4(0.0, 0.0,
+                  float(px.x & 1u) * (4.0 / 3.0) - (2.0 / 3.0),
+                  float(px.y & 1u) * (4.0 / 3.0) - (2.0 / 3.0));
+    } else {
+        ph = vec4(0.0);
+    }
+
+    vec4 f[8];
+    f[0] = FetchG0(x0,  y0);
+    f[1] = FetchG0(x0p, y0);
+    f[2] = FetchG0(x0,  y0p);
+    f[3] = FetchG0(x0p, y0p);
+    f[4] = vec4(FetchG1(x1, y1), FetchG1(x1p, y1));
+    f[5] = vec4(FetchG1(x1, y1p), FetchG1(x1p, y1p));
+    f[6] = g2;
+    f[7] = ph;
+
+    uint hw = tw * th;
+    uint pIdx = safeLp.y * tw + safeLp.x;
+    uint fmt = uPack.mipAndFormat.z;
+
+    if (fmt == 1u) {
+        if (!inBounds) return;
+        // FP16 NHWC: 32 channels = 16 uints (2 halfs per uint) per pixel -> zero-copy Android AHB NPU!
+        uint baseU = pIdx * 16u;
+        for (uint g = 0u; g < 8u; ++g) {
+            uTensorOut[baseU + g * 2u]      = packHalf2x16(f[g].xy);
+            uTensorOut[baseU + g * 2u + 1u] = packHalf2x16(f[g].zw);
+        }
+    } else if (fmt == 2u) {
+        // FP16 NCHW (packed 2 adjacent X pixels per uint via 1 KB workgroup shared memory; uniform control flow!)
+        uint halfHw = hw >> 1u;
+        uint pairIdx = pIdx >> 1u;
+        uint lx = gl_LocalInvocationID.x;
+        uint ly = gl_LocalInvocationID.y;
+        bool writePair = inBounds && ((lx & 1u) == 0u) && ((lp.x + 1u) < tw);
+        for (uint g = 0u; g < 8u; ++g) {
+            sGroup[ly][lx] = f[g];
+            memoryBarrierShared();
+            barrier();
+            if (writePair) {
+                vec4 a = sGroup[ly][lx];
+                vec4 b = sGroup[ly][lx + 1u];
+                uint c0 = g * 4u;
+                uTensorOut[(c0 + 0u) * halfHw + pairIdx] = packHalf2x16(vec2(a.x, b.x));
+                uTensorOut[(c0 + 1u) * halfHw + pairIdx] = packHalf2x16(vec2(a.y, b.y));
+                uTensorOut[(c0 + 2u) * halfHw + pairIdx] = packHalf2x16(vec2(a.z, b.z));
+                uTensorOut[(c0 + 3u) * halfHw + pairIdx] = packHalf2x16(vec2(a.w, b.w));
+            }
+            barrier();
+        }
+    } else {
+        if (!inBounds) return;
+        // FP32 NCHW [1, 32, H, W] (DirectML / ONNX CPU / QNN / CoreML)
+        for (uint g = 0u; g < 8u; ++g) {
+            uint c0 = g * 4u;
+            uTensorOut[(c0 + 0u) * hw + pIdx] = floatBitsToUint(f[g].x);
+            uTensorOut[(c0 + 1u) * hw + pIdx] = floatBitsToUint(f[g].y);
+            uTensorOut[(c0 + 2u) * hw + pIdx] = floatBitsToUint(f[g].z);
+            uTensorOut[(c0 + 3u) * hw + pIdx] = floatBitsToUint(f[g].w);
+        }
+    }
+}

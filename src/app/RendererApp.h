@@ -127,6 +127,9 @@ private:
     NeuralMode mLastNeuralMode = NeuralMode::Off;
     GiMode mLastGiMode = GiMode::NeuralGi;
     TextureCompressionMode mLastTexCompressionMode = TextureCompressionMode::Uncompressed;
+    int mLastNtcBackendPref = 0;
+    int mLastNtcTargetMip = 0;
+    bool mLastUseFp16Hint = true;
     bool mLastGtaoEnabled = true;
     bool mLastShadowsEnabled = true;
     bool mLastTaaEnabled = false;

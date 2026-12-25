@@ -4,6 +4,7 @@
 
 #include <android_native_app_glue.h>
 #include <android/input.h>
+#include <jni.h>
 
 #if defined(MNR_ENABLE_IMGUI)
 #include <imgui_impl_android.h>
@@ -12,7 +13,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
+#include <string>
 
 namespace {
 
@@ -105,6 +109,151 @@ int32_t HandleInputEvent(android_app* androidApp, AInputEvent* event) {
     return 1;
 }
 
+struct AndroidLaunchOverrides {
+    bool hasCustomCam = false;
+    glm::vec3 camTarget{0.0f};
+    float camDist = 6.0f;
+    float camYaw = 0.0f;
+    float camPitch = 0.0f;
+};
+
+void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, AndroidLaunchOverrides& outCam) {
+    if (!androidApp || !androidApp->activity || !androidApp->activity->vm || !androidApp->activity->clazz) return;
+    JavaVM* vm = androidApp->activity->vm;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jint envRc = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (envRc == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+        attached = true;
+    } else if (envRc != JNI_OK || !env) {
+        return;
+    }
+
+    auto clearJniExc = [&]() {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    };
+
+    auto readExtra = [&](jobject intent, jmethodID midGetStr, const char* key) -> std::string {
+        jstring jKey = env->NewStringUTF(key);
+        if (!jKey) {
+            clearJniExc();
+            return {};
+        }
+        auto jVal = static_cast<jstring>(env->CallObjectMethod(intent, midGetStr, jKey));
+        env->DeleteLocalRef(jKey);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            if (jVal) env->DeleteLocalRef(jVal);
+            return {};
+        }
+        if (!jVal) return {};
+        const char* chars = env->GetStringUTFChars(jVal, nullptr);
+        if (!chars) {
+            clearJniExc();
+            env->DeleteLocalRef(jVal);
+            return {};
+        }
+        std::string res(chars);
+        env->ReleaseStringUTFChars(jVal, chars);
+        env->DeleteLocalRef(jVal);
+        return res;
+    };
+
+    jclass actCls = env->GetObjectClass(androidApp->activity->clazz);
+    jmethodID midGetIntent = actCls ? env->GetMethodID(actCls, "getIntent", "()Landroid/content/Intent;") : nullptr;
+    if (!midGetIntent) clearJniExc();
+    jobject intent = midGetIntent ? env->CallObjectMethod(androidApp->activity->clazz, midGetIntent) : nullptr;
+    if (env->ExceptionCheck()) { env->ExceptionClear(); intent = nullptr; }
+
+    if (intent) {
+        jclass intCls = env->GetObjectClass(intent);
+        jmethodID midGetStr = intCls ? env->GetMethodID(intCls, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;") : nullptr;
+        if (!midGetStr) clearJniExc();
+        if (midGetStr) {
+            auto& s = cfg.initialSettings;
+            const std::string scene = readExtra(intent, midGetStr, "scene");
+            if (scene == "nss") s.scenePreset = mnr::ScenePreset::SubPixelStress_NSS;
+            else if (scene == "cornell") s.scenePreset = mnr::ScenePreset::CornellBox_GI;
+            else if (scene == "sponza") s.scenePreset = mnr::ScenePreset::SponzaAtrium_MultiLight;
+            else if (scene == "materials") s.scenePreset = mnr::ScenePreset::MaterialGallery_NTC;
+            else if (scene == "texlab") s.scenePreset = mnr::ScenePreset::TextureCompressionLab;
+
+            const std::string texMode = readExtra(intent, midGetStr, "tex_mode");
+            if (texMode == "raw" || texMode == "uncompressed") s.texCompressionMode = mnr::TextureCompressionMode::Uncompressed;
+            else if (texMode == "astc4x4") s.texCompressionMode = mnr::TextureCompressionMode::Astc4x4;
+            else if (texMode == "astc6x6") s.texCompressionMode = mnr::TextureCompressionMode::Astc6x6;
+            else if (texMode == "astc8x8") s.texCompressionMode = mnr::TextureCompressionMode::Astc8x8;
+            else if (texMode == "ntc" || texMode == "ntc_streaming") s.texCompressionMode = mnr::TextureCompressionMode::NtcStreaming;
+
+            const std::string ntcBe = readExtra(intent, midGetStr, "ntc_backend");
+            if (ntcBe == "auto") s.ntcBackendPref = 0;
+            else if (ntcBe == "gpu" || ntcBe == "fp16") s.ntcBackendPref = 1;
+            else if (ntcBe == "npu" || ntcBe == "nnapi") s.ntcBackendPref = 2;
+            else if (ntcBe == "gpu32" || ntcBe == "fp32") s.ntcBackendPref = 3;
+
+            const std::string ntcMip = readExtra(intent, midGetStr, "ntc_mip");
+            if (!ntcMip.empty()) {
+                char* endPtr = nullptr;
+                long parsed = std::strtol(ntcMip.c_str(), &endPtr, 10);
+                if (endPtr != ntcMip.c_str()) {
+                    s.ntcTargetMip = static_cast<int>(std::clamp<long>(parsed, 0L, 2L));
+                }
+            }
+
+            const std::string scale = readExtra(intent, midGetStr, "scale");
+            if (!scale.empty()) {
+                char* endPtr = nullptr;
+                float parsed = std::strtof(scale.c_str(), &endPtr);
+                if (endPtr != scale.c_str() && std::isfinite(parsed)) {
+                    s.renderScale = std::clamp(parsed, 0.25f, 1.0f);
+                }
+            }
+
+            const std::string split = readExtra(intent, midGetStr, "split");
+            if (split == "1" || split == "true") {
+                s.texSplitCompare = true;
+                s.debugView = mnr::DebugViewMode::SplitCompare;
+            }
+            const std::string view = readExtra(intent, midGetStr, "view");
+            if (view == "final") s.debugView = mnr::DebugViewMode::FinalComposite;
+            else if (view == "split") s.debugView = mnr::DebugViewMode::SplitCompare;
+            else if (view == "texerr") s.debugView = mnr::DebugViewMode::CompressionError;
+
+            const std::string loupe = readExtra(intent, midGetStr, "loupe");
+            if (loupe == "1" || loupe == "true") s.enableLoupe = true;
+
+            const std::string showUi = readExtra(intent, midGetStr, "show_ui");
+            if (showUi == "0" || showUi == "false") s.showImGui = false;
+
+            const std::string camStr = readExtra(intent, midGetStr, "cam");
+            if (!camStr.empty()) {
+                float v[6]{};
+                if (std::sscanf(camStr.c_str(), "%f,%f,%f,%f,%f,%f",
+                                &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6 &&
+                    std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) &&
+                    std::isfinite(v[3]) && std::isfinite(v[4]) && std::isfinite(v[5]) &&
+                    v[3] > 0.05f) {
+                    outCam.hasCustomCam = true;
+                    outCam.camTarget = {v[0], v[1], v[2]};
+                    outCam.camDist = v[3];
+                    outCam.camYaw = v[4];
+                    outCam.camPitch = v[5];
+                }
+            }
+            if (!scene.empty() || !texMode.empty() || !ntcBe.empty() || !ntcMip.empty()) {
+                MNR_LOG_INFO("Android Intent overrides: scene='%s' tex_mode='%s' ntc_backend='%s' ntc_mip='%s' scale='%s' split='%s' loupe='%s'",
+                             scene.c_str(), texMode.c_str(), ntcBe.c_str(), ntcMip.c_str(),
+                             scale.c_str(), split.c_str(), loupe.c_str());
+            }
+        }
+        if (intCls) env->DeleteLocalRef(intCls);
+        env->DeleteLocalRef(intent);
+    }
+    if (actCls) env->DeleteLocalRef(actCls);
+    if (attached) vm->DetachCurrentThread();
+}
+
 void InitWindowIfReady(android_app* androidApp, AndroidAppState* state) {
     if (!androidApp->window) return;
     if (state->app) {
@@ -136,6 +285,10 @@ void InitWindowIfReady(android_app* androidApp, AndroidAppState* state) {
     cfg.height = state->winHeight;
     cfg.isMobileUi = true;
     cfg.nativeWindowHandle = androidApp->window;
+    // Apply Mobile High preset first so optional ADB Intent extras cleanly override individual fields
+    mnr::ApplyMobileQualityPreset(cfg.initialSettings, mnr::MobileQualityPreset::High);
+    AndroidLaunchOverrides launchCam{};
+    ApplyIntentLaunchOverrides(androidApp, cfg, launchCam);
     cfg.extraInstanceExtensions = {
         VK_KHR_SURFACE_EXTENSION_NAME,
         VK_KHR_ANDROID_SURFACE_EXTENSION_NAME
@@ -150,6 +303,10 @@ void InitWindowIfReady(android_app* androidApp, AndroidAppState* state) {
         return surf;
     };
     state->initialized = state->app->Initialize(cfg);
+    if (state->initialized && launchCam.hasCustomCam) {
+        state->app->GetCamera().SetTarget(launchCam.camTarget, launchCam.camDist,
+                                          launchCam.camYaw, launchCam.camPitch);
+    }
 }
 
 void HandleAppCmd(android_app* androidApp, int32_t cmd) {

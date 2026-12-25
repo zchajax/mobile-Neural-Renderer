@@ -34,6 +34,17 @@
       "total_bytes": 201326592,
       "total_mb": 192.0,
       "avg_bpp_with_mips": 128.0
+    },
+    "ntc": {
+      "total_bytes": 7516816,
+      "total_mb": 7.17,
+      "shared_decoder_bytes": 44176,
+      "avg_bpp_with_mips": 4.78,
+      "avg_albedo_psnr_db": 37.73,
+      "avg_normal_psnr_db": 35.91,
+      "avg_normal_ang_err_deg": 2.87,
+      "avg_orm_psnr_db": 33.25,
+      "avg_mip1_albedo_psnr_db": 42.01
     }
   },
   "materials": [
@@ -68,6 +79,16 @@
           "normal_psnr_db": 46.91,
           "normal_ang_err_deg": 0.489,
           "orm_psnr_db": 31.26
+        },
+        "ntc": {
+          "albedo_psnr_db": 41.28,
+          "normal_psnr_db": 40.35,
+          "normal_ang_err_deg": 0.993,
+          "orm_psnr_db": 31.69,
+          "mip1_albedo_psnr_db": 44.41,
+          "mip1_normal_ang_err_deg": 0.742,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -102,6 +123,16 @@
           "normal_psnr_db": 36.46,
           "normal_ang_err_deg": 2.463,
           "orm_psnr_db": 44.61
+        },
+        "ntc": {
+          "albedo_psnr_db": 39.21,
+          "normal_psnr_db": 35.89,
+          "normal_ang_err_deg": 2.694,
+          "orm_psnr_db": 36.06,
+          "mip1_albedo_psnr_db": 41.76,
+          "mip1_normal_ang_err_deg": 1.389,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -136,6 +167,16 @@
           "normal_psnr_db": 40.07,
           "normal_ang_err_deg": 1.629,
           "orm_psnr_db": 38.42
+        },
+        "ntc": {
+          "albedo_psnr_db": 37.89,
+          "normal_psnr_db": 39.67,
+          "normal_ang_err_deg": 1.758,
+          "orm_psnr_db": 33.9,
+          "mip1_albedo_psnr_db": 40.77,
+          "mip1_normal_ang_err_deg": 1.25,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -170,6 +211,16 @@
           "normal_psnr_db": 35.08,
           "normal_ang_err_deg": 2.964,
           "orm_psnr_db": 41.51
+        },
+        "ntc": {
+          "albedo_psnr_db": 37.46,
+          "normal_psnr_db": 32.39,
+          "normal_ang_err_deg": 4.045,
+          "orm_psnr_db": 38.95,
+          "mip1_albedo_psnr_db": 46.86,
+          "mip1_normal_ang_err_deg": 0.876,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -204,6 +255,16 @@
           "normal_psnr_db": 39.08,
           "normal_ang_err_deg": 1.51,
           "orm_psnr_db": 38.04
+        },
+        "ntc": {
+          "albedo_psnr_db": 42.4,
+          "normal_psnr_db": 41.86,
+          "normal_ang_err_deg": 1.232,
+          "orm_psnr_db": 39.99,
+          "mip1_albedo_psnr_db": 43.26,
+          "mip1_normal_ang_err_deg": 0.9,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -238,6 +299,16 @@
           "normal_psnr_db": 45.44,
           "normal_ang_err_deg": 0.901,
           "orm_psnr_db": 38.88
+        },
+        "ntc": {
+          "albedo_psnr_db": 43.78,
+          "normal_psnr_db": 43.61,
+          "normal_ang_err_deg": 1.12,
+          "orm_psnr_db": 32.68,
+          "mip1_albedo_psnr_db": 46.78,
+          "mip1_normal_ang_err_deg": 0.696,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -272,6 +343,16 @@
           "normal_psnr_db": 34.14,
           "normal_ang_err_deg": 3.086,
           "orm_psnr_db": 37.69
+        },
+        "ntc": {
+          "albedo_psnr_db": 37.7,
+          "normal_psnr_db": 33.68,
+          "normal_ang_err_deg": 3.41,
+          "orm_psnr_db": 35.74,
+          "mip1_albedo_psnr_db": 41.02,
+          "mip1_normal_ang_err_deg": 1.889,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -306,6 +387,16 @@
           "normal_psnr_db": 30.12,
           "normal_ang_err_deg": 4.815,
           "orm_psnr_db": 38.05
+        },
+        "ntc": {
+          "albedo_psnr_db": 32.46,
+          "normal_psnr_db": 30.85,
+          "normal_ang_err_deg": 4.586,
+          "orm_psnr_db": 33.44,
+          "mip1_albedo_psnr_db": 36.94,
+          "mip1_normal_ang_err_deg": 2.458,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -340,6 +431,16 @@
           "normal_psnr_db": 33.31,
           "normal_ang_err_deg": 2.997,
           "orm_psnr_db": 34.79
+        },
+        "ntc": {
+          "albedo_psnr_db": 34.82,
+          "normal_psnr_db": 33.41,
+          "normal_ang_err_deg": 3.187,
+          "orm_psnr_db": 33.29,
+          "mip1_albedo_psnr_db": 38.54,
+          "mip1_normal_ang_err_deg": 1.59,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -374,6 +475,16 @@
           "normal_psnr_db": 32.59,
           "normal_ang_err_deg": 4.006,
           "orm_psnr_db": 30.02
+        },
+        "ntc": {
+          "albedo_psnr_db": 34.14,
+          "normal_psnr_db": 32.71,
+          "normal_ang_err_deg": 3.969,
+          "orm_psnr_db": 28.09,
+          "mip1_albedo_psnr_db": 42.02,
+          "mip1_normal_ang_err_deg": 2.026,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -408,6 +519,16 @@
           "normal_psnr_db": 30.46,
           "normal_ang_err_deg": 5.185,
           "orm_psnr_db": 25.29
+        },
+        "ntc": {
+          "albedo_psnr_db": 34.53,
+          "normal_psnr_db": 33.03,
+          "normal_ang_err_deg": 3.852,
+          "orm_psnr_db": 25.16,
+          "mip1_albedo_psnr_db": 39.72,
+          "mip1_normal_ang_err_deg": 2.473,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     },
@@ -442,6 +563,16 @@
           "normal_psnr_db": 32.51,
           "normal_ang_err_deg": 3.921,
           "orm_psnr_db": 29.18
+        },
+        "ntc": {
+          "albedo_psnr_db": 37.07,
+          "normal_psnr_db": 33.45,
+          "normal_ang_err_deg": 3.592,
+          "orm_psnr_db": 29.99,
+          "mip1_albedo_psnr_db": 42.03,
+          "mip1_normal_ang_err_deg": 2.393,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75
         }
       }
     }
