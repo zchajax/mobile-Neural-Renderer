@@ -1,0 +1,91 @@
+#version 450
+
+// Step 3.0 of NeuralGiPass (Coarse-Grid NCHW SSBO -> L2-Resident 2D Hardware-Tiled RGBA16F Textures):
+// Dispatched ONLY at coarse gridExtent (e.g. 224x104 = 23K threads -> < 0.08 ms on mobile GPU!).
+// Converts linear channel-planar NCHW tensors into 3 compact 2D RGBA16F textures (~540 KB total,
+// 100% resident in mobile GPU L2 cache with hardware 2D Morton swizzling!) and precomputes
+// normalized tap normals, NaN-clamped irradiance, and TOD consistency ONCE per coarse grid texel.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform GiParamsUBO {
+    mat4 invViewProj;
+    mat4 reprojViewProj;
+    vec4 sceneCenter;         // xyz = AABB center, w = giIntensity
+    vec4 sceneInvHalfExtent;  // xyz = 1 / AABB halfExtent, w = isAsyncMode
+    vec4 gridAndRenderSize;   // xy = giGridSize, zw = renderExtent
+    vec4 todSunDirSkyR;       // xyz = sunDir, w = skyRadiance.r
+    vec4 todSunRadSkyB;       // xyz = sunRadiance / 3.5, w = skyRadiance.b
+    vec4 uv2Params;           // x = hasUv2Lightmap (1.0/0.0), y = lmRes, zw = unused
+    vec4 lmScale[3];
+    vec4 lmBias[3];
+    vec4 resolveSizeAndInv;   // xy = resolveExtent, zw = 1 / resolveExtent
+} uGi;
+
+layout(std430, set = 0, binding = 1) readonly buffer InputTensorSSBO {
+    float uInTensor[]; // NCHW [1, 32, giH, giW]
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer OutputTensorSSBO {
+    float uOutTensor[]; // NCHW [1, 3, giH, giW]
+};
+
+layout(rgba16f, set = 0, binding = 3) uniform writeonly image2D uGridRgb;  // rgb = clamped GI, a = todTrust
+layout(rgba16f, set = 0, binding = 4) uniform writeonly image2D uGridPos;  // xyz = pTap [-1,1], w = validFlag
+layout(rgba16f, set = 0, binding = 5) uniform writeonly image2D uGridNorm; // xyz = unit normal, w = 0
+
+void main() {
+    ivec2 gp = ivec2(gl_GlobalInvocationID.xy);
+    int giW = int(uGi.gridAndRenderSize.x + 0.5);
+    int giH = int(uGi.gridAndRenderSize.y + 0.5);
+    if (gp.x >= giW || gp.y >= giH) return;
+
+    int stride = giW * giH;
+    int idx = gp.y * giW + gp.x;
+
+    vec3 nRaw = vec3(
+        uInTensor[3 * stride + idx],
+        uInTensor[4 * stride + idx],
+        uInTensor[5 * stride + idx]
+    );
+    float nLen = length(nRaw);
+    if (nLen < 0.1 || any(isnan(nRaw)) || any(isinf(nRaw))) {
+        imageStore(uGridRgb, gp, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(uGridPos, gp, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(uGridNorm, gp, vec4(0.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 pTap = vec3(
+        uInTensor[0 * stride + idx],
+        uInTensor[1 * stride + idx],
+        uInTensor[2 * stride + idx]
+    );
+    if (any(isnan(pTap)) || any(isinf(pTap))) pTap = vec3(0.0);
+
+    vec3 tapSunDir = vec3(
+        uInTensor[24 * stride + idx],
+        uInTensor[25 * stride + idx],
+        uInTensor[26 * stride + idx]
+    );
+    vec3 tapSunRad = vec3(
+        uInTensor[27 * stride + idx],
+        uInTensor[28 * stride + idx],
+        uInTensor[29 * stride + idx]
+    );
+    float todDiff = length(uGi.todSunRadSkyB.xyz - tapSunRad) +
+                    length(uGi.todSunDirSkyR.xyz - tapSunDir) * 0.5;
+    float todTrust = (isnan(todDiff) || isinf(todDiff)) ? 0.0 : (1.0 - smoothstep(0.04, 0.12, todDiff));
+
+    vec3 rgb = vec3(
+        uOutTensor[0 * stride + idx],
+        uOutTensor[1 * stride + idx],
+        uOutTensor[2 * stride + idx]
+    );
+    if (any(isnan(rgb)) || any(isinf(rgb))) rgb = vec3(0.0);
+    rgb = clamp(rgb, vec3(0.0), vec3(32.0));
+
+    imageStore(uGridRgb, gp, vec4(rgb, todTrust));
+    imageStore(uGridPos, gp, vec4(pTap, 1.0));
+    imageStore(uGridNorm, gp, vec4(nRaw / nLen, 0.0));
+}

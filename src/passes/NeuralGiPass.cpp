@@ -43,6 +43,23 @@ VkExtent2D NeuralGiPass::ComputeGridExtent(const RenderTargets& targets) const {
     return {w, h};
 }
 
+VkExtent2D NeuralGiPass::ComputeResolveExtent(VkExtent2D renderExtent) const {
+    const uint32_t rw = std::max(1u, renderExtent.width);
+    const uint32_t rh = std::max(1u, renderExtent.height);
+    // Cap GI Bilateral Resolve + 4x4 Coplanar Infill to ~540p (<= 960x540) so diffuse GI resolve cost
+    // stays CONSTANT regardless of Render Scale (0.50x / 0.67x / 1.00x / 4K), matching UE5 Lumen / Lightmass!
+    static constexpr uint32_t kMaxResolveW = 960u;
+    static constexpr uint32_t kMaxResolveH = 540u;
+    if (rw <= kMaxResolveW && rh <= kMaxResolveH) {
+        return {rw, rh};
+    }
+    const double s = std::min(static_cast<double>(kMaxResolveW) / static_cast<double>(rw),
+                              static_cast<double>(kMaxResolveH) / static_cast<double>(rh));
+    uint32_t w = std::min(rw, std::max(64u, static_cast<uint32_t>(std::round(rw * s))));
+    uint32_t h = std::min(rh, std::max(36u, static_cast<uint32_t>(std::round(rh * s))));
+    return {w, h};
+}
+
 void NeuralGiPass::GetSceneBounds(ScenePreset preset, glm::vec3& outCenter, glm::vec3& outHalfExtent) const {
     if (preset == ScenePreset::SponzaAtrium_MultiLight) {
         outCenter = {0.0f, 4.0f, 0.0f};
@@ -88,11 +105,49 @@ NeuralExecMode NeuralGiPass::GetRequestedExecMode(const FrameContext& fc) const 
     return fc.settings->giAsyncPipelined ? NeuralExecMode::AsyncPipelined : NeuralExecMode::SyncZeroFrame;
 }
 
-void NeuralGiPass::RecreateInfillQueueBuffer(VulkanContext& ctx, VkExtent2D renderExtent) {
-    const VkDeviceSize maxPixels = static_cast<VkDeviceSize>(std::max(1u, renderExtent.width)) *
-                                   static_cast<VkDeviceSize>(std::max(1u, renderExtent.height));
-    // 16-byte VkDispatchIndirectCommand + itemCount header, followed by uvec2 (repPx, 4x4 coplanar bitmask) items
-    const VkDeviceSize totalBytes = 16 + maxPixels * sizeof(uint32_t) * 2;
+void NeuralGiPass::RecreateGridTextures(VulkanContext& ctx, VkExtent2D gridExtent) {
+    const uint32_t gw = std::max(1u, gridExtent.width);
+    const uint32_t gh = std::max(1u, gridExtent.height);
+    if (mGridTexRgb.IsValid() && mGridTexRgb.extent.width == gw && mGridTexRgb.extent.height == gh) {
+        return;
+    }
+    rhi::DestroyImage(ctx, mGridTexRgb);
+    rhi::DestroyImage(ctx, mGridTexPos);
+    rhi::DestroyImage(ctx, mGridTexNorm);
+
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    mGridTexRgb = rhi::CreateImage2D(ctx, gw, gh, VK_FORMAT_R16G16B16A16_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, "GiGridRgbTod");
+    mGridTexPos = rhi::CreateImage2D(ctx, gw, gh, VK_FORMAT_R16G16B16A16_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, "GiGridPos");
+    mGridTexNorm = rhi::CreateImage2D(ctx, gw, gh, VK_FORMAT_R16G16B16A16_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, "GiGridNorm");
+}
+
+void NeuralGiPass::RecreateResolveTargets(VulkanContext& ctx, VkExtent2D renderExtent) {
+    const VkExtent2D nextRes = ComputeResolveExtent(renderExtent);
+    if (mResolveGi.IsValid() &&
+        mResolveExtent.width == nextRes.width &&
+        mResolveExtent.height == nextRes.height) {
+        return;
+    }
+    mResolveExtent = nextRes;
+    rhi::DestroyImage(ctx, mResolveGi);
+    rhi::DestroyImage(ctx, mResolveNorm);
+
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    mResolveGi = rhi::CreateImage2D(ctx, nextRes.width, nextRes.height, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                    usage, VK_IMAGE_ASPECT_COLOR_BIT, "GiResolveIrradianceDepth");
+    mResolveNorm = rhi::CreateImage2D(ctx, nextRes.width, nextRes.height, VK_FORMAT_R8G8B8A8_UNORM,
+                                      usage, VK_IMAGE_ASPECT_COLOR_BIT, "GiResolveNormal");
+}
+
+void NeuralGiPass::RecreateInfillQueueBuffer(VulkanContext& ctx, VkExtent2D resolveExtent) {
+    const VkDeviceSize maxItems = static_cast<VkDeviceSize>(std::max(1u, resolveExtent.width)) *
+                                  static_cast<VkDeviceSize>(std::max(1u, resolveExtent.height));
+    if (mInfillQueueBufs[0].IsValid() && mInfillQueueMaxItems == maxItems) {
+        return;
+    }
+    mInfillQueueMaxItems = maxItems;
+    // 16-byte VkDispatchIndirectCommand + itemCount header, followed by uvec2 (repRpx, 4x4 coplanar bitmask) items
+    const VkDeviceSize totalBytes = 16 + maxItems * sizeof(uint32_t) * 2;
     for (uint32_t s = 0; s < kSlotCount; ++s) {
         rhi::DestroyBuffer(ctx, mInfillQueueBufs[s]);
         mInfillQueueBufs[s] = rhi::CreateBuffer(
@@ -220,10 +275,10 @@ void NeuralGiPass::UpdateLightmapDescriptors(VulkanContext& ctx) {
         w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[0], nullptr, nullptr};
         w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[1], nullptr, nullptr};
         w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 10, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[2], nullptr, nullptr};
-        // Infill: Lm0(12), Lm1(13), Lm2(14)
-        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 12, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[0], nullptr, nullptr};
-        w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 13, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[1], nullptr, nullptr};
-        w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 14, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[2], nullptr, nullptr};
+        // Infill: Lm0(7), Lm1(8), Lm2(9)
+        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[0], nullptr, nullptr};
+        w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[1], nullptr, nullptr};
+        w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfos[2], nullptr, nullptr};
         vkUpdateDescriptorSets(dev, 6, w, 0, nullptr);
     }
 }
@@ -232,7 +287,7 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
     VkDevice dev = ctx.GetDevice();
     mLinearSampler = targets.linearSampler;
 
-    // 1. Pack layout (11 bindings: 1 UBO, 9 Samplers, 1 SSBO):
+    // 1. Pack layout (1 UBO, 9 Samplers, 1 SSBO):
     //    UBO(0), Depth(1), NormalRough(2), InTensorSSBO(3), TriXY(4), TriXZ(5), TriYZ(6),
     //    MotionUv2(7), Lm0(8), Lm1(9), Lm2(10)
     {
@@ -252,7 +307,8 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
         MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mPackDescLayout));
     }
 
-    // 2. Fallback MLP layout: UBO(0), InTensorSSBO(1), WeightsFp32SSBO(2), OutTensorSSBO(3), WeightsFp16SSBO(4)
+    // 2. Fallback MLP layout (1 UBO, 4 SSBOs):
+    //    UBO(0), InTensorSSBO(1), WeightsFp32SSBO(2), OutTensorSSBO(3), WeightsFp16SSBO(4)
     {
         VkDescriptorSetLayoutBinding b[5]{};
         b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -264,31 +320,43 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
         MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mFallbackDescLayout));
     }
 
-    // 3. Lean Apply Bilateral layout (ZERO MLP / Tri-Plane bindings -> low VGPR high occupancy!):
-    //    UBO(0), Depth(1), NormalRough(2), Albedo(3), OutTensorSSBO(4),
-    //    SceneColorRW(5), IndirectGiW(6), InTensorSSBO(7), InfillQueueSSBO(8), AoBuffer(9)
+    // 3.0 GridToTex layout (1 UBO, 2 SSBOs, 3 Storage Images -> Vulkan 1.1 compliant!):
+    //     UBO(0), InTensorSSBO(1), OutTensorSSBO(2), GridRgb(3), GridPos(4), GridNorm(5)
     {
-        VkDescriptorSetLayoutBinding b[10]{};
+        VkDescriptorSetLayoutBinding b[6]{};
+        b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[4] = {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[5] = {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 6, b};
+        MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mGridToTexDescLayout));
+    }
+
+    // 3.1 Capped-Resolution Bilateral Resolve layout (1 UBO, 5 Samplers, 1 SSBO, 2 Storage Images):
+    //     UBO(0), Depth(1), NormalRough(2), GridRgb(3), GridPos(4), GridNorm(5),
+    //     ResolveGiW(6), ResolveNormW(7), InfillQueueSSBO(8)
+    {
+        VkDescriptorSetLayoutBinding b[9]{};
         b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[4] = {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[5] = {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[4] = {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[5] = {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[6] = {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[7] = {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[7] = {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[8] = {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[9] = {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 10, b};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 9, b};
         MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mApplyDescLayout));
     }
 
-    // 4. Sparse Indirect Infill MLP layout (3 SSBOs, 11 Samplers, 2 Storage Images -> Vulkan 1.1 compliant!):
-    //    UBO(0), Depth(1), NormalRough(2), Albedo(3), TriXY(4), TriXZ(5), TriYZ(6),
-    //    WeightsFp32SSBO(7), InfillQueueSSBO(8), SceneColorRW(9), IndirectGiRW(10),
-    //    MotionUv2(11), Lm0(12), Lm1(13), Lm2(14), AoBuffer(15), WeightsFp16SSBO(16)
+    // 3.2 Sparse Indirect Infill MLP layout (1 UBO, 9 Samplers, 3 SSBOs, 1 Storage Image -> Vulkan 1.1 compliant!):
+    //     UBO(0), Depth(1), NormalRough(2), MotionUv2(3), TriXY(4), TriXZ(5), TriYZ(6),
+    //     Lm0(7), Lm1(8), Lm2(9), WeightsFp32(10), WeightsFp16(11), InfillQueue(12), ResolveGiRW(13)
     {
-        VkDescriptorSetLayoutBinding b[17]{};
+        VkDescriptorSetLayoutBinding b[14]{};
         b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -296,30 +364,45 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
         b[4] = {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[5] = {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[6] = {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[7] = {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[8] = {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[9] = {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[10] = {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[11] = {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[12] = {12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[13] = {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[14] = {14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[15] = {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[16] = {16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 17, b};
+        b[7] = {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[8] = {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[9] = {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[10] = {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[11] = {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[12] = {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[13] = {13, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 14, b};
         MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mInfillDescLayout));
     }
 
-    // Shared descriptor pool for 3 slots x 4 stages (24 sampled images/slot, 11 SSBOs/slot)
+    // 3.3 Ultra-Light Full-Res Upsample Apply layout (1 UBO, 6 Samplers, 0 SSBOs, 2 Storage Images):
+    //     UBO(0), Depth(1), NormalRough(2), Albedo(3), AoBuffer(4), ResolveGi(5), ResolveNorm(6),
+    //     SceneColorRW(7), IndirectGiW(8)
+    {
+        VkDescriptorSetLayoutBinding b[9]{};
+        b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[4] = {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[5] = {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[6] = {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[7] = {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[8] = {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 9, b};
+        MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mUpsampleDescLayout));
+    }
+
+    // Shared descriptor pool for 3 slots x 6 stages (29 samplers/slot, 11 SSBOs/slot, 8 storage images/slot)
     VkDescriptorPoolSize poolSizes[4] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSlotCount * 4},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSlotCount * 28},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSlotCount * 6},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSlotCount * 32},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSlotCount * 12},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSlotCount * 4}
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSlotCount * 8}
     };
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = kSlotCount * 4;
+    dpci.maxSets = kSlotCount * 6;
     dpci.poolSizeCount = 4;
     dpci.pPoolSizes = poolSizes;
     MNR_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &mDescPool));
@@ -332,8 +415,10 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
     };
     allocSlots(mPackDescLayout, mPackSets);
     allocSlots(mFallbackDescLayout, mFallbackSets);
+    allocSlots(mGridToTexDescLayout, mGridToTexSets);
     allocSlots(mApplyDescLayout, mApplySets);
     allocSlots(mInfillDescLayout, mInfillSets);
+    allocSlots(mUpsampleDescLayout, mUpsampleSets);
 
     for (uint32_t s = 0; s < kSlotCount; ++s) {
         mParamsUbos[s] = rhi::CreateBuffer(ctx, sizeof(GiParamsUbo),
@@ -349,7 +434,10 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
     mFallbackWeightsFp16Buf = rhi::CreateBuffer(ctx, kWeightVec4Count * 2u * sizeof(uint32_t),
                                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                 VMA_MEMORY_USAGE_CPU_TO_GPU, true, "GiFallbackWeightsFp16");
-    RecreateInfillQueueBuffer(ctx, targets.renderExtent);
+
+    RecreateGridTextures(ctx, mGridExtent);
+    RecreateResolveTargets(ctx, targets.renderExtent);
+    RecreateInfillQueueBuffer(ctx, mResolveExtent);
 
     const char* planeNames[3] = {"GiTriPlane_XY", "GiTriPlane_XZ", "GiTriPlane_YZ"};
     std::vector<float> zeroPlane(kSinglePlaneFloats, 0.0f);
@@ -366,13 +454,17 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
     // Pipelines (0 push constants -> 100% mobile Vulkan 1.1 compliant)
     mPackPipeLayout = rhi::CreatePipelineLayout(ctx, {mPackDescLayout}, {});
     mFallbackPipeLayout = rhi::CreatePipelineLayout(ctx, {mFallbackDescLayout}, {});
+    mGridToTexPipeLayout = rhi::CreatePipelineLayout(ctx, {mGridToTexDescLayout}, {});
     mApplyPipeLayout = rhi::CreatePipelineLayout(ctx, {mApplyDescLayout}, {});
     mInfillPipeLayout = rhi::CreatePipelineLayout(ctx, {mInfillDescLayout}, {});
+    mUpsamplePipeLayout = rhi::CreatePipelineLayout(ctx, {mUpsampleDescLayout}, {});
 
     mPackPipeline = rhi::CreateComputePipeline(ctx, "shaders/gi_pack.comp.spv", mPackPipeLayout);
     mFallbackPipeline = rhi::CreateComputePipeline(ctx, "shaders/gi_fallback_mlp.comp.spv", mFallbackPipeLayout);
+    mGridToTexPipeline = rhi::CreateComputePipeline(ctx, "shaders/gi_grid_to_tex.comp.spv", mGridToTexPipeLayout);
     mApplyPipeline = rhi::CreateComputePipeline(ctx, "shaders/gi_apply_bilateral.comp.spv", mApplyPipeLayout);
     mInfillPipeline = rhi::CreateComputePipeline(ctx, "shaders/gi_infill_mlp.comp.spv", mInfillPipeLayout);
+    mUpsamplePipeline = rhi::CreateComputePipeline(ctx, "shaders/gi_upsample_apply.comp.spv", mUpsamplePipeLayout);
 
     if (ctx.GetCaps().supportsFloat16) {
         mFallbackPipelineFp16 = rhi::CreateComputePipeline(ctx, "shaders/gi_fallback_mlp_fp16.comp.spv", mFallbackPipeLayout);
@@ -384,7 +476,9 @@ void NeuralGiPass::OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& 
 }
 
 void NeuralGiPass::OnFeatureResize(VulkanContext& ctx, const RenderTargets& targets) {
-    RecreateInfillQueueBuffer(ctx, targets.renderExtent);
+    RecreateGridTextures(ctx, mGridExtent);
+    RecreateResolveTargets(ctx, targets.renderExtent);
+    RecreateInfillQueueBuffer(ctx, mResolveExtent);
     UpdateStaticDescriptors(ctx, targets);
 }
 
@@ -400,7 +494,7 @@ void NeuralGiPass::OnTensorSlotsAllocated(VulkanContext& ctx,
         VkDescriptorBufferInfo biW{mFallbackWeightsBuf.handle, 0, mFallbackWeightsBuf.size};
         VkDescriptorBufferInfo biW16{mFallbackWeightsFp16Buf.handle, 0, mFallbackWeightsFp16Buf.size};
 
-        VkWriteDescriptorSet writes[13]{};
+        VkWriteDescriptorSet writes[15]{};
         // Pack: UBO(0), In(3)
         writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &biPackUbo, nullptr};
         writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biIn, nullptr};
@@ -410,22 +504,27 @@ void NeuralGiPass::OnTensorSlotsAllocated(VulkanContext& ctx,
         writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mFallbackSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biW, nullptr};
         writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mFallbackSets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biOut, nullptr};
         writes[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mFallbackSets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biW16, nullptr};
-        // Apply: ApplyUBO(0), Out(4), In(7)
-        writes[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &biApplyUbo, nullptr};
-        writes[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biOut, nullptr};
-        writes[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biIn, nullptr};
-        // Infill: ApplyUBO(0), WeightsFp32(7), WeightsFp16(16)
-        writes[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &biApplyUbo, nullptr};
-        writes[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biW, nullptr};
-        writes[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 16, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biW16, nullptr};
+        // GridToTex: ApplyUBO(0), In(1), Out(2)
+        writes[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGridToTexSets[s], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &biApplyUbo, nullptr};
+        writes[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGridToTexSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biIn, nullptr};
+        writes[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGridToTexSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biOut, nullptr};
+        // ApplyResolve: ApplyUBO(0)
+        writes[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &biApplyUbo, nullptr};
+        // Infill: ApplyUBO(0), WeightsFp32(10), WeightsFp16(11)
+        writes[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &biApplyUbo, nullptr};
+        writes[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biW, nullptr};
+        writes[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biW16, nullptr};
+        // UpsampleApply: ApplyUBO(0)
+        writes[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUpsampleSets[s], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &biApplyUbo, nullptr};
 
-        vkUpdateDescriptorSets(dev, 13, writes, 0, nullptr);
+        vkUpdateDescriptorSets(dev, 15, writes, 0, nullptr);
     }
 }
 
 void NeuralGiPass::UpdateStaticDescriptors(VulkanContext& ctx, const RenderTargets& targets) {
     VkDevice dev = ctx.GetDevice();
     mLinearSampler = targets.linearSampler;
+
     VkDescriptorImageInfo depthInfo{targets.nearestSampler, targets.depth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo normInfo{targets.nearestSampler, targets.normalRoughness.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo albInfo{targets.nearestSampler, targets.albedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -436,41 +535,71 @@ void NeuralGiPass::UpdateStaticDescriptors(VulkanContext& ctx, const RenderTarge
         {targets.linearSampler, mTriPlanes[1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {targets.linearSampler, mTriPlanes[2].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
     };
+
+    VkDescriptorImageInfo gridRgbStorage{VK_NULL_HANDLE, mGridTexRgb.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo gridPosStorage{VK_NULL_HANDLE, mGridTexPos.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo gridNormStorage{VK_NULL_HANDLE, mGridTexNorm.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo gridRgbSampled{targets.nearestSampler, mGridTexRgb.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo gridPosSampled{targets.nearestSampler, mGridTexPos.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo gridNormSampled{targets.nearestSampler, mGridTexNorm.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+    VkDescriptorImageInfo resolveGiStorage{VK_NULL_HANDLE, mResolveGi.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo resolveNormStorage{VK_NULL_HANDLE, mResolveNorm.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo resolveGiSampled{targets.nearestSampler, mResolveGi.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo resolveNormSampled{targets.nearestSampler, mResolveNorm.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
     VkDescriptorImageInfo sceneColorImg{VK_NULL_HANDLE, targets.sceneColor.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo indirectGiImg{VK_NULL_HANDLE, targets.indirectGi.view, VK_IMAGE_LAYOUT_GENERAL};
 
     for (uint32_t s = 0; s < kSlotCount; ++s) {
         VkDescriptorBufferInfo biQueue{mInfillQueueBufs[s].handle, 0, mInfillQueueBufs[s].size};
-        VkWriteDescriptorSet w[24]{};
-        // Pack: Depth(1), NormalRough(2), TriXY(4), TriXZ(5), TriYZ(6), MotionUv2(7)
-        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
-        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
-        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[0], nullptr, nullptr};
-        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[1], nullptr, nullptr};
-        w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[2], nullptr, nullptr};
-        w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mvUv2Info, nullptr, nullptr};
-        // Apply: Depth(1), NormalRough(2), Albedo(3), SceneColor(5), IndirectGi(6), InfillQueue(8), AoBuffer(9)
-        w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
-        w[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
-        w[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &albInfo, nullptr, nullptr};
-        w[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneColorImg, nullptr, nullptr};
-        w[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &indirectGiImg, nullptr, nullptr};
-        w[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biQueue, nullptr};
-        w[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &aoInfo, nullptr, nullptr};
-        // Infill: Depth(1), NormalRough(2), Albedo(3), TriXY(4), TriXZ(5), TriYZ(6), InfillQueue(8), SceneColor(9), IndirectGi(10), MotionUv2(11), AoBuffer(15)
-        w[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
-        w[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
-        w[15] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &albInfo, nullptr, nullptr};
-        w[16] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[0], nullptr, nullptr};
-        w[17] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[1], nullptr, nullptr};
-        w[18] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[2], nullptr, nullptr};
-        w[19] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biQueue, nullptr};
-        w[20] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 9, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneColorImg, nullptr, nullptr};
-        w[21] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &indirectGiImg, nullptr, nullptr};
-        w[22] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 11, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mvUv2Info, nullptr, nullptr};
-        w[23] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 15, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &aoInfo, nullptr, nullptr};
+        VkWriteDescriptorSet w[33]{};
+        int n = 0;
 
-        vkUpdateDescriptorSets(dev, 24, w, 0, nullptr);
+        // 1. Pack: Depth(1), NormalRough(2), TriXY(4), TriXZ(5), TriYZ(6), MotionUv2(7)
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[0], nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[1], nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[2], nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mvUv2Info, nullptr, nullptr};
+
+        // 3.0 GridToTex: GridRgb(3), GridPos(4), GridNorm(5)
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGridToTexSets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &gridRgbStorage, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGridToTexSets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &gridPosStorage, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGridToTexSets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &gridNormStorage, nullptr, nullptr};
+
+        // 3.1 ApplyResolve: Depth(1), NormalRough(2), GridRgb(3), GridPos(4), GridNorm(5), ResolveGi(6), ResolveNorm(7), InfillQueue(8)
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gridRgbSampled, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gridPosSampled, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gridNormSampled, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &resolveGiStorage, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &resolveNormStorage, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mApplySets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biQueue, nullptr};
+
+        // 3.2 Infill: Depth(1), NormalRough(2), MotionUv2(3), TriXY(4), TriXZ(5), TriYZ(6), InfillQueue(12), ResolveGi(13)
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mvUv2Info, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[0], nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[1], nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &triInfos[2], nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biQueue, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mInfillSets[s], 13, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &resolveGiStorage, nullptr, nullptr};
+
+        // 3.3 UpsampleApply: Depth(1), NormalRough(2), Albedo(3), AoBuffer(4), ResolveGi(5), ResolveNorm(6), SceneColor(7), IndirectGi(8)
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUpsampleSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUpsampleSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUpsampleSets[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &albInfo, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUpsampleSets[s], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &aoInfo, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUpsampleSets[s], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &resolveGiSampled, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUpsampleSets[s], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &resolveNormSampled, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUpsampleSets[s], 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneColorImg, nullptr, nullptr};
+        w[n++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUpsampleSets[s], 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &indirectGiImg, nullptr, nullptr};
+
+        vkUpdateDescriptorSets(dev, static_cast<uint32_t>(n), w, 0, nullptr);
     }
     UpdateLightmapDescriptors(ctx);
 }
@@ -598,6 +727,9 @@ NeuralGiPass::GiParamsUbo NeuralGiPass::BuildGiParamsUbo(const FrameContext& fc,
         ubo.lmScale[p] = mLmScale[p];
         ubo.lmBias[p] = mLmBias[p];
     }
+    const float resW = static_cast<float>(std::max(1u, mResolveExtent.width));
+    const float resH = static_cast<float>(std::max(1u, mResolveExtent.height));
+    ubo.resolveSizeAndInv = glm::vec4(resW, resH, 1.0f / resW, 1.0f / resH);
     return ubo;
 }
 
@@ -629,6 +761,25 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
     const GiParamsUbo ubo = BuildGiParamsUbo(fc, gridExtent, tensorViewProj);
     rhi::UpdateBuffer(*fc.ctx, mApplyUbos[slotIdx], &ubo, sizeof(ubo));
 
+    // Stage 3.0: Pack coarse NCHW SSBOs -> 3 L2-resident 2D RGBA16F textures (~540 KB, < 0.08 ms)
+    rhi::TransitionImage(fc.cmd, mGridTexRgb, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    rhi::TransitionImage(fc.cmd, mGridTexPos, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    rhi::TransitionImage(fc.cmd, mGridTexNorm, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+
+    vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mGridToTexPipeline);
+    vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mGridToTexPipeLayout, 0, 1, &mGridToTexSets[slotIdx], 0, nullptr);
+    vkCmdDispatch(fc.cmd, (gridExtent.width + 7) / 8, (gridExtent.height + 7) / 8, 1);
+
+    rhi::TransitionImage(fc.cmd, mGridTexRgb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    rhi::TransitionImage(fc.cmd, mGridTexPos, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    rhi::TransitionImage(fc.cmd, mGridTexNorm, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+
     // Reset this slot's dedicated GPU-driven indirect dispatch header: {dispatchX=0, dispatchY=1, dispatchZ=1, itemCount=0}
     GpuBuffer& queueBuf = mInfillQueueBufs[slotIdx];
     const uint32_t initHeader[4] = {0u, 1u, 1u, 0u};
@@ -647,18 +798,17 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                          0, 0, nullptr, 1, &initBar, 0, nullptr);
 
-    // Transition SceneColor (RW) and IndirectGi (RW) -> GENERAL
-    rhi::TransitionImage(fc.cmd, targets.sceneColor, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    rhi::TransitionImage(fc.cmd, targets.indirectGi, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    // Stage 3.1: Capped-resolution (<= 960x540) 2x2 L2 bilateral resolve + 4x4 coplanar infill queue
+    rhi::TransitionImage(fc.cmd, mResolveGi, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    rhi::TransitionImage(fc.cmd, mResolveNorm, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
-    // Stage 3a: Ultra-lean full-res 3D bilateral upsample + sparse queue construction
     vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mApplyPipeline);
     vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mApplyPipeLayout, 0, 1, &mApplySets[slotIdx], 0, nullptr);
-    vkCmdDispatch(fc.cmd, (targets.renderExtent.width + 7) / 8, (targets.renderExtent.height + 7) / 8, 1);
+    vkCmdDispatch(fc.cmd, (mResolveExtent.width + 7) / 8, (mResolveExtent.height + 7) / 8, 1);
 
-    // Barrier between Stage 3a (queue + preliminary GI write) and Stage 3b (indirect sparse MLP infill)
+    // Barrier between Stage 3.1 (queue + preliminary resolve GI write) and Stage 3.2 (indirect sparse MLP infill)
     VkBufferMemoryBarrier queueBar{};
     queueBar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     queueBar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -669,29 +819,43 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
     queueBar.offset = 0;
     queueBar.size = queueBuf.size;
 
-    VkImageMemoryBarrier imgBars[2]{};
-    const VkImage imgs[2] = {targets.sceneColor.handle, targets.indirectGi.handle};
-    for (int i = 0; i < 2; ++i) {
-        imgBars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        imgBars[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        imgBars[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        imgBars[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        imgBars[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        imgBars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        imgBars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        imgBars[i].image = imgs[i];
-        imgBars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    }
+    VkImageMemoryBarrier resGiBar{};
+    resGiBar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    resGiBar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    resGiBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    resGiBar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    resGiBar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    resGiBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    resGiBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    resGiBar.image = mResolveGi.handle;
+    resGiBar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
     vkCmdPipelineBarrier(fc.cmd,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 0, nullptr, 1, &queueBar, 2, imgBars);
+                         0, 0, nullptr, 1, &queueBar, 1, &resGiBar);
 
-    // Stage 3b: Sparse GPU-driven indirect dispatch ONLY for queued disocclusion / edge / TOD-jump pixels!
+    // Stage 3.2: Sparse GPU-driven indirect dispatch at capped resolveExtent ONLY for queued coplanar clusters
     const bool useFp16 = (mInfillPipelineFp16 != VK_NULL_HANDLE) && (!fc.settings || fc.settings->useFp16Hint);
     vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, useFp16 ? mInfillPipelineFp16 : mInfillPipeline);
     vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mInfillPipeLayout, 0, 1, &mInfillSets[slotIdx], 0, nullptr);
     vkCmdDispatchIndirect(fc.cmd, queueBuf.handle, 0);
+
+    // Transition resolved GI & normal textures -> SHADER_READ_ONLY_OPTIMAL for ultra-light full-res apply
+    rhi::TransitionImage(fc.cmd, mResolveGi, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    rhi::TransitionImage(fc.cmd, mResolveNorm, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+    // Stage 3.3: Ultra-light Lightmass-style depth/normal-aware full-res GI apply (ZERO matrices, ZERO SSBOs!)
+    rhi::TransitionImage(fc.cmd, targets.sceneColor, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    rhi::TransitionImage(fc.cmd, targets.indirectGi, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+
+    vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mUpsamplePipeline);
+    vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mUpsamplePipeLayout, 0, 1, &mUpsampleSets[slotIdx], 0, nullptr);
+    vkCmdDispatch(fc.cmd, (targets.renderExtent.width + 7) / 8, (targets.renderExtent.height + 7) / 8, 1);
 
     // Restore SHADER_READ_ONLY_OPTIMAL cleanly for IblPass (compute), TranslucentPass, UpscalePass, TAA, CompositePass
     rhi::TransitionImage(fc.cmd, targets.sceneColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -707,23 +871,40 @@ void NeuralGiPass::OnFeatureDestroy(VulkanContext& ctx) {
     if (mPackPipeline) { vkDestroyPipeline(dev, mPackPipeline, nullptr); mPackPipeline = VK_NULL_HANDLE; }
     if (mFallbackPipeline) { vkDestroyPipeline(dev, mFallbackPipeline, nullptr); mFallbackPipeline = VK_NULL_HANDLE; }
     if (mFallbackPipelineFp16) { vkDestroyPipeline(dev, mFallbackPipelineFp16, nullptr); mFallbackPipelineFp16 = VK_NULL_HANDLE; }
+    if (mGridToTexPipeline) { vkDestroyPipeline(dev, mGridToTexPipeline, nullptr); mGridToTexPipeline = VK_NULL_HANDLE; }
     if (mApplyPipeline) { vkDestroyPipeline(dev, mApplyPipeline, nullptr); mApplyPipeline = VK_NULL_HANDLE; }
     if (mInfillPipeline) { vkDestroyPipeline(dev, mInfillPipeline, nullptr); mInfillPipeline = VK_NULL_HANDLE; }
     if (mInfillPipelineFp16) { vkDestroyPipeline(dev, mInfillPipelineFp16, nullptr); mInfillPipelineFp16 = VK_NULL_HANDLE; }
+    if (mUpsamplePipeline) { vkDestroyPipeline(dev, mUpsamplePipeline, nullptr); mUpsamplePipeline = VK_NULL_HANDLE; }
+
     if (mPackPipeLayout) { vkDestroyPipelineLayout(dev, mPackPipeLayout, nullptr); mPackPipeLayout = VK_NULL_HANDLE; }
     if (mFallbackPipeLayout) { vkDestroyPipelineLayout(dev, mFallbackPipeLayout, nullptr); mFallbackPipeLayout = VK_NULL_HANDLE; }
+    if (mGridToTexPipeLayout) { vkDestroyPipelineLayout(dev, mGridToTexPipeLayout, nullptr); mGridToTexPipeLayout = VK_NULL_HANDLE; }
     if (mApplyPipeLayout) { vkDestroyPipelineLayout(dev, mApplyPipeLayout, nullptr); mApplyPipeLayout = VK_NULL_HANDLE; }
     if (mInfillPipeLayout) { vkDestroyPipelineLayout(dev, mInfillPipeLayout, nullptr); mInfillPipeLayout = VK_NULL_HANDLE; }
+    if (mUpsamplePipeLayout) { vkDestroyPipelineLayout(dev, mUpsamplePipeLayout, nullptr); mUpsamplePipeLayout = VK_NULL_HANDLE; }
+
     if (mDescPool) { vkDestroyDescriptorPool(dev, mDescPool, nullptr); mDescPool = VK_NULL_HANDLE; }
     if (mPackDescLayout) { vkDestroyDescriptorSetLayout(dev, mPackDescLayout, nullptr); mPackDescLayout = VK_NULL_HANDLE; }
     if (mFallbackDescLayout) { vkDestroyDescriptorSetLayout(dev, mFallbackDescLayout, nullptr); mFallbackDescLayout = VK_NULL_HANDLE; }
+    if (mGridToTexDescLayout) { vkDestroyDescriptorSetLayout(dev, mGridToTexDescLayout, nullptr); mGridToTexDescLayout = VK_NULL_HANDLE; }
     if (mApplyDescLayout) { vkDestroyDescriptorSetLayout(dev, mApplyDescLayout, nullptr); mApplyDescLayout = VK_NULL_HANDLE; }
     if (mInfillDescLayout) { vkDestroyDescriptorSetLayout(dev, mInfillDescLayout, nullptr); mInfillDescLayout = VK_NULL_HANDLE; }
+    if (mUpsampleDescLayout) { vkDestroyDescriptorSetLayout(dev, mUpsampleDescLayout, nullptr); mUpsampleDescLayout = VK_NULL_HANDLE; }
+
     for (auto& u : mParamsUbos) rhi::DestroyBuffer(ctx, u);
     for (auto& u : mApplyUbos) rhi::DestroyBuffer(ctx, u);
     rhi::DestroyBuffer(ctx, mFallbackWeightsBuf);
     rhi::DestroyBuffer(ctx, mFallbackWeightsFp16Buf);
     for (auto& q : mInfillQueueBufs) rhi::DestroyBuffer(ctx, q);
+    mInfillQueueMaxItems = 0;
+
+    rhi::DestroyImage(ctx, mGridTexRgb);
+    rhi::DestroyImage(ctx, mGridTexPos);
+    rhi::DestroyImage(ctx, mGridTexNorm);
+    rhi::DestroyImage(ctx, mResolveGi);
+    rhi::DestroyImage(ctx, mResolveNorm);
+
     for (auto& tp : mTriPlanes) rhi::DestroyImage(ctx, tp);
     for (auto& lm : mLightmapPlanes) rhi::DestroyImage(ctx, lm);
     for (auto& c : mCachedLmFloats) { c.clear(); c.shrink_to_fit(); }

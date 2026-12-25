@@ -1,10 +1,9 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#include "common/scene_common.glsl"
 
-// Step 3b of NeuralFeaturePass (Sparse Indirect Disocclusion / Silhouette / TOD-Jump Infill — FP16 f16vec4):
-// Dispatched via vkCmdDispatchIndirect ONLY for the ~1-3% queued pixels flagged by gi_apply_bilateral.comp!
-// Uses native f16vec4 ping-pong registers (2x ALU throughput & 50% VGPRs on Adreno/Mali/Apple/RTX).
+// Step 3.2 of NeuralGiPass (Sparse Indirect Disocclusion / Silhouette / TOD-Jump Infill — FP16 f16vec4):
+// Dispatched via vkCmdDispatchIndirect at capped resolveExtent ONLY for coplanar 4x4 clusters flagged by
+// gi_apply_bilateral.comp, writing pure indirect irradiance + srcDepth into uResolveGi (zero full-res RMW!).
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -19,34 +18,33 @@ layout(set = 0, binding = 0) uniform GiParamsUBO {
     vec4 uv2Params;           // x = hasUv2Lightmap (1.0/0.0), y = lmRes, zw = unused
     vec4 lmScale[3];
     vec4 lmBias[3];
+    vec4 resolveSizeAndInv;   // xy = resolveExtent, zw = 1 / resolveExtent
 } uGi;
 
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
 layout(set = 0, binding = 2) uniform sampler2D uNormalRoughness;
-layout(set = 0, binding = 3) uniform sampler2D uAlbedo;
+layout(set = 0, binding = 3) uniform sampler2D uMotionUv2;
 layout(set = 0, binding = 4) uniform sampler2D uTriXY;
 layout(set = 0, binding = 5) uniform sampler2D uTriXZ;
 layout(set = 0, binding = 6) uniform sampler2D uTriYZ;
+layout(set = 0, binding = 7) uniform sampler2D uLm0;
+layout(set = 0, binding = 8) uniform sampler2D uLm1;
+layout(set = 0, binding = 9) uniform sampler2D uLm2;
 
-layout(std430, set = 0, binding = 8) readonly buffer InfillQueueSSBO {
+// 21.2 KB packed FP16 weights (4x FP16 per uvec2 -> 100% resident in mobile 32 KB L1 cache!)
+layout(std430, set = 0, binding = 11) readonly buffer GiWeightsFp16SSBO {
+    uvec2 W16[];
+};
+
+layout(std430, set = 0, binding = 12) readonly buffer InfillQueueSSBO {
     uint dispatchX;
     uint dispatchY;
     uint dispatchZ;
     uint itemCount;
-    uvec2 items[]; // x = (repPx.x & 0xFFFF) | (repPx.y << 16), y = 16-bit 4x4 sub-tile coverage mask
+    uvec2 items[]; // x = (repRpx.x & 0xFFFF) | (repRpx.y << 16), y = 16-bit 4x4 sub-tile coverage mask
 } uInfill;
 
-layout(rgba16f, set = 0, binding = 9) uniform image2D uSceneColor;
-layout(rgba16f, set = 0, binding = 10) uniform image2D uIndirectGi;
-layout(set = 0, binding = 11) uniform sampler2D uMotionUv2;
-layout(set = 0, binding = 12) uniform sampler2D uLm0;
-layout(set = 0, binding = 13) uniform sampler2D uLm1;
-layout(set = 0, binding = 14) uniform sampler2D uLm2;
-layout(set = 0, binding = 15) uniform sampler2D uAoBuffer;
-// 21.2 KB packed FP16 weights (4x FP16 per uvec2 -> 100% resident in mobile 32 KB L1 cache!)
-layout(std430, set = 0, binding = 16) readonly buffer GiWeightsFp16SSBO {
-    uvec2 W16[];
-};
+layout(rgba16f, set = 0, binding = 13) uniform image2D uResolveGi;
 
 const float PI = 3.14159265359;
 const uint OFF4_W1 = 0u;    // 512 uvec2 (64 x 8)
@@ -61,6 +59,12 @@ const uint OFF4_B4 = 2656u; // 1   uvec2
 f16vec4 UnpackW4(uint idx4) {
     uvec2 p = W16[idx4];
     return f16vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+ivec2 ResolveToSrcPx(ivec2 rPx, int resW, int resH, int rw, int rh) {
+    if (resW == rw && resH == rh) return rPx;
+    vec2 rUv = (vec2(rPx) + 0.5) * uGi.resolveSizeAndInv.zw;
+    return clamp(ivec2(floor(rUv * vec2(float(rw), float(rh)))), ivec2(0), ivec2(rw - 1, rh - 1));
 }
 
 vec3 EvalExactGiFp16(vec3 p, vec3 N, vec2 uv2) {
@@ -153,56 +157,53 @@ vec3 EvalExactGiFp16(vec3 p, vec3 N, vec2 uv2) {
 
 void main() {
     uint tid = gl_GlobalInvocationID.x;
+    int resW = int(uGi.resolveSizeAndInv.x + 0.5);
+    int resH = int(uGi.resolveSizeAndInv.y + 0.5);
     int rw = int(uGi.gridAndRenderSize.z + 0.5);
     int rh = int(uGi.gridAndRenderSize.w + 0.5);
-    uint maxItems = uint(max(rw, 0)) * uint(max(rh, 0));
+    uint maxItems = uint(max(resW, 0)) * uint(max(resH, 0));
     uint count = min(uInfill.itemCount, maxItems);
     if (tid >= count) return;
 
     uvec2 item = uInfill.items[tid];
-    ivec2 repPx = ivec2(int(item.x & 0xFFFFu), int(item.x >> 16u));
+    ivec2 repRpx = ivec2(int(item.x & 0xFFFFu), int(item.x >> 16u));
     uint mask = item.y & 0xFFFFu;
-    if (repPx.x >= rw || repPx.y >= rh || mask == 0u) return;
+    if (repRpx.x >= resW || repRpx.y >= resH || mask == 0u) return;
 
-    float repDepth = texelFetch(uDepth, repPx, 0).r;
+    ivec2 repSrcPx = ResolveToSrcPx(repRpx, resW, resH, rw, rh);
+    float repDepth = texelFetch(uDepth, repSrcPx, 0).r;
     if (repDepth <= 1e-5) return;
 
-    // Evaluate exact 4-layer FP16 GI MLP ONCE at the representative pixel of this coplanar cluster
-    vec2 repUv = (vec2(repPx) + 0.5) / vec2(float(rw), float(rh));
-    vec3 repN = normalize(texelFetch(uNormalRoughness, repPx, 0).xyz + vec3(1e-6));
+    // Evaluate exact 4-layer FP16 GI MLP ONCE at the representative texel of this coplanar cluster
+    vec2 repUv = (vec2(repSrcPx) + 0.5) / vec2(float(rw), float(rh));
+    vec3 repNRaw = texelFetch(uNormalRoughness, repSrcPx, 0).xyz;
+    float repNLen = length(repNRaw);
+    vec3 repN = (repNLen > 1e-4) ? (repNRaw / repNLen) : vec3(0.0, 1.0, 0.0);
     vec4 clipPos = vec4(repUv * 2.0 - 1.0, repDepth, 1.0);
     vec4 worldH = uGi.invViewProj * clipPos;
     vec3 repWorldPos = worldH.xyz / max(abs(worldH.w), 1e-5) * sign(worldH.w);
     vec3 pCurr = clamp((repWorldPos - uGi.sceneCenter.xyz) * uGi.sceneInvHalfExtent.xyz, vec3(-1.0), vec3(1.0));
-    vec2 uv2 = texelFetch(uMotionUv2, repPx, 0).zw;
+    vec2 uv2 = texelFetch(uMotionUv2, repSrcPx, 0).zw;
 
     vec3 exactGi = EvalExactGiFp16(pCurr, repN, uv2);
     if (any(isnan(exactGi)) || any(isinf(exactGi))) exactGi = vec3(0.0);
 
-    // Scatter coplanar irradiance across ONLY the disjoint pixels in `mask`, preserving full-res AO/Albedo/Shadows!
-    ivec2 tileOrigin = repPx & ~ivec2(3);
+    // Scatter coplanar irradiance into uResolveGi alongside each texel's exact Reversed-Z srcDepth
+    ivec2 tileOrigin = repRpx & ~ivec2(3);
     while (mask != 0u) {
         int bit = findLSB(mask);
         mask &= (mask - 1u);
-        ivec2 px = tileOrigin + ivec2(bit & 3, bit >> 2);
-        if (px.x >= rw || px.y >= rh) continue;
+        ivec2 rPx = tileOrigin + ivec2(bit & 3, bit >> 2);
+        if (rPx.x >= resW || rPx.y >= resH) continue;
 
-        float ao = clamp(texelFetch(uAoBuffer, px, 0).r, 0.04, 1.0);
-        vec4 pre = imageLoad(uIndirectGi, px); // pre.rgb = preliminary NPU GI, pre.a = trust
+        ivec2 srcPx = ResolveToSrcPx(rPx, resW, resH, rw, rh);
+        float pxDepth = texelFetch(uDepth, srcPx, 0).r;
+
+        vec4 pre = imageLoad(uResolveGi, rPx); // pre.rgb = preliminary NPU GI, pre.a = trust
         vec3 preRgb = (any(isnan(pre.rgb)) || any(isinf(pre.rgb))) ? vec3(0.0) : pre.rgb;
         float preTrust = (isnan(pre.a) || isinf(pre.a)) ? 0.0 : clamp(pre.a, 0.0, 1.0);
         vec3 indirectIrradiance = clamp(mix(exactGi, preRgb, preTrust) * uGi.sceneCenter.w, vec3(0.0), vec3(32.0));
 
-        imageStore(uIndirectGi, px, vec4(indirectIrradiance * ao, 1.0));
-
-        vec4 directRgba = imageLoad(uSceneColor, px);
-        if (directRgba.a < 0.5) {
-            vec4 albMet = texelFetch(uAlbedo, px, 0);
-            vec3 albedo = albMet.rgb;
-            float metallic = clamp(albMet.a, 0.0, 1.0);
-            vec3 mbAo = MultiBounceAO(ao, albedo);
-            vec3 diffuseGi = indirectIrradiance * mbAo * albedo * (1.0 - metallic);
-            imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi, directRgba.a));
-        }
+        imageStore(uResolveGi, rPx, vec4(indirectIrradiance, pxDepth));
     }
 }

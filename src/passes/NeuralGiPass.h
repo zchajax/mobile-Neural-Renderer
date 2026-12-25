@@ -8,7 +8,15 @@ namespace mnr {
 
 // NPU-Accelerated Mobile Neural Global Illumination Pass (with automatic Vulkan Compute Fallback).
 // Inherits NeuralFeaturePass so all 3-slot async NPU scheduling, SyncZeroFrame debugging,
-// ONNX Runtime / QNN / NeuroPilot / CoreML selection, and GPU fallback are cleanly encapsulated.
+// ONNX Runtime / Android NNAPI / QNN / NeuroPilot / CoreML selection, and GPU fallback are encapsulated.
+//
+// Resolution-decoupled GPU stages:
+//   1. Pack (gridExtent)              -> pack 32-ch NPU input tensor (UV2 Lightmap + 3D Probe + TOD)
+//   2. Infer (gridExtent)             -> Hardware NPU (async) or L1-FP16 Vulkan Compute fallback
+//   3.0 GridToTex (gridExtent)        -> pack NCHW SSBOs into 3 L2-resident 2D RGBA16F textures (~540 KB)
+//   3.1 Resolve (capped <= 960x540)   -> 2x2 L2 bilateral gather + 4x4 LDS coplanar infill queue
+//   3.2 Infill (indirect, resolveRes) -> sparse coplanar-coalesced FP16/FP32 MLP infill
+//   3.3 UpsampleApply (renderExtent)  -> ultra-light Lightmass-style depth/normal 4-tap apply
 class NeuralGiPass final : public NeuralFeaturePass {
 public:
     static constexpr uint32_t kInputChannels = 32;  // 24 spatial/Tri-Plane + 8 dynamic TOD sun/sky channels (NPU 32-ch aligned!)
@@ -71,9 +79,13 @@ private:
         glm::vec4 uv2Params;          // x = hasUv2Lightmap (1.0/0.0), y = lmRes, zw = unused
         glm::vec4 lmScale[3];         // Per-channel dequantization scale (1.0 for FP16, range for INT8 RGBA8_UNORM)
         glm::vec4 lmBias[3];          // Per-channel dequantization bias  (0.0 for FP16, min   for INT8 RGBA8_UNORM)
+        glm::vec4 resolveSizeAndInv;  // xy = resolveExtent (capped <= 960x540), zw = 1 / resolveExtent
     };
 
-    void RecreateInfillQueueBuffer(VulkanContext& ctx, VkExtent2D renderExtent);
+    VkExtent2D ComputeResolveExtent(VkExtent2D renderExtent) const;
+    void RecreateGridTextures(VulkanContext& ctx, VkExtent2D gridExtent);
+    void RecreateResolveTargets(VulkanContext& ctx, VkExtent2D renderExtent);
+    void RecreateInfillQueueBuffer(VulkanContext& ctx, VkExtent2D resolveExtent);
     void RecreateLightmapPlanes(VulkanContext& ctx, uint32_t res, bool useInt8, bool clearToZero = true);
     void UploadCachedLightmapPlanes(VulkanContext& ctx, uint32_t res);
     void UploadMlpWeightsBoth(VulkanContext& ctx, const std::vector<float>& flatWeights);
@@ -83,36 +95,54 @@ private:
     void GetSceneBounds(ScenePreset preset, glm::vec3& outCenter, glm::vec3& outHalfExtent) const;
     GiParamsUbo BuildGiParamsUbo(const FrameContext& fc, VkExtent2D gridExtent, const glm::mat4& reprojVp) const;
 
-    // 4 lightweight compute stages:
-    //   Pack -> (NPU or Fallback MLP FP32/FP16) -> Lean Bilateral Apply -> Sparse Indirect Infill MLP (FP32/FP16)
     VkDescriptorSetLayout mPackDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout mFallbackDescLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mGridToTexDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout mApplyDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout mInfillDescLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mUpsampleDescLayout = VK_NULL_HANDLE;
     VkDescriptorPool mDescPool = VK_NULL_HANDLE;
 
     std::array<VkDescriptorSet, kSlotCount> mPackSets{};
     std::array<VkDescriptorSet, kSlotCount> mFallbackSets{};
+    std::array<VkDescriptorSet, kSlotCount> mGridToTexSets{};
     std::array<VkDescriptorSet, kSlotCount> mApplySets{};
     std::array<VkDescriptorSet, kSlotCount> mInfillSets{};
+    std::array<VkDescriptorSet, kSlotCount> mUpsampleSets{};
 
     VkPipelineLayout mPackPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout mFallbackPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout mGridToTexPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout mApplyPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout mInfillPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout mUpsamplePipeLayout = VK_NULL_HANDLE;
 
     VkPipeline mPackPipeline = VK_NULL_HANDLE;
     VkPipeline mFallbackPipeline = VK_NULL_HANDLE;
     VkPipeline mFallbackPipelineFp16 = VK_NULL_HANDLE;
+    VkPipeline mGridToTexPipeline = VK_NULL_HANDLE;
     VkPipeline mApplyPipeline = VK_NULL_HANDLE;
     VkPipeline mInfillPipeline = VK_NULL_HANDLE;
     VkPipeline mInfillPipelineFp16 = VK_NULL_HANDLE;
+    VkPipeline mUpsamplePipeline = VK_NULL_HANDLE;
 
     std::array<GpuBuffer, kSlotCount> mParamsUbos{};
     std::array<GpuBuffer, kSlotCount> mApplyUbos{}; // Separate UBO so Apply & Pack never overwrite each other in same cmd!
     GpuBuffer mFallbackWeightsBuf;     // FP32 weights (42.5 KB) for FP32 fallback/infill
     GpuBuffer mFallbackWeightsFp16Buf; // Packed FP16 uvec2 weights (21.2 KB -> 100% mobile 32KB L1 cache resident!)
-    std::array<GpuBuffer, kSlotCount> mInfillQueueBufs{}; // Per-slot indirect queues (zero cross-frame WAR/WAW race!)
+    std::array<GpuBuffer, kSlotCount> mInfillQueueBufs{}; // Per-slot indirect queues sized to resolveExtent
+    VkDeviceSize mInfillQueueMaxItems = 0;
+
+    // L2-resident coarse 2D grid textures (gridExtent, RGBA16F) packed from NCHW SSBOs
+    GpuImage mGridTexRgb;
+    GpuImage mGridTexPos;
+    GpuImage mGridTexNorm;
+
+    // Capped-resolution GI resolve buffers (<= 960x540 -> constant resolve cost across all Render Scales!)
+    VkExtent2D mResolveExtent{64, 36};
+    GpuImage mResolveGi;   // RGBA16F: rgb = irradiance, a = srcDepth (or blendTrust prior to infill)
+    GpuImage mResolveNorm; // RGBA8:   xyz = N*0.5+0.5, w = validFlag
+
     std::array<GpuImage, 3> mTriPlanes{}; // XY, XZ, YZ 64x64 RGBA16F 3D Volumetric Probe fallback
     std::array<GpuImage, 3> mLightmapPlanes{}; // 3x RxR RGBA16F or RGBA8_UNORM UV2 Lightmap Neural PRT
     std::array<std::vector<float>, 3> mCachedLmFloats{}; // Kept for instant runtime FP16 <-> INT8 toggle

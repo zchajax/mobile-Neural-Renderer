@@ -15,6 +15,10 @@ layout(set = 0, binding = 0) uniform GiParamsUBO {
     vec4 gridAndRenderSize;
     vec4 todSunDirSkyR;
     vec4 todSunRadSkyB;
+    vec4 uv2Params;
+    vec4 lmScale[3];
+    vec4 lmBias[3];
+    vec4 resolveSizeAndInv;
 } uGi;
 
 layout(std430, set = 0, binding = 1) readonly buffer InputTensorSSBO {

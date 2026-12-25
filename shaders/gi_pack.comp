@@ -20,6 +20,7 @@ layout(set = 0, binding = 0) uniform GiParamsUBO {
     vec4 uv2Params;           // x = hasUv2Lightmap (1.0/0.0), y = lmRes, zw = unused
     vec4 lmScale[3];          // Per-channel dequantization scale (1.0 for FP16, range for INT8)
     vec4 lmBias[3];           // Per-channel dequantization bias  (0.0 for FP16, min   for INT8)
+    vec4 resolveSizeAndInv;   // xy = resolveExtent, zw = 1/resolveExtent
 } uGi;
 
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
