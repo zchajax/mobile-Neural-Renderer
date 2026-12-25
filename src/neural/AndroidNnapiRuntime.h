@@ -27,6 +27,18 @@ public:
     bool IsModelLoaded() const override;
     bool SupportsDynamicShapes() const override { return false; }
 
+    NeuralTensorSpec GetPreferredInputSpec() const override;
+    NeuralTensorSpec GetPreferredOutputSpec() const override;
+    bool SupportsZeroCopyHandles() const override;
+    bool BindZeroCopySlots(const std::vector<NeuralBufferView>& inSlots,
+                           const std::vector<NeuralBufferView>& outSlots,
+                           std::string& outError) override;
+    void UnbindZeroCopySlots() override;
+
+    float InferBuffersSync(const NeuralBufferView& input,
+                           NeuralBufferView& output,
+                           std::string& outError) override;
+
     float InferSync(const float* inputData,
                     const NeuralTensorDesc& inputDesc,
                     float* outputData,

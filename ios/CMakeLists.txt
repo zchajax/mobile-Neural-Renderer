@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
 project(MNRiOSApp LANGUAGES C CXX OBJC OBJCXX)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJCXX_STANDARD 17)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJCXX_EXTENSIONS OFF)
+
 # Usage on macOS with Xcode & LunarG Vulkan SDK (MoltenVK):
 #   cmake -S ios -B build/ios -G Xcode \
 #         -DCMAKE_SYSTEM_NAME=iOS \
@@ -30,6 +36,8 @@ target_link_libraries(MobileNeuralRendererIOS PRIVATE
     "-framework QuartzCore"
     "-framework Metal"
     "-framework IOSurface"
+    "-framework CoreML"
+    "-framework CoreVideo"
 )
 
 if(DEFINED MOLTENVK_XCFRAMEWORK AND EXISTS "${MOLTENVK_XCFRAMEWORK}")

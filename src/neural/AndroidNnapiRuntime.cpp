@@ -18,6 +18,7 @@
 
 #if defined(MNR_PLATFORM_ANDROID)
 #include <android/NeuralNetworks.h>
+#include <android/hardware_buffer.h>
 #include <android/sharedmem.h>
 #include <dlfcn.h>
 #include <glm/gtc/packing.hpp>
@@ -72,6 +73,7 @@ struct NnapiApi {
     int (*compilationFinish)(ANeuralNetworksCompilation*) = nullptr;
 
     int (*memoryCreateFromFd)(size_t, int, int, size_t, ANeuralNetworksMemory**) = nullptr;
+    int (*memoryCreateFromAhb)(const AHardwareBuffer*, ANeuralNetworksMemory**) = nullptr; // API 29+ zero-copy AHB
     void (*memoryFree)(ANeuralNetworksMemory*) = nullptr;
 
     int (*burstCreate)(ANeuralNetworksCompilation*, ANeuralNetworksBurst**) = nullptr;
@@ -139,6 +141,7 @@ const NnapiApi& GetNnapiApi() {
         ok &= loadSym(a.compilationFinish, "ANeuralNetworksCompilation_finish");
 
         ok &= loadSym(a.memoryCreateFromFd, "ANeuralNetworksMemory_createFromFd");
+        loadSym(a.memoryCreateFromAhb, "ANeuralNetworksMemory_createFromAHardwareBuffer", false);
         ok &= loadSym(a.memoryFree, "ANeuralNetworksMemory_free");
 
         ok &= loadSym(a.burstCreate, "ANeuralNetworksBurst_create");
@@ -702,6 +705,16 @@ struct AndroidNnapiRuntime::Impl {
     std::string activeDeviceDetail;
 
 #if defined(MNR_PLATFORM_ANDROID)
+    struct ZeroCopySlotBinding {
+        const void* inHandle = nullptr;
+        const void* outHandle = nullptr;
+        ANeuralNetworksMemory* inMem = nullptr;
+        ANeuralNetworksMemory* outMem = nullptr;
+        ANeuralNetworksExecution* reusableExec = nullptr;
+        size_t inBytes = 0;
+        size_t outBytes = 0;
+    };
+
     std::vector<NnapiAcceleratorInfo> accelerators;
     ANeuralNetworksModel* model = nullptr;
     ANeuralNetworksCompilation* compilation = nullptr;
@@ -710,6 +723,11 @@ struct AndroidNnapiRuntime::Impl {
     SharedNnapiBuffer weightsShared;
     SharedNnapiBuffer inShared;
     SharedNnapiBuffer outShared;
+    std::vector<ZeroCopySlotBinding> zcSlots;
+    bool zeroCopyBound = false;
+    int64_t activeFeatureLevel = 0;
+    size_t compiledInBytes = 0;
+    size_t compiledOutBytes = 0;
 
     bool useFp16Tensors = true;
     bool useNchwLayout = true;
@@ -722,15 +740,47 @@ struct AndroidNnapiRuntime::Impl {
     std::array<int64_t, 4> expectedOutShape{0, 0, 0, 0};
 
     void RefreshActiveDeviceDetailLocked() {
+        bool hasReusable = (reusableExec != nullptr);
+        if (zeroCopyBound) {
+            hasReusable = !zcSlots.empty() && (zcSlots[0].reusableExec != nullptr);
+        }
         std::string next = activeDeviceName + " (" + activeModeTag +
                            (burst ? ", Burst" : "") +
-                           (reusableExec ? "+Reuse" : "") + ")";
+                           (hasReusable ? "+Reuse" : "") +
+                           (zeroCopyBound ? ", AHB Zero-Copy" : ", SharedMem") + ")";
         std::lock_guard<std::mutex> dLock(detailMutex);
         activeDeviceDetail = std::move(next);
     }
 
+    float InferSyncHostLocked(const float* inputData,
+                              const NeuralTensorDesc& inputDesc,
+                              float* outputData,
+                              const NeuralTensorDesc& outputDesc,
+                              std::string& outError);
+
+    void ReleaseZeroCopyLocked() {
+        const NnapiApi& api = GetNnapiApi();
+        for (auto& s : zcSlots) {
+            if (s.reusableExec && api.executionFree) {
+                api.executionFree(s.reusableExec);
+                s.reusableExec = nullptr;
+            }
+            if (s.outMem && api.memoryFree) {
+                api.memoryFree(s.outMem);
+                s.outMem = nullptr;
+            }
+            if (s.inMem && api.memoryFree) {
+                api.memoryFree(s.inMem);
+                s.inMem = nullptr;
+            }
+        }
+        zcSlots.clear();
+        zeroCopyBound = false;
+    }
+
     void ReleaseLocked() {
         const NnapiApi& api = GetNnapiApi();
+        ReleaseZeroCopyLocked();
         if (reusableExec && api.executionFree) {
             api.executionFree(reusableExec);
             reusableExec = nullptr;
@@ -754,6 +804,9 @@ struct AndroidNnapiRuntime::Impl {
         loggedTimingBreakdown = false;
         compiledH = 0;
         compiledW = 0;
+        compiledInBytes = 0;
+        compiledOutBytes = 0;
+        activeFeatureLevel = 0;
         activeDeviceName.clear();
         activeModeTag.clear();
         {
@@ -988,6 +1041,9 @@ bool AndroidNnapiRuntime::LoadModel(const NeuralModelPackage& pkg, std::string& 
             mImpl->useNchwLayout = mode.useNchwLayout;
             mImpl->compiledH = H;
             mImpl->compiledW = W;
+            mImpl->compiledInBytes = inBytes;
+            mImpl->compiledOutBytes = outBytes;
+            mImpl->activeFeatureLevel = acc.featureLevel;
             mImpl->expectedInShape = inShape;
             mImpl->expectedOutShape = outShape;
             mImpl->activeDeviceName = acc.name;
@@ -1014,42 +1070,136 @@ bool AndroidNnapiRuntime::LoadModel(const NeuralModelPackage& pkg, std::string& 
 #endif
 }
 
-float AndroidNnapiRuntime::InferSync(const float* inputData,
-                                     const NeuralTensorDesc& inputDesc,
-                                     float* outputData,
-                                     const NeuralTensorDesc& outputDesc,
-                                     std::string& outError) {
+NeuralTensorSpec AndroidNnapiRuntime::GetPreferredInputSpec() const {
+#if defined(MNR_PLATFORM_ANDROID)
+    if (!mImpl) return {};
+    std::lock_guard<std::mutex> lock(mImpl->mutex);
+    const NnapiApi& api = GetNnapiApi();
+    // Only FP16 NCHW / FP16 NHWC match direct zero-copy GPU shader formats (1=FP16 NHWC, 2=FP16 NCHW);
+    // legacy FP32->FP16 NHWC fallback (kModes[2]) uses host FP32 NCHW staging via PackInputTensor.
+    if (!mImpl->loaded || !api.memoryCreateFromAhb || !mImpl->useFp16Tensors) return {};
+    return {
+        NeuralDType::Float16,
+        mImpl->useNchwLayout ? NeuralTensorLayout::NCHW : NeuralTensorLayout::NHWC,
+        true
+    };
+#else
+    return {};
+#endif
+}
+
+NeuralTensorSpec AndroidNnapiRuntime::GetPreferredOutputSpec() const {
+    return GetPreferredInputSpec();
+}
+
+bool AndroidNnapiRuntime::SupportsZeroCopyHandles() const {
+#if defined(MNR_PLATFORM_ANDROID)
+    if (!mImpl) return false;
+    std::lock_guard<std::mutex> lock(mImpl->mutex);
+    return mImpl->loaded && mImpl->useFp16Tensors && (GetNnapiApi().memoryCreateFromAhb != nullptr);
+#else
+    return false;
+#endif
+}
+
+bool AndroidNnapiRuntime::BindZeroCopySlots(const std::vector<NeuralBufferView>& inSlots,
+                                            const std::vector<NeuralBufferView>& outSlots,
+                                            std::string& outError) {
 #if defined(MNR_PLATFORM_ANDROID)
     std::lock_guard<std::mutex> lock(mImpl->mutex);
-    if (!mImpl->loaded || !mImpl->compilation) {
-        outError = "Android NNAPI model not loaded";
-        return -1.0f;
-    }
-    if (!inputData || !outputData) {
-        outError = "Null tensor pointer passed to AndroidNnapiRuntime::InferSync";
-        return -1.0f;
-    }
-    if (inputDesc.shape != mImpl->expectedInShape || outputDesc.shape != mImpl->expectedOutShape) {
-        outError = "NNAPI static shape mismatch (expected grid reload)";
-        return -1.0f;
-    }
+    mImpl->ReleaseZeroCopyLocked();
 
     const NnapiApi& api = GetNnapiApi();
-    const uint32_t HW = mImpl->compiledH * mImpl->compiledW;
+    if (!mImpl->loaded || !mImpl->compilation || !api.memoryCreateFromAhb) {
+        outError = "NNAPI AHardwareBuffer zero-copy unavailable";
+        return false;
+    }
+    if (inSlots.empty() || inSlots.size() != outSlots.size()) {
+        outError = "Invalid zero-copy slot array size";
+        return false;
+    }
 
-    const auto t0 = std::chrono::steady_clock::now();
+    const NeuralDType expectDtype = mImpl->useFp16Tensors ? NeuralDType::Float16 : NeuralDType::Float32;
+    const NeuralTensorLayout expectLayout = mImpl->useNchwLayout ? NeuralTensorLayout::NCHW : NeuralTensorLayout::NHWC;
+    static constexpr int64_t kNnapiFeatureLevel5 = 31;
 
-    PackInputTensor(inputData, mImpl->inShared.mapped, 32u, HW,
-                    mImpl->useFp16Tensors, mImpl->useNchwLayout);
-    const auto tPack = std::chrono::steady_clock::now();
+    std::vector<Impl::ZeroCopySlotBinding> bindings;
+    bindings.reserve(inSlots.size());
 
-    auto runFreshExecution = [&](bool useBurst) -> int {
+    auto cleanupBindings = [&]() {
+        for (auto& b : bindings) {
+            if (b.reusableExec && api.executionFree) api.executionFree(b.reusableExec);
+            if (b.outMem && api.memoryFree) api.memoryFree(b.outMem);
+            if (b.inMem && api.memoryFree) api.memoryFree(b.inMem);
+        }
+        bindings.clear();
+    };
+
+    for (size_t i = 0; i < inSlots.size(); ++i) {
+        const auto& inV = inSlots[i];
+        const auto& outV = outSlots[i];
+        if (!inV.nativeHandle || !outV.nativeHandle) {
+            cleanupBindings();
+            outError = "Missing AHardwareBuffer native handle in slot " + std::to_string(i);
+            return false;
+        }
+        if (inV.desc.dtype != expectDtype || outV.desc.dtype != expectDtype ||
+            inV.desc.layout != expectLayout || outV.desc.layout != expectLayout ||
+            inV.desc.shape != mImpl->expectedInShape || outV.desc.shape != mImpl->expectedOutShape) {
+            cleanupBindings();
+            outError = "Zero-copy slot tensor format/shape mismatch";
+            return false;
+        }
+        if (inV.byteSize < mImpl->compiledInBytes || outV.byteSize < mImpl->compiledOutBytes) {
+            cleanupBindings();
+            outError = "Zero-copy AHardwareBuffer smaller than compiled NNAPI tensor";
+            return false;
+        }
+
+        Impl::ZeroCopySlotBinding b{};
+        b.inHandle = inV.nativeHandle;
+        b.outHandle = outV.nativeHandle;
+        b.inBytes = mImpl->compiledInBytes;
+        b.outBytes = mImpl->compiledOutBytes;
+
+        int rcIn = api.memoryCreateFromAhb(static_cast<const AHardwareBuffer*>(inV.nativeHandle), &b.inMem);
+        int rcOut = (rcIn == ANEURALNETWORKS_NO_ERROR)
+                        ? api.memoryCreateFromAhb(static_cast<const AHardwareBuffer*>(outV.nativeHandle), &b.outMem)
+                        : rcIn;
+        if (rcIn != ANEURALNETWORKS_NO_ERROR || rcOut != ANEURALNETWORKS_NO_ERROR || !b.inMem || !b.outMem) {
+            if (b.outMem && api.memoryFree) api.memoryFree(b.outMem);
+            if (b.inMem && api.memoryFree) api.memoryFree(b.inMem);
+            cleanupBindings();
+            outError = "ANeuralNetworksMemory_createFromAHardwareBuffer failed (rcIn=" +
+                       std::to_string(rcIn) + ", rcOut=" + std::to_string(rcOut) + ")";
+            return false;
+        }
+
+        // Pre-bind per-slot reusable execution on Android 12+ (FL >= 5) for zero per-frame setup overhead
+        if (api.executionSetReusable && mImpl->activeFeatureLevel >= kNnapiFeatureLevel5) {
+            if (api.executionCreate(mImpl->compilation, &b.reusableExec) == ANEURALNETWORKS_NO_ERROR && b.reusableExec) {
+                bool okReuse =
+                    (api.executionSetReusable(b.reusableExec, true) == ANEURALNETWORKS_NO_ERROR) &&
+                    (api.executionSetInputFromMemory(b.reusableExec, 0, nullptr, b.inMem, 0, b.inBytes) == ANEURALNETWORKS_NO_ERROR) &&
+                    (api.executionSetOutputFromMemory(b.reusableExec, 0, nullptr, b.outMem, 0, b.outBytes) == ANEURALNETWORKS_NO_ERROR);
+                if (!okReuse) {
+                    api.executionFree(b.reusableExec);
+                    b.reusableExec = nullptr;
+                }
+            }
+        }
+        bindings.push_back(b);
+    }
+
+    // Smoke-verify slot 0 with the same 3-stage fallback cascade as InferBuffersSync:
+    //   1. reusable + burst -> 2. fresh + burst (disable reuse) -> 3. fresh + compute (disable burst)
+    auto runProbeFresh = [&](bool useBurst) -> int {
         ANeuralNetworksExecution* exec = nullptr;
         int eRc = api.executionCreate(mImpl->compilation, &exec);
         if (eRc == ANEURALNETWORKS_NO_ERROR && exec) {
-            eRc = api.executionSetInputFromMemory(exec, 0, nullptr, mImpl->inShared.memory, 0, mImpl->inShared.byteSize);
+            eRc = api.executionSetInputFromMemory(exec, 0, nullptr, bindings[0].inMem, 0, bindings[0].inBytes);
             if (eRc == ANEURALNETWORKS_NO_ERROR) {
-                eRc = api.executionSetOutputFromMemory(exec, 0, nullptr, mImpl->outShared.memory, 0, mImpl->outShared.byteSize);
+                eRc = api.executionSetOutputFromMemory(exec, 0, nullptr, bindings[0].outMem, 0, bindings[0].outBytes);
             }
             if (eRc == ANEURALNETWORKS_NO_ERROR) {
                 eRc = (useBurst && mImpl->burst)
@@ -1061,29 +1211,263 @@ float AndroidNnapiRuntime::InferSync(const float* inputData,
         return eRc;
     };
 
-    int rc = ANEURALNETWORKS_NO_ERROR;
-    if (mImpl->reusableExec) {
-        rc = mImpl->burst
-                 ? api.executionBurstCompute(mImpl->reusableExec, mImpl->burst)
-                 : api.executionCompute(mImpl->reusableExec);
-        if (rc != ANEURALNETWORKS_NO_ERROR) {
-            MNR_LOG_WARN("NNAPI reusable execution failed (rc=%d); disabling reusable exec and retrying", rc);
-            api.executionFree(mImpl->reusableExec);
-            mImpl->reusableExec = nullptr;
-            mImpl->RefreshActiveDeviceDetailLocked();
-            rc = runFreshExecution(mImpl->burst != nullptr);
+    int probeRc = ANEURALNETWORKS_NO_ERROR;
+    if (bindings[0].reusableExec) {
+        probeRc = mImpl->burst
+                      ? api.executionBurstCompute(bindings[0].reusableExec, mImpl->burst)
+                      : api.executionCompute(bindings[0].reusableExec);
+        if (probeRc != ANEURALNETWORKS_NO_ERROR) {
+            MNR_LOG_WARN("NNAPI AHB probe rejected reusable exec (rc=%d); disabling reuse and retrying", probeRc);
+            for (auto& b : bindings) {
+                if (b.reusableExec && api.executionFree) {
+                    api.executionFree(b.reusableExec);
+                    b.reusableExec = nullptr;
+                }
+            }
+            probeRc = runProbeFresh(mImpl->burst != nullptr);
         }
     } else {
-        rc = runFreshExecution(mImpl->burst != nullptr);
+        probeRc = runProbeFresh(mImpl->burst != nullptr);
     }
 
-    if (rc != ANEURALNETWORKS_NO_ERROR && mImpl->burst) {
+    if (probeRc != ANEURALNETWORKS_NO_ERROR && mImpl->burst) {
+        MNR_LOG_WARN("NNAPI AHB probe rejected Burst FMQ (rc=%d); disabling burst and retrying compute()", probeRc);
+        if (api.burstFree) api.burstFree(mImpl->burst);
+        mImpl->burst = nullptr;
+        probeRc = runProbeFresh(false);
+    }
+
+    if (probeRc != ANEURALNETWORKS_NO_ERROR) {
+        cleanupBindings();
+        mImpl->RefreshActiveDeviceDetailLocked();
+        outError = "NNAPI AHardwareBuffer execution probe failed (rc=" + std::to_string(probeRc) + ")";
+        return false;
+    }
+
+    mImpl->zcSlots = std::move(bindings);
+    mImpl->zeroCopyBound = true;
+    mImpl->loggedTimingBreakdown = false;
+    // Free unused host ASharedMemory staging buffers now that AHB zero-copy is active
+    if (mImpl->reusableExec && api.executionFree) {
+        api.executionFree(mImpl->reusableExec);
+        mImpl->reusableExec = nullptr;
+    }
+    mImpl->inShared.Destroy(api);
+    mImpl->outShared.Destroy(api);
+    mImpl->RefreshActiveDeviceDetailLocked();
+    MNR_LOG_INFO("Activated TRUE ZERO-COPY AHardwareBuffer NNAPI path on %s (%zu slots, in=%.1f KB, out=%.1f KB)",
+                 mImpl->activeDeviceDetail.c_str(), mImpl->zcSlots.size(),
+                 mImpl->compiledInBytes / 1024.0, mImpl->compiledOutBytes / 1024.0);
+    return true;
+#else
+    (void)inSlots; (void)outSlots;
+    outError = "Android NNAPI zero-copy only";
+    return false;
+#endif
+}
+
+void AndroidNnapiRuntime::UnbindZeroCopySlots() {
+#if defined(MNR_PLATFORM_ANDROID)
+    if (!mImpl) return;
+    std::lock_guard<std::mutex> lock(mImpl->mutex);
+    mImpl->ReleaseZeroCopyLocked();
+    if (mImpl->loaded) {
+        mImpl->RefreshActiveDeviceDetailLocked();
+    }
+#endif
+}
+
+float AndroidNnapiRuntime::InferBuffersSync(const NeuralBufferView& input,
+                                            NeuralBufferView& output,
+                                            std::string& outError) {
+#if defined(MNR_PLATFORM_ANDROID)
+    std::unique_lock<std::mutex> lock(mImpl->mutex);
+    if (!mImpl->loaded || !mImpl->compilation) {
+        outError = "Android NNAPI model not loaded";
+        return -1.0f;
+    }
+
+    if (mImpl->zeroCopyBound && input.slotIndex < mImpl->zcSlots.size()) {
+        auto& slot = mImpl->zcSlots[input.slotIndex];
+        if (input.nativeHandle == slot.inHandle && output.nativeHandle == slot.outHandle) {
+            const NnapiApi& api = GetNnapiApi();
+            const auto t0 = std::chrono::steady_clock::now();
+
+            auto runFreshZc = [&](bool useBurst) -> int {
+                ANeuralNetworksExecution* exec = nullptr;
+                int eRc = api.executionCreate(mImpl->compilation, &exec);
+                if (eRc == ANEURALNETWORKS_NO_ERROR && exec) {
+                    eRc = api.executionSetInputFromMemory(exec, 0, nullptr, slot.inMem, 0, slot.inBytes);
+                    if (eRc == ANEURALNETWORKS_NO_ERROR) {
+                        eRc = api.executionSetOutputFromMemory(exec, 0, nullptr, slot.outMem, 0, slot.outBytes);
+                    }
+                    if (eRc == ANEURALNETWORKS_NO_ERROR) {
+                        eRc = (useBurst && mImpl->burst)
+                                  ? api.executionBurstCompute(exec, mImpl->burst)
+                                  : api.executionCompute(exec);
+                    }
+                    api.executionFree(exec);
+                }
+                return eRc;
+            };
+
+            int rc = ANEURALNETWORKS_NO_ERROR;
+            if (slot.reusableExec) {
+                rc = mImpl->burst
+                         ? api.executionBurstCompute(slot.reusableExec, mImpl->burst)
+                         : api.executionCompute(slot.reusableExec);
+                if (rc != ANEURALNETWORKS_NO_ERROR) {
+                    MNR_LOG_WARN("NNAPI zero-copy reusable exec failed (rc=%d); disabling reuse", rc);
+                    for (auto& s : mImpl->zcSlots) {
+                        if (s.reusableExec && api.executionFree) {
+                            api.executionFree(s.reusableExec);
+                            s.reusableExec = nullptr;
+                        }
+                    }
+                    mImpl->RefreshActiveDeviceDetailLocked();
+                    rc = runFreshZc(mImpl->burst != nullptr);
+                }
+            } else {
+                rc = runFreshZc(mImpl->burst != nullptr);
+            }
+
+            if (rc != ANEURALNETWORKS_NO_ERROR && mImpl->burst) {
+                MNR_LOG_WARN("NNAPI zero-copy burst failed (rc=%d); disabling Burst FMQ", rc);
+                if (api.burstFree) api.burstFree(mImpl->burst);
+                mImpl->burst = nullptr;
+                mImpl->RefreshActiveDeviceDetailLocked();
+                rc = runFreshZc(false);
+            }
+
+            if (rc != ANEURALNETWORKS_NO_ERROR) {
+                outError = "NNAPI zero-copy AHB execution failed: rc=" + std::to_string(rc);
+                return -1.0f;
+            }
+
+            const float npuMs = std::chrono::duration<float, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (!mImpl->loggedTimingBreakdown) {
+                mImpl->loggedTimingBreakdown = true;
+                MNR_LOG_INFO("NNAPI ZERO-COPY AHB first inference on %s: total=%.2fms (pack=0.00ms, npuExec=%.2fms, unpack=0.00ms)",
+                             mImpl->activeDeviceDetail.c_str(), npuMs, npuMs);
+            }
+            return npuMs;
+        }
+    }
+
+    // Host fallback path (strictly verify FP32 NCHW and keep mImpl->mutex locked — zero TOCTOU race!)
+    if (input.desc.dtype != NeuralDType::Float32 || output.desc.dtype != NeuralDType::Float32 ||
+        input.desc.layout != NeuralTensorLayout::NCHW || output.desc.layout != NeuralTensorLayout::NCHW) {
+        outError = "NNAPI host fallback requires FP32 NCHW tensor buffers";
+        return -1.0f;
+    }
+    return mImpl->InferSyncHostLocked(static_cast<const float*>(input.hostPtr), input.desc,
+                                      static_cast<float*>(output.hostPtr), output.desc, outError);
+#else
+    return INeuralRuntime::InferBuffersSync(input, output, outError);
+#endif
+}
+
+float AndroidNnapiRuntime::InferSync(const float* inputData,
+                                     const NeuralTensorDesc& inputDesc,
+                                     float* outputData,
+                                     const NeuralTensorDesc& outputDesc,
+                                     std::string& outError) {
+#if defined(MNR_PLATFORM_ANDROID)
+    std::lock_guard<std::mutex> lock(mImpl->mutex);
+    return mImpl->InferSyncHostLocked(inputData, inputDesc, outputData, outputDesc, outError);
+#else
+    (void)inputData; (void)inputDesc; (void)outputData; (void)outputDesc;
+    outError = "Android NNAPI runtime not available on this platform";
+    return -1.0f;
+#endif
+}
+
+#if defined(MNR_PLATFORM_ANDROID)
+float AndroidNnapiRuntime::Impl::InferSyncHostLocked(const float* inputData,
+                                                     const NeuralTensorDesc& inputDesc,
+                                                     float* outputData,
+                                                     const NeuralTensorDesc& outputDesc,
+                                                     std::string& outError) {
+    if (!loaded || !compilation) {
+        outError = "Android NNAPI model not loaded";
+        return -1.0f;
+    }
+    if (!inputData || !outputData) {
+        outError = "Null tensor pointer passed to AndroidNnapiRuntime::InferSync";
+        return -1.0f;
+    }
+    if (inputDesc.shape != expectedInShape || outputDesc.shape != expectedOutShape) {
+        outError = "NNAPI static shape mismatch (expected grid reload)";
+        return -1.0f;
+    }
+
+    const NnapiApi& api = GetNnapiApi();
+    // Lazily (re)allocate ASharedMemory buffers if previously freed by BindZeroCopySlots (atomic rollback on error)
+    if (!inShared.memory || !inShared.mapped || !outShared.memory || !outShared.mapped) {
+        if (reusableExec && api.executionFree) {
+            api.executionFree(reusableExec);
+            reusableExec = nullptr;
+        }
+        inShared.Destroy(api);
+        outShared.Destroy(api);
+        std::string memErr;
+        if (!inShared.Allocate(api, "mnr_nnapi_in", compiledInBytes, memErr) ||
+            !outShared.Allocate(api, "mnr_nnapi_out", compiledOutBytes, memErr)) {
+            inShared.Destroy(api);
+            outShared.Destroy(api);
+            outError = memErr;
+            return -1.0f;
+        }
+    }
+
+    const uint32_t HW = compiledH * compiledW;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    PackInputTensor(inputData, inShared.mapped, 32u, HW, useFp16Tensors, useNchwLayout);
+    const auto tPack = std::chrono::steady_clock::now();
+
+    auto runFreshExecution = [&](bool useBurst) -> int {
+        ANeuralNetworksExecution* exec = nullptr;
+        int eRc = api.executionCreate(compilation, &exec);
+        if (eRc == ANEURALNETWORKS_NO_ERROR && exec) {
+            eRc = api.executionSetInputFromMemory(exec, 0, nullptr, inShared.memory, 0, inShared.byteSize);
+            if (eRc == ANEURALNETWORKS_NO_ERROR) {
+                eRc = api.executionSetOutputFromMemory(exec, 0, nullptr, outShared.memory, 0, outShared.byteSize);
+            }
+            if (eRc == ANEURALNETWORKS_NO_ERROR) {
+                eRc = (useBurst && burst)
+                          ? api.executionBurstCompute(exec, burst)
+                          : api.executionCompute(exec);
+            }
+            api.executionFree(exec);
+        }
+        return eRc;
+    };
+
+    int rc = ANEURALNETWORKS_NO_ERROR;
+    if (reusableExec) {
+        rc = burst
+                 ? api.executionBurstCompute(reusableExec, burst)
+                 : api.executionCompute(reusableExec);
+        if (rc != ANEURALNETWORKS_NO_ERROR) {
+            MNR_LOG_WARN("NNAPI reusable execution failed (rc=%d); disabling reusable exec and retrying", rc);
+            api.executionFree(reusableExec);
+            reusableExec = nullptr;
+            RefreshActiveDeviceDetailLocked();
+            rc = runFreshExecution(burst != nullptr);
+        }
+    } else {
+        rc = runFreshExecution(burst != nullptr);
+    }
+
+    if (rc != ANEURALNETWORKS_NO_ERROR && burst) {
         MNR_LOG_WARN("NNAPI burst execution failed (rc=%d); disabling Burst FMQ and retrying via compute()", rc);
         if (api.burstFree) {
-            api.burstFree(mImpl->burst);
+            api.burstFree(burst);
         }
-        mImpl->burst = nullptr;
-        mImpl->RefreshActiveDeviceDetailLocked();
+        burst = nullptr;
+        RefreshActiveDeviceDetailLocked();
         rc = runFreshExecution(false);
     }
 
@@ -1094,17 +1478,15 @@ float AndroidNnapiRuntime::InferSync(const float* inputData,
 
     const auto tExec = std::chrono::steady_clock::now();
 
-    UnpackOutputTensor(mImpl->outShared.mapped, outputData, 3u, HW,
-                       mImpl->useFp16Tensors, mImpl->useNchwLayout);
+    UnpackOutputTensor(outShared.mapped, outputData, 3u, HW, useFp16Tensors, useNchwLayout);
 
     const auto t1 = std::chrono::steady_clock::now();
     const float totalMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
-    if (!mImpl->loggedTimingBreakdown) {
-        mImpl->loggedTimingBreakdown = true;
+    if (!loggedTimingBreakdown) {
+        loggedTimingBreakdown = true;
         const float packMs = std::chrono::duration<float, std::milli>(tPack - t0).count();
         const float npuMs = std::chrono::duration<float, std::milli>(tExec - tPack).count();
         const float unpackMs = std::chrono::duration<float, std::milli>(t1 - tExec).count();
-        // Quick output sanity stats (mean / max) to verify non-degenerate NPU output on first frame
         double sumOut = 0.0;
         float maxOut = 0.0f;
         const size_t nOut = static_cast<size_t>(HW) * 3u;
@@ -1113,19 +1495,12 @@ float AndroidNnapiRuntime::InferSync(const float* inputData,
             if (outputData[i] > maxOut) maxOut = outputData[i];
         }
         MNR_LOG_INFO("NNAPI first inference on %s: total=%.2fms (pack=%.2fms, npuExec=%.2fms, unpack=%.2fms) | outMean=%.4f, outMax=%.4f",
-                     mImpl->activeDeviceDetail.c_str(), totalMs, packMs, npuMs, unpackMs,
+                     activeDeviceDetail.c_str(), totalMs, packMs, npuMs, unpackMs,
                      static_cast<float>(sumOut / std::max<size_t>(nOut, 1u)), maxOut);
     }
     return totalMs;
-#else
-    (void)inputData;
-    (void)inputDesc;
-    (void)outputData;
-    (void)outputDesc;
-    outError = "Android NNAPI runtime not available on this platform";
-    return -1.0f;
-#endif
 }
+#endif
 
 void AndroidNnapiRuntime::Unload() {
 #if defined(MNR_PLATFORM_ANDROID)

@@ -4,6 +4,9 @@ project(MobileNeuralRenderer VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_OBJCXX_STANDARD 17)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJCXX_EXTENSIONS OFF)
 
 # Platform detection
 if(ANDROID)
@@ -42,6 +45,7 @@ set(MNR_CORE_SOURCES
     src/neural/NeuralJobScheduler.cpp
     src/neural/OnnxRuntimeBackend.cpp
     src/neural/AndroidNnapiRuntime.cpp
+    src/neural/QualcommQnnRuntime.cpp
     src/neural/MobileNpuBackends.cpp
     src/passes/ShadowMapPass.cpp
     src/passes/GBufferPbrPass.cpp
@@ -62,6 +66,17 @@ set(MNR_CORE_SOURCES
 
 if(MNR_ENABLE_IMGUI)
     list(APPEND MNR_CORE_SOURCES src/app/ImGuiOverlay.cpp)
+endif()
+
+if(MNR_PLATFORM_IOS)
+    enable_language(OBJCXX)
+    option(MNR_ENABLE_COREML "Enable Apple CoreML ANE zero-copy runtime on iOS" ON)
+    list(APPEND MNR_CORE_SOURCES src/rhi/IosSharedSurface.mm)
+    set_source_files_properties(src/rhi/IosSharedSurface.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    if(MNR_ENABLE_COREML)
+        list(APPEND MNR_CORE_SOURCES src/neural/AppleCoreMlRuntime.mm)
+        set_source_files_properties(src/neural/AppleCoreMlRuntime.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    endif()
 endif()
 
 add_library(mnr_core STATIC ${MNR_CORE_SOURCES})
@@ -122,9 +137,21 @@ if(MNR_PLATFORM_DESKTOP)
 elseif(MNR_PLATFORM_ANDROID)
     # Link Android system libraries by short name (-landroid -llog -ldl) so AGP never bundles NDK stub .so files
     target_link_libraries(mnr_core PUBLIC android log dl)
+
+    # Optional Qualcomm QAIRT / QNN SDK headers for native .bin HTP context binary execution
+    set(MNR_QNN_SDK_DIR "" CACHE PATH "Optional path to Qualcomm QAIRT/QNN SDK root (contains include/QNN)")
+    if(MNR_QNN_SDK_DIR AND EXISTS "${MNR_QNN_SDK_DIR}/include/QNN/QnnInterface.h")
+        message(STATUS "MNR: Enabling Qualcomm QNN HTP native backend from ${MNR_QNN_SDK_DIR}")
+        target_include_directories(mnr_core PUBLIC "${MNR_QNN_SDK_DIR}/include/QNN")
+        target_compile_definitions(mnr_core PUBLIC MNR_ENABLE_QNN=1)
+    endif()
 elseif(MNR_PLATFORM_IOS)
     # MoltenVK is linked at the iOS app target level (ios/CMakeLists.txt)
-    target_compile_definitions(mnr_core PUBLIC VK_USE_PLATFORM_IOS_MVK=1 VK_USE_PLATFORM_METAL_EXT=1)
+    target_compile_definitions(mnr_core PUBLIC
+        VK_USE_PLATFORM_IOS_MVK=1
+        VK_USE_PLATFORM_METAL_EXT=1
+        $<$<BOOL:${MNR_ENABLE_COREML}>:MNR_ENABLE_COREML=1>
+    )
 endif()
 
 # Shader compilation target

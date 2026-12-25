@@ -1,43 +1,14 @@
 #include "neural/MobileNpuBackends.h"
 #include "neural/AndroidNnapiRuntime.h"
+#include "neural/AppleCoreMlRuntime.h"
 #include "neural/OnnxRuntimeBackend.h"
+#include "neural/QualcommQnnRuntime.h"
 #include "core/Log.h"
 
 namespace mnr {
 
 // ============================================================================
-// Qualcomm QNN HTP (Android Snapdragon NPU)
-// ============================================================================
-bool QualcommQnnRuntime::IsAvailable() const {
-#if defined(MNR_PLATFORM_ANDROID) && defined(MNR_ENABLE_QNN) && MNR_ENABLE_QNN
-    return true;
-#else
-    return false;
-#endif
-}
-
-std::string QualcommQnnRuntime::GetUnavailableReason() const {
-#if !defined(MNR_PLATFORM_ANDROID)
-    return "Android Snapdragon only";
-#elif !defined(MNR_ENABLE_QNN) || !MNR_ENABLE_QNN
-    return "QNN SDK not linked (build with -DMNR_ENABLE_QNN=ON)";
-#else
-    return {};
-#endif
-}
-
-bool QualcommQnnRuntime::LoadModel(const NeuralModelPackage& /*pkg*/, std::string& outError) {
-    outError = GetUnavailableReason();
-    return false;
-}
-
-float QualcommQnnRuntime::InferSync(const float*, const NeuralTensorDesc&, float*, const NeuralTensorDesc&, std::string& outError) {
-    outError = "Qualcomm QNN HTP runtime not active";
-    return -1.0f;
-}
-
-// ============================================================================
-// MediaTek NeuroPilot (Android Dimensity APU)
+// MediaTek NeuroPilot (Android Dimensity Direct APU SDK Plugin)
 // ============================================================================
 bool MediaTekNeuroPilotRuntime::IsAvailable() const {
 #if defined(MNR_PLATFORM_ANDROID) && defined(MNR_ENABLE_NEUROPILOT) && MNR_ENABLE_NEUROPILOT
@@ -51,7 +22,7 @@ std::string MediaTekNeuroPilotRuntime::GetUnavailableReason() const {
 #if !defined(MNR_PLATFORM_ANDROID)
     return "Android MediaTek only";
 #elif !defined(MNR_ENABLE_NEUROPILOT) || !MNR_ENABLE_NEUROPILOT
-    return "NeuroPilot SDK not linked (build with -DMNR_ENABLE_NEUROPILOT=ON)";
+    return "NeuroPilot SDK not linked (Auto uses Zero-Copy NNAPI mtk-neuron)";
 #else
     return {};
 #endif
@@ -68,35 +39,52 @@ float MediaTekNeuroPilotRuntime::InferSync(const float*, const NeuralTensorDesc&
 }
 
 // ============================================================================
-// Apple CoreML (iOS Apple Neural Engine)
+// Apple CoreML (ANE) non-iOS stub (real Objective-C++ runtime in AppleCoreMlRuntime.mm)
 // ============================================================================
-bool AppleCoreMlAneRuntime::IsAvailable() const {
-#if defined(MNR_PLATFORM_IOS) && defined(MNR_ENABLE_COREML) && MNR_ENABLE_COREML
-    return true;
-#else
-    return false;
-#endif
-}
+#if !defined(MNR_PLATFORM_IOS) || !defined(MNR_ENABLE_COREML) || !MNR_ENABLE_COREML
+struct AppleCoreMlAneRuntime::Impl {};
+
+AppleCoreMlAneRuntime::AppleCoreMlAneRuntime() : mImpl(std::make_unique<Impl>()) {}
+AppleCoreMlAneRuntime::~AppleCoreMlAneRuntime() = default;
+
+bool AppleCoreMlAneRuntime::IsAvailable() const { return false; }
 
 std::string AppleCoreMlAneRuntime::GetUnavailableReason() const {
 #if !defined(MNR_PLATFORM_IOS)
     return "iOS Apple Silicon only";
-#elif !defined(MNR_ENABLE_COREML) || !MNR_ENABLE_COREML
-    return "CoreML bridge not enabled (build with -DMNR_ENABLE_COREML=ON)";
 #else
-    return {};
+    return "CoreML bridge disabled (build with -DMNR_ENABLE_COREML=ON)";
 #endif
 }
 
-bool AppleCoreMlAneRuntime::LoadModel(const NeuralModelPackage& /*pkg*/, std::string& outError) {
+std::string AppleCoreMlAneRuntime::GetAvailableDetail() const { return "Unavailable"; }
+std::string AppleCoreMlAneRuntime::GetActiveDeviceDetail() const { return {}; }
+bool AppleCoreMlAneRuntime::LoadModel(const NeuralModelPackage&, std::string& outError) {
     outError = GetUnavailableReason();
     return false;
 }
-
-float AppleCoreMlAneRuntime::InferSync(const float*, const NeuralTensorDesc&, float*, const NeuralTensorDesc&, std::string& outError) {
-    outError = "Apple CoreML ANE runtime not active";
+bool AppleCoreMlAneRuntime::IsModelLoaded() const { return false; }
+bool AppleCoreMlAneRuntime::SupportsDynamicShapes() const { return false; }
+NeuralTensorSpec AppleCoreMlAneRuntime::GetPreferredInputSpec() const { return {}; }
+NeuralTensorSpec AppleCoreMlAneRuntime::GetPreferredOutputSpec() const { return {}; }
+bool AppleCoreMlAneRuntime::SupportsZeroCopyHandles() const { return false; }
+bool AppleCoreMlAneRuntime::BindZeroCopySlots(const std::vector<NeuralBufferView>&,
+                                              const std::vector<NeuralBufferView>&,
+                                              std::string& outError) {
+    outError = GetUnavailableReason();
+    return false;
+}
+void AppleCoreMlAneRuntime::UnbindZeroCopySlots() {}
+float AppleCoreMlAneRuntime::InferBuffersSync(const NeuralBufferView&, NeuralBufferView&, std::string& outError) {
+    outError = GetUnavailableReason();
     return -1.0f;
 }
+float AppleCoreMlAneRuntime::InferSync(const float*, const NeuralTensorDesc&, float*, const NeuralTensorDesc&, std::string& outError) {
+    outError = GetUnavailableReason();
+    return -1.0f;
+}
+void AppleCoreMlAneRuntime::Unload() {}
+#endif
 
 // ============================================================================
 // NeuralRuntimeManager: Priority Discovery + Graceful Fallback Orchestration
