@@ -56,12 +56,12 @@ function(mnr_add_shader_target TARGET_NAME)
 
     message(STATUS "[MNR] Shader compiler (${COMPILER_KIND}): ${SHADER_COMPILER}")
 
-    file(GLOB SHADER_SOURCES
+    file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS
         "${ARG_SOURCE_DIR}/*.vert"
         "${ARG_SOURCE_DIR}/*.frag"
         "${ARG_SOURCE_DIR}/*.comp"
     )
-    file(GLOB SHADER_INCLUDES
+    file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS
         "${ARG_SOURCE_DIR}/common/*.glsl"
     )
 

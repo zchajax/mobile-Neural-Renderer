@@ -23,6 +23,7 @@ public:
 
     bool LoadModel(const NeuralModelPackage& pkg, std::string& outError) override;
     bool IsModelLoaded() const override;
+    bool SupportsDynamicShapes() const override { return true; }
 
     float InferSync(const float* inputData,
                     const NeuralTensorDesc& inputDesc,

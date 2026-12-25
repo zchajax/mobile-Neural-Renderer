@@ -352,6 +352,36 @@ void UploadImage2DRGBA16F(VulkanContext& ctx, GpuImage& dst, const float* rgbaFl
     DestroyBuffer(ctx, staging);
 }
 
+void UploadImage2DRGBA8(VulkanContext& ctx, GpuImage& dst, const uint8_t* rgbaBytes) {
+    if (!dst.IsValid() || !rgbaBytes) return;
+    const uint32_t w = dst.extent.width;
+    const uint32_t h = dst.extent.height;
+    const VkDeviceSize byteSize = static_cast<VkDeviceSize>(w) * h * 4;
+
+    GpuBuffer staging = CreateBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                     VMA_MEMORY_USAGE_CPU_ONLY, true, "LightmapStaging8U");
+    std::memcpy(staging.mapped, rgbaBytes, static_cast<size_t>(byteSize));
+    vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, byteSize);
+
+    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+        TransitionImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+
+        VkBufferImageCopy region{};
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.mipLevel = 0;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent = {w, h, 1};
+        vkCmdCopyBufferToImage(cmd, staging.handle, dst.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+        TransitionImage(cmd, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT);
+    });
+
+    DestroyBuffer(ctx, staging);
+}
+
 void DestroyImage(VulkanContext& ctx, GpuImage& img) {
     if (img.view != VK_NULL_HANDLE) {
         vkDestroyImageView(ctx.GetDevice(), img.view, nullptr);

@@ -53,6 +53,9 @@ GpuImage CreateTexture2DFromRGBA8(VulkanContext& ctx, const uint8_t* pixels, uin
 // Upload interleaved float32 RGBA data (size = width * height * 4) as compact FP16 (RGBA16F) into an existing 2D image
 void UploadImage2DRGBA16F(VulkanContext& ctx, GpuImage& dst, const float* rgbaFloats);
 
+// Upload interleaved uint8 RGBA data (size = width * height * 4) into an existing RGBA8_UNORM 2D image
+void UploadImage2DRGBA8(VulkanContext& ctx, GpuImage& dst, const uint8_t* rgbaBytes);
+
 void DestroyImage(VulkanContext& ctx, GpuImage& img);
 
 void TransitionImage(VkCommandBuffer cmd, GpuImage& img, VkImageLayout newLayout,

@@ -23,6 +23,8 @@ public:
     // Load a model artifact from the package; return false to trigger automatic fallback
     virtual bool LoadModel(const NeuralModelPackage& pkg, std::string& outError) = 0;
     virtual bool IsModelLoaded() const = 0;
+    // Static-shape mobile NPU runtimes (QNN/NeuroPilot/CoreML) return false so grid-scale changes reload cleanly
+    virtual bool SupportsDynamicShapes() const { return false; }
 
     // Execute synchronous tensor inference (called on worker thread in AsyncPipelined mode,
     // or inline in SyncZeroFrame mode). Returns inference wall-clock time in ms, or < 0 on failure.

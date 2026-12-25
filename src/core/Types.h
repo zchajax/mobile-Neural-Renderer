@@ -72,6 +72,14 @@ enum class CameraMode : int {
     Orbit = 1      // Turntable orbit around focus target (LMB orbit, RMB look, MMB pan)
 };
 
+enum class MobileQualityPreset : int {
+    Custom = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Ultra = 4
+};
+
 struct RenderSettings {
     ScenePreset scenePreset = ScenePreset::SubPixelStress_NSS;
     CameraMode cameraMode = CameraMode::UEFreeFly;
@@ -81,6 +89,7 @@ struct RenderSettings {
     int shadowResolution = 1024; // 512 / 1024 / 2048
     float shadowBias = 0.0025f;
     bool enableGtao = true;      // Mobile Horizon-Based GTAO (modulates indirect GI + crevices)
+    bool gtaoHalfRes = false;    // Mobile Half-Res GTAO (1/4 pixel cost + LDS joint bilateral upsample)
     float gtaoRadius = 0.55f;    // World-space contact AO radius in meters
     float gtaoIntensity = 1.15f; // Perceptual AO strength exponent
     bool enableIbl = true;       // Mobile Split-Sum Specular IBL + Box Reflection Probe + Specular Occlusion
@@ -106,6 +115,11 @@ struct RenderSettings {
     int giBackendPref = 0;       // 0=Auto(NPU->GPU), 1=GPU Fallback, 2=ONNX DirectML, 3=ONNX CPU, 4=QNN, 5=MTK, 6=CoreML
     bool giAsyncPipelined = true;// True: zero-bubble 3-slot GPU/NPU overlap; False: 0-frame Sync mode
     bool giShowBaselineSplit = false; // When SplitCompare is active, compare Direct/Ambient vs Neural GI
+    int giGridScaleMode = 0;     // 0=High (320w / 1/2), 1=Medium (224w / 1/3), 2=Low (160w / 1/4)
+    bool giUseInt8Lightmap = false; // Compress UV2 Lightmap to RGBA8_UNORM per-channel INT8 (50% VRAM & bandwidth)
+
+    MobileQualityPreset qualityPreset = MobileQualityPreset::Custom;
+    int targetFpsCap = 0;        // 0=Uncapped/VSync, 60, 90, 120 (mobile thermal-sustained pacing)
 
     float renderScale = 0.5f;  // Internal render scale (0.5x = 540p -> 1080p)
     bool enableJitter = true;
@@ -135,6 +149,48 @@ struct RenderSettings {
     bool requestWeightReload = false;
     bool requestScreenshot = false;
 };
+
+// Single source of truth for Mobile Scalability Presets (shared by Mobile boot, ImGui UI, and CLI --quality)
+inline void ApplyMobileQualityPreset(RenderSettings& s, MobileQualityPreset preset) {
+    s.qualityPreset = preset;
+    if (preset == MobileQualityPreset::Low) {
+        s.renderScale = 0.50f;
+        s.giMode = GiMode::AnalyticAmbient;
+        s.giGridScaleMode = 2; // 1/4 grid (160w)
+        s.giUseInt8Lightmap = true;
+        s.gtaoHalfRes = true;
+        s.enableGtao = false;
+        s.enableShadows = false;
+        s.enableIbl = true;
+    } else if (preset == MobileQualityPreset::Medium) {
+        s.renderScale = 0.50f;
+        s.giMode = GiMode::NeuralGi;
+        s.giGridScaleMode = 2; // 1/4 grid (160w)
+        s.giUseInt8Lightmap = true;
+        s.gtaoHalfRes = true;
+        s.enableGtao = true;
+        s.enableShadows = true;
+        s.enableIbl = true;
+    } else if (preset == MobileQualityPreset::High) {
+        s.renderScale = 0.50f;
+        s.giMode = GiMode::NeuralGi;
+        s.giGridScaleMode = 1; // 1/3 grid (224w)
+        s.giUseInt8Lightmap = true;
+        s.gtaoHalfRes = true;
+        s.enableGtao = true;
+        s.enableShadows = true;
+        s.enableIbl = true;
+    } else if (preset == MobileQualityPreset::Ultra) {
+        s.renderScale = 0.67f;
+        s.giMode = GiMode::NeuralGi;
+        s.giGridScaleMode = 0; // 1/2 grid (320w)
+        s.giUseInt8Lightmap = false;
+        s.gtaoHalfRes = false;
+        s.enableGtao = true;
+        s.enableShadows = true;
+        s.enableIbl = true;
+    }
+}
 
 struct PassTiming {
     std::string name;

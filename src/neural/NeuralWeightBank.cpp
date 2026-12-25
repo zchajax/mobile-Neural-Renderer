@@ -2,6 +2,7 @@
 #include "core/FileSystem.h"
 #include "core/Log.h"
 
+#include <cmath>
 #include <cstring>
 
 namespace mnr {
@@ -61,6 +62,15 @@ bool NeuralWeightBank::LoadRawMnrwFloats(const std::string& path, uint32_t expec
     const uint64_t tableBytes = static_cast<uint64_t>(hdr.numTensors) * sizeof(MnrwTensorDesc);
     const uint64_t payloadOffset = sizeof(MnrwHeader) + tableBytes;
     const uint64_t neededBytes = static_cast<uint64_t>(expectedFloats) * sizeof(float);
+    for (uint32_t i = 0; i < hdr.numTensors; ++i) {
+        MnrwTensorDesc desc{};
+        std::memcpy(&desc, bytes.data() + sizeof(MnrwHeader) + static_cast<size_t>(i) * sizeof(MnrwTensorDesc),
+                    sizeof(MnrwTensorDesc));
+        if (desc.dtype != 0) {
+            MNR_LOG_WARN("Unsupported quantized dtype=%u in raw float .mnrw loader: %s", desc.dtype, path.c_str());
+            return false;
+        }
+    }
     if (static_cast<uint64_t>(bytes.size()) - payloadOffset < neededBytes) {
         MNR_LOG_WARN(".mnrw payload too small in %s (need %u floats)", path.c_str(), expectedFloats);
         return false;
@@ -96,25 +106,59 @@ bool NeuralWeightBank::LoadNamedMnrwTensors(const std::string& path,
     const uint64_t tableBytes = static_cast<uint64_t>(hdr.numTensors) * sizeof(MnrwTensorDesc);
     const uint64_t payloadOffset = sizeof(MnrwHeader) + tableBytes;
 
-    const uint64_t totalPayloadFloats = (static_cast<uint64_t>(bytes.size()) - payloadOffset) / sizeof(float);
+    const uint64_t payloadBytesAvail = static_cast<uint64_t>(bytes.size()) - payloadOffset;
+    const uint64_t totalPayloadFloats = payloadBytesAvail / sizeof(float);
     for (uint32_t i = 0; i < hdr.numTensors; ++i) {
         MnrwTensorDesc desc{};
         std::memcpy(&desc, bytes.data() + sizeof(MnrwHeader) + static_cast<size_t>(i) * sizeof(MnrwTensorDesc),
                     sizeof(MnrwTensorDesc));
-        if (desc.dtype != 0) continue; // FP32 payload
-        const uint64_t off64 = static_cast<uint64_t>(desc.floatOffset);
-        const uint64_t cnt64 = static_cast<uint64_t>(desc.count);
-        if (off64 > totalPayloadFloats || cnt64 > totalPayloadFloats - off64) {
-            MNR_LOG_WARN("Out-of-bounds tensor '%.*s' in %s", 32, desc.name, path.c_str());
-            return false;
-        }
         char nameBuf[33]{};
         std::memcpy(nameBuf, desc.name, 32);
-        std::vector<float> vals(static_cast<size_t>(cnt64));
-        std::memcpy(vals.data(),
-                    bytes.data() + static_cast<size_t>(payloadOffset + off64 * sizeof(float)),
-                    static_cast<size_t>(cnt64 * sizeof(float)));
-        outTensors.emplace(std::string(nameBuf), std::move(vals));
+
+        if (desc.dtype == 0) {
+            // Standard FP32 payload (floatOffset in float32 elements)
+            const uint64_t off64 = static_cast<uint64_t>(desc.floatOffset);
+            const uint64_t cnt64 = static_cast<uint64_t>(desc.count);
+            if (off64 > totalPayloadFloats || cnt64 > totalPayloadFloats - off64) {
+                MNR_LOG_WARN("Out-of-bounds FP32 tensor '%s' in %s", nameBuf, path.c_str());
+                return false;
+            }
+            std::vector<float> vals(static_cast<size_t>(cnt64));
+            std::memcpy(vals.data(),
+                        bytes.data() + static_cast<size_t>(payloadOffset + off64 * sizeof(float)),
+                        static_cast<size_t>(cnt64 * sizeof(float)));
+            outTensors.emplace(std::string(nameBuf), std::move(vals));
+        } else if (desc.dtype == 2) {
+            // Compact per-4-channel quantized UINT8 payload (4x smaller on disk!):
+            // Layout at byte offset (floatOffset * 4): float min[4], float range[4], uint8_t q[count]
+            const uint64_t byteOff = static_cast<uint64_t>(desc.floatOffset) * sizeof(float);
+            const uint64_t cnt64 = static_cast<uint64_t>(desc.count);
+            const uint64_t needBytes = 8u * sizeof(float) + cnt64;
+            if (byteOff > payloadBytesAvail || needBytes > payloadBytesAvail - byteOff) {
+                MNR_LOG_WARN("Out-of-bounds UINT8 tensor '%s' in %s", nameBuf, path.c_str());
+                return false;
+            }
+            const uint8_t* ptr = bytes.data() + static_cast<size_t>(payloadOffset + byteOff);
+            float cMin[4]{}, cRange[4]{};
+            std::memcpy(cMin, ptr, 4 * sizeof(float));
+            std::memcpy(cRange, ptr + 4 * sizeof(float), 4 * sizeof(float));
+            for (int c = 0; c < 4; ++c) {
+                if (!std::isfinite(cMin[c]) || !std::isfinite(cRange[c]) || cRange[c] < 0.0f) {
+                    MNR_LOG_WARN("Corrupt quantization header in UINT8 tensor '%s' of %s", nameBuf, path.c_str());
+                    return false;
+                }
+            }
+            const uint8_t* qPtr = ptr + 8 * sizeof(float);
+            std::vector<float> vals(static_cast<size_t>(cnt64));
+            for (uint64_t k = 0; k < cnt64; ++k) {
+                const uint32_t ch = static_cast<uint32_t>(k & 3u);
+                vals[static_cast<size_t>(k)] = cMin[ch] + (static_cast<float>(qPtr[k]) * (1.0f / 255.0f)) * cRange[ch];
+            }
+            outTensors.emplace(std::string(nameBuf), std::move(vals));
+        } else {
+            MNR_LOG_WARN("Unknown .mnrw tensor dtype=%u for '%s' in %s", desc.dtype, nameBuf, path.c_str());
+            return false;
+        }
     }
     return !outTensors.empty();
 }
