@@ -31,6 +31,8 @@ android {
     buildTypes {
         release {
             minifyEnabled false
+            // Sign local Release lab builds with debug keystore so they install directly via ADB
+            signingConfig signingConfigs.debug
         }
         debug {
             debuggable true
@@ -42,6 +44,13 @@ android {
         cmake {
             path "src/main/cpp/CMakeLists.txt"
             version "3.22.1"
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            // Never package NDK system stubs into the APK (must resolve from /system/lib64 at runtime)
+            excludes += ['**/libandroid.so', '**/liblog.so']
         }
     }
 
@@ -85,6 +94,14 @@ afterEvaluate {
         def mergeAssets = tasks.findByName("merge${capName}Assets")
         if (mergeAssets != null) {
             mergeAssets.dependsOn copyTask
+        }
+        // Keep Android Lint tasks ordered after generated shader/asset sync (eliminates Gradle 7+ implicit-dep warning)
+        tasks.matching {
+            it.name == "lintVitalAnalyze${capName}" ||
+            it.name == "lintVitalReport${capName}" ||
+            it.name == "lintAnalyze${capName}"
+        }.configureEach {
+            dependsOn copyTask
         }
     }
 }

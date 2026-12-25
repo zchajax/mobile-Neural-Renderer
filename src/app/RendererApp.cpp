@@ -606,9 +606,18 @@ void RendererApp::RenderFrame() {
         pi.pImageIndices = &imageIndex;
 
         VkResult pres = vkQueuePresentKHR(mCtx.GetGraphicsQueue(), &pi);
+#if defined(MNR_PLATFORM_ANDROID)
+        // On Android landscape mode with IDENTITY preTransform, SurfaceFlinger intentionally
+        // returns VK_SUBOPTIMAL_KHR every frame while rotating in the compositor.
+        // Only recreate on VK_ERROR_OUT_OF_DATE_KHR (or APP_CMD_WINDOW_RESIZED).
+        if (pres == VK_ERROR_OUT_OF_DATE_KHR) {
+            mPendingResize = true;
+        }
+#else
         if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
             mPendingResize = true;
         }
+#endif
     } else {
         // In headless mode wait immediately so readbacks/benchmarks are deterministic
         MNR_VK_CHECK(vkWaitForFences(mCtx.GetDevice(), 1, &mInFlightFences[fi], VK_TRUE, UINT64_MAX));
@@ -644,6 +653,23 @@ void RendererApp::RenderFrame() {
             mStatusBanner = "Saved screenshot: " + outPath;
         }
     }
+
+#if defined(MNR_MOBILE)
+    if (mFrameNumber > 0 && (mFrameNumber % 120) == 0) {
+        std::string passSummary;
+        for (const auto& pt : mProfiler.GetTimings()) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), " | %s=%.2fms", pt.name.c_str(), pt.gpuMs);
+            passSummary += buf;
+        }
+        MNR_LOG_INFO("MNR_PERF scene=%s res=%ux%u->%ux%u fps=%.1f cpu=%.2fms gpu=%.2fms%s",
+                     mScene.GetName().c_str(),
+                     mTargets.renderExtent.width, mTargets.renderExtent.height,
+                     mTargets.displayExtent.width, mTargets.displayExtent.height,
+                     mTimer.GetFps(), mTimer.GetAvgFrameMs(), mProfiler.GetTotalGpuMs(),
+                     passSummary.c_str());
+    }
+#endif
 
     mFrameIndex = (mFrameIndex + 1) % kMaxFramesInFlight;
     ++mFrameNumber;
