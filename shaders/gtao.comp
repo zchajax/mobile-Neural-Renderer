@@ -16,7 +16,8 @@ layout(set = 0, binding = 0) uniform GtaoUBO {
     vec4 depthUnproj;       // x = p32, y = p22, zw = jitterDeltaUv
     vec4 renderSizeInvSize; // xy = renderExtent, zw = 1 / renderExtent
     vec4 params;            // x = worldRadius, y = intensityPower, z = projScaleY, w = reserved
-    vec4 flags;             // x = applyToSceneColorDirect, y = historyValid, zw = unused
+    vec4 flags;             // x = applyToSceneColorDirect, y = historyValid, z = halfResEnabled, w = unused
+    vec4 aoRawSizeInvSize;  // xy = aoRawActiveExtent, zw = 1 / aoRawActiveExtent
 } uGtao;
 
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
@@ -52,14 +53,21 @@ vec3 ReconstructViewPos(vec2 uv, float depth) {
 }
 
 void main() {
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outPx = ivec2(gl_GlobalInvocationID.xy);
     int rw = int(uGtao.renderSizeInvSize.x + 0.5);
     int rh = int(uGtao.renderSizeInvSize.y + 0.5);
-    if (px.x >= rw || px.y >= rh) return;
+    bool halfRes = uGtao.flags.z > 0.5;
+    int rawW = int(uGtao.aoRawSizeInvSize.x + 0.5);
+    int rawH = int(uGtao.aoRawSizeInvSize.y + 0.5);
+    if (outPx.x >= rawW || outPx.y >= rawH) return;
+
+    // In Half-Res mode, evaluate AO on exact even-coordinate full-res G-Buffer texels (2*outPx)
+    // so Stage 2 (gtao_denoise.comp) performs exact co-located Joint Bilateral Upsampling!
+    ivec2 px = halfRes ? min(outPx * 2, ivec2(rw - 1, rh - 1)) : outPx;
 
     float depth = texelFetch(uDepth, px, 0).r;
     if (depth <= 1e-5 || texelFetch(uSceneColor, px, 0).a >= 0.5) {
-        imageStore(uRawAo, px, vec4(1.0));
+        imageStore(uRawAo, outPx, vec4(1.0));
         return;
     }
 
@@ -71,7 +79,7 @@ void main() {
     vec3 worldN = texelFetch(uNormalRoughness, px, 0).xyz;
     float nLen = length(worldN);
     if (nLen < 1e-4) {
-        imageStore(uRawAo, px, vec4(1.0));
+        imageStore(uRawAo, outPx, vec4(1.0));
         return;
     }
     vec3 N = normalize(mat3(uGtao.view) * (worldN / nLen));
@@ -85,8 +93,8 @@ void main() {
 
     // Deterministic 4x4 stratified rotation + uncorrelated step offset (zero 60Hz temporal boiling;
     // combined with 5x5 bilateral + temporal reprojection in gtao_denoise.comp for rock-solid AO!)
-    int bayerIdxPhi  = (px.x & 3) + ((px.y & 3) << 2);
-    int bayerIdxStep = ((px.x + 2 * px.y) & 3) + (((px.y + 3 * px.x) & 3) << 2);
+    int bayerIdxPhi  = (outPx.x & 3) + ((outPx.y & 3) << 2);
+    int bayerIdxStep = ((outPx.x + 2 * outPx.y) & 3) + (((outPx.y + 3 * outPx.x) & 3) << 2);
     float randPhi  = kBayer4x4[bayerIdxPhi];
     float randStep = kBayer4x4[bayerIdxStep];
 
@@ -183,5 +191,5 @@ void main() {
 
     visibility = clamp(visibility / max(weightSum, 1e-4), 0.0, 1.0);
     float ao = pow(visibility, max(uGtao.params.y, 0.1));
-    imageStore(uRawAo, px, vec4(clamp(ao, 0.04, 1.0)));
+    imageStore(uRawAo, outPx, vec4(clamp(ao, 0.04, 1.0)));
 }

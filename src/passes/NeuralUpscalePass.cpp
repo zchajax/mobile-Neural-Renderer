@@ -55,6 +55,10 @@ void NeuralUpscalePass::Initialize(VulkanContext& ctx, const RenderTargets& targ
     pcr.size = sizeof(PushConstants); // 64 bytes (<= 128B mobile limit)
     mPipelineLayout = rhi::CreatePipelineLayout(ctx, {mDescLayout}, {pcr});
     mPipeline = rhi::CreateComputePipeline(ctx, "shaders/neural_upscale.comp.spv", mPipelineLayout);
+    if (ctx.GetCaps().supportsFloat16) {
+        mPipelineFp16 = rhi::CreateComputePipeline(ctx, "shaders/neural_upscale_fp16.comp.spv", mPipelineLayout);
+        MNR_LOG_INFO("NeuralUpscalePass enabled native FP16 (f16vec4) compute pipeline.");
+    }
 
     UpdateTargetDescriptors(ctx, targets);
 }
@@ -115,7 +119,8 @@ void NeuralUpscalePass::Execute(FrameContext& fc) {
     rhi::TransitionImage(fc.cmd, writeImg, VK_IMAGE_LAYOUT_GENERAL,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
-    vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPipeline);
+    const bool useFp16 = (mPipelineFp16 != VK_NULL_HANDLE) && (!fc.settings || fc.settings->useFp16Hint);
+    vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, useFp16 ? mPipelineFp16 : mPipeline);
     vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPipelineLayout, 0, 1, &mDescSets[writeIdx], 0, nullptr);
 
     PushConstants pc{};
@@ -151,6 +156,7 @@ void NeuralUpscalePass::Execute(FrameContext& fc) {
 void NeuralUpscalePass::Destroy(VulkanContext& ctx) {
     VkDevice dev = ctx.GetDevice();
     if (mPipeline) { vkDestroyPipeline(dev, mPipeline, nullptr); mPipeline = VK_NULL_HANDLE; }
+    if (mPipelineFp16) { vkDestroyPipeline(dev, mPipelineFp16, nullptr); mPipelineFp16 = VK_NULL_HANDLE; }
     if (mPipelineLayout) { vkDestroyPipelineLayout(dev, mPipelineLayout, nullptr); mPipelineLayout = VK_NULL_HANDLE; }
     if (mDescPool) { vkDestroyDescriptorPool(dev, mDescPool, nullptr); mDescPool = VK_NULL_HANDLE; }
     if (mDescLayout) { vkDestroyDescriptorSetLayout(dev, mDescLayout, nullptr); mDescLayout = VK_NULL_HANDLE; }

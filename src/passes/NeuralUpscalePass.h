@@ -35,6 +35,7 @@ private:
     VkDescriptorSet mDescSets[2]{}; // [0]: reads hist[1], writes hist[0]; [1]: reads hist[0], writes hist[1]
     VkPipelineLayout mPipelineLayout = VK_NULL_HANDLE;
     VkPipeline mPipeline = VK_NULL_HANDLE;
+    VkPipeline mPipelineFp16 = VK_NULL_HANDLE;
 };
 
 } // namespace mnr

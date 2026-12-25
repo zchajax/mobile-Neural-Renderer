@@ -26,7 +26,8 @@ private:
         glm::vec4 depthUnproj;       // x = proj[3][2], y = proj[2][2], zw = currJitterUv - prevJitterUv
         glm::vec4 renderSizeInvSize; // xy = renderExtent, zw = 1 / renderExtent
         glm::vec4 params;            // x = worldRadius, y = intensityPower, z = projScaleY, w = reserved
-        glm::vec4 flags;             // x = applyToSceneColorDirect, y = historyValid, zw = unused
+        glm::vec4 flags;             // x = applyToSceneColorDirect, y = historyValid, z = halfResEnabled, w = unused
+        glm::vec4 aoRawSizeInvSize;  // xy = aoRawActiveExtent (half or full), zw = 1 / aoRawActiveExtent
     };
 
     void UpdateDescriptors(VulkanContext& ctx, const RenderTargets& targets);

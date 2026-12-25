@@ -16,7 +16,8 @@ layout(set = 0, binding = 0) uniform GtaoUBO {
     vec4 depthUnproj;       // x = p32, y = p22, zw = currJitterUv - prevJitterUv
     vec4 renderSizeInvSize; // xy = renderExtent, zw = 1 / renderExtent
     vec4 params;            // x = worldRadius, y = intensityPower, z = projScaleY, w = reserved
-    vec4 flags;             // x = applyToSceneColorDirect, y = historyValid, zw = unused
+    vec4 flags;             // x = applyToSceneColorDirect, y = historyValid, z = halfResEnabled, w = unused
+    vec4 aoRawSizeInvSize;  // xy = aoRawActiveExtent, zw = 1 / aoRawActiveExtent
 } uGtao;
 
 layout(set = 0, binding = 1) uniform sampler2D uRawAo;
@@ -40,6 +41,9 @@ float LinearizeDepth(float depth) {
 void main() {
     int rw = int(uGtao.renderSizeInvSize.x + 0.5);
     int rh = int(uGtao.renderSizeInvSize.y + 0.5);
+    bool halfRes = uGtao.flags.z > 0.5;
+    ivec2 rawMax = ivec2(max(int(uGtao.aoRawSizeInvSize.x + 0.5) - 1, 0),
+                         max(int(uGtao.aoRawSizeInvSize.y + 0.5) - 1, 0));
     ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
     uint localIdx = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
 
@@ -55,7 +59,8 @@ void main() {
             sN[idx] = vec3(0.0);
         } else {
             sZ[idx] = LinearizeDepth(d);
-            sAo[idx] = texelFetch(uRawAo, sp, 0).r;
+            ivec2 aoCoord = halfRes ? clamp(sp >> 1, ivec2(0), rawMax) : sp;
+            sAo[idx] = texelFetch(uRawAo, aoCoord, 0).r;
             sN[idx] = normalize(texelFetch(uNormalRoughness, sp, 0).xyz + vec3(1e-6));
         }
     }
@@ -74,15 +79,25 @@ void main() {
     }
     vec3 nC = sN[cIdx];
 
-    // 2. Pure on-chip LDS 5x5 depth+normal bilateral spatial filter (0 VRAM fetches in loop!)
+    // 2. Pure on-chip LDS depth+normal bilateral filter (0 VRAM fetches in loop!):
+    //    - Full-Res: 5x5 bilateral filter (25 taps)
+    //    - Half-Res: Exact co-located Joint Bilateral Upsample on even-coordinate half-res taps (4-9 taps!)
     float aoSum = 0.0;
     float aoSqSum = 0.0;
     float wSum = 0.0;
     float invDepthSigma = 1.0 / max(zC * 0.06, 0.03);
 
-    for (int dy = -2; dy <= 2; ++dy) {
+    int stepXY = halfRes ? 2 : 1;
+    int startX = halfRes ? (((px.x & 1) == 0) ? -2 : -1) : -2;
+    int startY = halfRes ? (((px.y & 1) == 0) ? -2 : -1) : -2;
+
+    for (int dy = startY; dy <= 2; dy += stepXY) {
+        int qy = px.y + dy;
+        if (qy < 0 || qy >= rh) continue;
         int rowBase = (cy + dy) * 12 + cx;
-        for (int dx = -2; dx <= 2; ++dx) {
+        for (int dx = startX; dx <= 2; dx += stepXY) {
+            int qx = px.x + dx;
+            if (qx < 0 || qx >= rw) continue;
             int qIdx = rowBase + dx;
             float zQ = sZ[qIdx];
             if (zQ < 0.0) continue;

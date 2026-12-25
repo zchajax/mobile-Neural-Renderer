@@ -1,0 +1,276 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common/scene_common.glsl"
+
+// Mobile FP16 (f16vec4) Temporal Neural Super-Sampling (NSS):
+// - Keeps UV/jitter/depth/motion coordinates in FP32 for crisp sub-pixel stability
+// - Runs Karis color transforms, YCoCg variance clipping, and the 12->16->4 Residual MLP
+//   in native f16vec4 with vectorized vec4 weight fetches (4x fewer SSBO loads, 2x ALU throughput
+//   and 50% VGPR pressure on ARM Immortalis/Mali, Qualcomm Adreno, Apple Silicon, and RTX!)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uLowResColor;
+layout(set = 0, binding = 1) uniform sampler2D uHistoryColor;
+layout(set = 0, binding = 2) uniform sampler2D uMotionVectors;
+layout(set = 0, binding = 3) uniform sampler2D uDepth;
+layout(set = 0, binding = 4) uniform sampler2D uNormalRoughness;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOutputColor;
+
+// Packed .mnrw Tiny Residual MLP weights as 69 vec4s (276 floats = 1.1 KB, 100% L1 resident!):
+//   W1: [0..47] (16 rows x 3 vec4), b1: [48..51] (4 vec4),
+//   W2: [52..67] (4 rows x 4 vec4), b2: [68] (1 vec4)
+layout(std430, set = 0, binding = 6) readonly buffer UpscalerWeights {
+    vec4 W4[];
+};
+
+layout(push_constant) uniform UpscalePush {
+    vec4 renderSizeInvSize;
+    vec4 displaySizeInvSize;
+    vec4 params;     // x=historyValid, y=neuralStrength, z=temporalBlendMax, w=jitterX
+    vec4 jitterYPad; // x=jitterY
+} uPC;
+
+f16vec3 KarisForwardH(vec3 c32) {
+    f16vec3 c = f16vec3(clamp(c32, vec3(0.0), vec3(256.0)));
+    float16_t peak = max(c.r, max(c.g, c.b));
+    return c / (float16_t(1.0) + peak);
+}
+
+vec3 KarisInverseH(f16vec3 c) {
+    c = clamp(c, f16vec3(0.0), f16vec3(0.995));
+    float16_t peak = max(c.r, max(c.g, c.b));
+    return vec3(c) / max(1.0 - float(peak), 0.005);
+}
+
+f16vec3 RgbToYCoCgH(f16vec3 c) {
+    const float16_t q = float16_t(0.25);
+    const float16_t h = float16_t(0.5);
+    return f16vec3(
+         q * c.r + h * c.g + q * c.b,
+         h * c.r           - h * c.b,
+        -q * c.r + h * c.g - q * c.b
+    );
+}
+
+f16vec3 YCoCgToRgbH(f16vec3 y) {
+    return max(f16vec3(
+        y.x + y.y - y.z,
+        y.x + y.z,
+        y.x - y.y - y.z
+    ), f16vec3(0.0));
+}
+
+f16vec3 ClipAabbH(f16vec3 aabbMin, f16vec3 aabbMax, f16vec3 history) {
+    f16vec3 center = float16_t(0.5) * (aabbMax + aabbMin);
+    f16vec3 extents = max(float16_t(0.5) * (aabbMax - aabbMin), f16vec3(1e-3));
+    f16vec3 offset = history - center;
+    f16vec3 ts = abs(offset / extents);
+    float16_t maxT = max(ts.x, max(ts.y, ts.z));
+    if (maxT > float16_t(1.0)) {
+        return center + offset / maxT;
+    }
+    return history;
+}
+
+vec3 SampleHistorySharp(vec2 uv) {
+    vec2 texSize = uPC.displaySizeInvSize.xy;
+    vec2 invTexSize = uPC.displaySizeInvSize.zw;
+    vec2 pos = uv * texSize;
+    vec2 tc1 = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - tc1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 tc0 = (tc1 - 1.0) * invTexSize;
+    vec2 tc3 = (tc1 + 2.0) * invTexSize;
+    vec2 tc12 = (tc1 + w2 / max(w12, vec2(1e-4))) * invTexSize;
+
+    vec3 cTop    = texture(uHistoryColor, vec2(tc12.x, tc0.y)).rgb;
+    vec3 cLeft   = texture(uHistoryColor, vec2(tc0.x,  tc12.y)).rgb;
+    vec3 cCenter = texture(uHistoryColor, vec2(tc12.x, tc12.y)).rgb;
+    vec3 cRight  = texture(uHistoryColor, vec2(tc3.x,  tc12.y)).rgb;
+    vec3 cBot    = texture(uHistoryColor, vec2(tc12.x, tc3.y)).rgb;
+
+    vec3 res = cTop    * (w12.x * w0.y) +
+               cLeft   * (w0.x  * w12.y) +
+               cCenter * (w12.x * w12.y) +
+               cRight  * (w3.x  * w12.y) +
+               cBot    * (w12.x * w3.y);
+
+    float norm = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    res /= max(norm, 1e-4);
+
+    vec3 minC = min(cCenter, min(min(cTop, cBot), min(cLeft, cRight)));
+    vec3 maxC = max(cCenter, max(max(cTop, cBot), max(cLeft, cRight)));
+    return clamp(res, max(minC, vec3(0.0)), maxC);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = ivec2(uPC.displaySizeInvSize.xy + 0.5);
+    if (px.x >= outSize.x || px.y >= outSize.y) return;
+
+    ivec2 lowSize = ivec2(uPC.renderSizeInvSize.xy + 0.5);
+    vec2 uv = (vec2(px) + 0.5) * uPC.displaySizeInvSize.zw;
+    vec2 jitterUv = vec2(uPC.params.w, uPC.jitterYPad.x);
+
+    vec2 lowCoord = clamp(uv - jitterUv, vec2(0.0), vec2(1.0)) * uPC.renderSizeInvSize.xy;
+    ivec2 baseTexel = clamp(ivec2(floor(lowCoord)), ivec2(0), lowSize - ivec2(1));
+
+    f16vec3 m1 = f16vec3(0.0);
+    f16vec3 m2 = f16vec3(0.0);
+    f16vec3 yMin = f16vec3(10.0);
+    f16vec3 yMax = f16vec3(-10.0);
+
+    f16vec3 sharpAccum = f16vec3(0.0);
+    float16_t sharpWeightSum = float16_t(0.0);
+    float minDistSq = 1e9;
+    f16vec3 nearestKaris = f16vec3(0.0);
+
+    float bestDepth = -1.0;
+    float minDepth = 1e9;
+    ivec2 bestMvTexel = baseTexel;
+    float centerDepth = texelFetch(uDepth, baseTexel, 0).r;
+
+    const float kKernelBeta = 4.2;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 t = clamp(baseTexel + ivec2(dx, dy), ivec2(0), lowSize - ivec2(1));
+            f16vec3 cKaris = KarisForwardH(texelFetch(uLowResColor, t, 0).rgb);
+            f16vec3 cYcc = RgbToYCoCgH(cKaris);
+
+            m1 += cYcc;
+            m2 += cYcc * cYcc;
+            yMin = min(yMin, cYcc);
+            yMax = max(yMax, cYcc);
+
+            vec2 dLow = (vec2(t) + 0.5) - lowCoord;
+            float distSq = dot(dLow, dLow);
+            if (distSq < minDistSq) {
+                minDistSq = distSq;
+                nearestKaris = cKaris;
+            }
+            float16_t w = float16_t(exp(-kKernelBeta * distSq));
+            sharpAccum += cKaris * w;
+            sharpWeightSum += w;
+
+            float d = texelFetch(uDepth, t, 0).r;
+            if (d > bestDepth) {
+                bestDepth = d;
+                bestMvTexel = t;
+            }
+            minDepth = min(minDepth, d);
+        }
+    }
+
+    const float16_t inv9 = float16_t(1.0 / 9.0);
+    f16vec3 currentKaris = sharpAccum / max(sharpWeightSum, float16_t(1e-4));
+    f16vec3 meanYcc = m1 * inv9;
+    f16vec3 sigmaYcc = sqrt(max(m2 * inv9 - meanYcc * meanYcc, f16vec3(0.0)));
+
+    float16_t subpixelHit = float16_t(exp(-6.0 * minDistSq));
+    f16vec3 sampleKaris = mix(currentKaris, nearestKaris, subpixelHit * float16_t(0.75));
+
+    vec2 centerMv = texelFetch(uMotionVectors, baseTexel, 0).rg;
+    vec2 dilatedMv = texelFetch(uMotionVectors, bestMvTexel, 0).rg;
+    float depthDiscont = clamp((bestDepth - minDepth) / max(bestDepth * 0.14, 1e-4), 0.0, 1.0);
+    float velDivPx = length((dilatedMv - centerMv) * uPC.displaySizeInvSize.xy);
+    bool isBgBehindFg = (centerDepth < bestDepth * 0.92) && (velDivPx > 0.75);
+
+    vec2 motion = isBgBehindFg ? centerMv : dilatedMv;
+    float motionPx = length(motion * uPC.displaySizeInvSize.xy);
+    vec2 prevUv = uv + motion;
+    bool inBounds = (uPC.params.x > 0.5) &&
+                    prevUv.x >= 0.0 && prevUv.x <= 1.0 &&
+                    prevUv.y >= 0.0 && prevUv.y <= 1.0;
+
+    f16vec3 historyKaris = inBounds
+                               ? KarisForwardH((motionPx < 0.05) ? texture(uHistoryColor, uv).rgb
+                                                                 : SampleHistorySharp(prevUv))
+                               : sampleKaris;
+    f16vec3 historyYcc = RgbToYCoCgH(historyKaris);
+
+    float16_t motionFactor = float16_t(clamp(motionPx * 0.35, 0.0, 1.0));
+    float16_t disocclude = float16_t(clamp(max(velDivPx * 0.45, depthDiscont * float(motionFactor)), 0.0, 1.0));
+    float16_t mMax = max(motionFactor, disocclude);
+    float16_t gamma = mix(float16_t(2.2), float16_t(0.75), mMax);
+
+    f16vec3 tightMin = max(yMin, meanYcc - gamma * sigmaYcc);
+    f16vec3 tightMax = min(yMax, meanYcc + gamma * sigmaYcc);
+    f16vec3 clipMin = mix(min(yMin, meanYcc - gamma * sigmaYcc), tightMin, mMax);
+    f16vec3 clipMax = mix(max(yMax, meanYcc + gamma * sigmaYcc), tightMax, mMax);
+
+    f16vec3 clippedHistKaris = YCoCgToRgbH(ClipAabbH(clipMin, clipMax, historyYcc));
+    f16vec3 meanKaris = YCoCgToRgbH(meanYcc);
+
+    vec3 nC = texelFetch(uNormalRoughness, baseTexel, 0).xyz;
+    vec3 nR = texelFetch(uNormalRoughness, clamp(baseTexel + ivec2(1, 0), ivec2(0), lowSize - ivec2(1)), 0).xyz;
+    vec3 nU = texelFetch(uNormalRoughness, clamp(baseTexel + ivec2(0, 1), ivec2(0), lowSize - ivec2(1)), 0).xyz;
+    float16_t edgeCue = float16_t(max(depthDiscont, clamp(1.0 - min(dot(nC, nR), dot(nC, nU)), 0.0, 1.0)));
+
+    float16_t baseHistWeight = inBounds ? mix(float16_t(0.95), float16_t(0.72), subpixelHit) : float16_t(0.0);
+    f16vec3 previewKaris = inBounds
+                               ? mix(sampleKaris, clippedHistKaris, baseHistWeight * (float16_t(1.0) - float16_t(0.65) * mMax))
+                               : sampleKaris;
+    f16vec3 detailFeat = previewKaris - meanKaris;
+
+    // 3. Vectorized 12 -> 16 -> 4 Tiny Residual MLP in native f16vec4 (69 vec4 loads, 64 f16vec4 dots!)
+    f16vec4 x[3];
+    x[0] = f16vec4(sampleKaris, clippedHistKaris.r);
+    x[1] = f16vec4(clippedHistKaris.gb, detailFeat.rg);
+    x[2] = f16vec4(
+        detailFeat.b,
+        clamp(sigmaYcc.x * float16_t(2.5), float16_t(0.0), float16_t(1.0)),
+        float16_t(clamp(motionPx * 0.08, 0.0, 1.0)),
+        clamp(max(edgeCue * motionFactor, disocclude), float16_t(0.0), float16_t(1.0))
+    );
+
+    f16vec4 h[4];
+    const float16_t ZERO_H = float16_t(0.0);
+    for (int og = 0; og < 4; ++og) {
+        f16vec4 b4 = f16vec4(W4[48 + og]);
+        f16vec4 out4;
+        for (int k = 0; k < 4; ++k) {
+            int row4 = (og * 4 + k) * 3;
+            float16_t acc = b4[k];
+            acc += dot(f16vec4(W4[row4 + 0]), x[0]);
+            acc += dot(f16vec4(W4[row4 + 1]), x[1]);
+            acc += dot(f16vec4(W4[row4 + 2]), x[2]);
+            out4[k] = max(acc, ZERO_H);
+        }
+        h[og] = out4;
+    }
+
+    f16vec4 b2 = f16vec4(W4[68]);
+    f16vec4 y;
+    for (int o = 0; o < 4; ++o) {
+        int row4 = 52 + o * 4;
+        float16_t acc = b2[o];
+        acc += dot(f16vec4(W4[row4 + 0]), h[0]);
+        acc += dot(f16vec4(W4[row4 + 1]), h[1]);
+        acc += dot(f16vec4(W4[row4 + 2]), h[2]);
+        acc += dot(f16vec4(W4[row4 + 3]), h[3]);
+        y[o] = acc;
+    }
+
+    float16_t learnedAlpha = float16_t(1.0 / (1.0 + exp(-float(y.w))));
+    float16_t staticRetention = mix(float16_t(0.96), float16_t(uPC.params.z), subpixelHit);
+    float16_t movingRetention = mix(float16_t(0.68), float16_t(0.18), disocclude);
+    float16_t effectiveRetention = mix(staticRetention, movingRetention, motionFactor);
+    float16_t histWeight = inBounds ? clamp(learnedAlpha * effectiveRetention, float16_t(0.0), float16_t(0.96)) : float16_t(0.0);
+
+    f16vec3 temporalKaris = mix(sampleKaris, clippedHistKaris, histWeight);
+    float16_t residualScale = float16_t(uPC.params.y) * mix(float16_t(0.55), float16_t(0.12), mMax);
+    f16vec3 neuralKaris = clamp(temporalKaris + residualScale * clamp(y.xyz, f16vec3(-0.20), f16vec3(0.20)),
+                                f16vec3(0.0), f16vec3(0.992));
+
+    imageStore(uOutputColor, px, vec4(KarisInverseH(neuralKaris), 1.0));
+}

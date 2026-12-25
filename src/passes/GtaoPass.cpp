@@ -150,6 +150,10 @@ void GtaoPass::Execute(FrameContext& fc) {
                                 (fc.settings->giMode == GiMode::NeuralGi) &&
                                 NeuralGiPass::SceneHasGiModel(fc.scene->GetPreset());
 
+    const bool halfRes = fc.settings && fc.settings->gtaoHalfRes;
+    const uint32_t rawW = halfRes ? std::max(1u, (rw + 1u) / 2u) : rw;
+    const uint32_t rawH = halfRes ? std::max(1u, (rh + 1u) / 2u) : rh;
+
     // Fast 3-ALU Reversed-Z Vulkan unproject (eliminates mat4*vec4 inside the 16-tap GTAO loop!):
     //   depth = -p[2][2] + p[3][2] / z   => z  = p[3][2] / (depth + p[2][2])
     //   ndc.x =  p[0][0] * (vx/z) - p[2][0] => vx = ((uv.x*2 - 1) + p[2][0]) / p[0][0] * z
@@ -173,16 +177,21 @@ void GtaoPass::Execute(FrameContext& fc) {
         projScaleY,
         0.0f
     };
-    ubo.flags = {neuralGiActive ? 0.0f : 1.0f, histValid ? 1.0f : 0.0f, 0.0f, 0.0f};
+    ubo.flags = {neuralGiActive ? 0.0f : 1.0f, histValid ? 1.0f : 0.0f, halfRes ? 1.0f : 0.0f, 0.0f};
+    ubo.aoRawSizeInvSize = {
+        static_cast<float>(rawW), static_cast<float>(rawH),
+        1.0f / static_cast<float>(rawW),
+        1.0f / static_cast<float>(rawH)
+    };
     rhi::UpdateBuffer(*fc.ctx, mUbos[fi], &ubo, sizeof(ubo));
 
-    // Stage 1: Horizon-based GTAO -> targets.aoRaw
+    // Stage 1: Horizon-based GTAO -> targets.aoRaw (full-res or mobile 1/4-pixel half-res!)
     rhi::TransitionImage(fc.cmd, targets.aoRaw, VK_IMAGE_LAYOUT_GENERAL,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 
     vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mGtaoPipeline);
     vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mGtaoPipeLayout, 0, 1, &mGtaoSets[fi], 0, nullptr);
-    vkCmdDispatch(fc.cmd, (rw + 7) / 8, (rh + 7) / 8, 1);
+    vkCmdDispatch(fc.cmd, (rawW + 7) / 8, (rawH + 7) / 8, 1);
 
     // Stage 2: Edge-aware 5x5 bilateral + temporal reprojection denoise -> targets.aoBuffer
     rhi::TransitionImage(fc.cmd, targets.aoRaw, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
