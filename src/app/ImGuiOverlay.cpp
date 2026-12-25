@@ -541,7 +541,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
 
                     ImGui::Separator();
                     const char* neuralModes[] = {
-                        "Off (Standard Pipeline)",
+                        "Off (Standard Hardware Upscale)",
                         "Temporal Neural Upscale (NSS)",
                         "Inline Material / Post MLP"
                     };
@@ -695,12 +695,15 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
         const float splitX = w * settings.splitPosition;
         const float yTop = pad + barSize.y + 8.0f * mUiScale;
 
-        const char* leftLabel = "Baseline (Low-Res)";
-        const char* rightLabel = (settings.neuralMode == NeuralMode::TemporalUpscale)
-                                     ? "Neural Upscale (NSS)"
-                                     : (settings.neuralMode == NeuralMode::InlineMaterialMlp
-                                            ? "Inline Material / GI MLP"
-                                            : (settings.enableTaa ? "Mobile TAA" : "Baseline (Off)"));
+        const bool giSplitActive = settings.giShowBaselineSplit && settings.giMode == GiMode::NeuralGi;
+        const char* leftLabel = giSplitActive ? "Direct Only (No GI)" : "Baseline (Low-Res)";
+        const char* rightLabel = giSplitActive
+                                     ? "With Neural GI"
+                                     : ((settings.neuralMode == NeuralMode::TemporalUpscale)
+                                            ? "Neural Upscale (NSS)"
+                                            : (settings.neuralMode == NeuralMode::InlineMaterialMlp
+                                                   ? "Inline Material / GI MLP"
+                                                   : (settings.enableTaa ? "Mobile TAA" : "Standard Upscale")));
 
         ImVec2 lSz = ImGui::CalcTextSize(leftLabel);
         ImVec2 rSz = ImGui::CalcTextSize(rightLabel);

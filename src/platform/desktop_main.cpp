@@ -76,7 +76,7 @@ void PrintHelp() {
         "  --tod                                   Enable dynamic Time-Of-Day (Sun + Shadows + GI)\n"
         "  --tod-hour <5.0..20.0>                  Enable TOD at exact solar hour (e.g. 6.4, 12.0, 17.4, 19.5)\n"
         "  --tod-auto                              Enable automatic Time-Of-Day progression\n"
-        "  --mode <off|upscale|mlp>Neural pass mode (default upscale)\n"
+        "  --mode <off|upscale|mlp>                Neural upscale/post pass mode (default off)\n"
         "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error|gi|ao|ibl>\n"
         "  --weights-upscaler <f>  Load .mnrw upscaler weights\n"
         "  --weights-mlp <f>       Load .mnrw inline MLP weights\n"

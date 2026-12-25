@@ -124,12 +124,12 @@ private:
     float mAppliedRenderScale = 0.5f;
     int mAppliedGiGridScaleMode = 0;
     bool mAppliedGiInt8Lightmap = false;
-    NeuralMode mLastNeuralMode = NeuralMode::TemporalUpscale;
+    NeuralMode mLastNeuralMode = NeuralMode::Off;
     GiMode mLastGiMode = GiMode::NeuralGi;
     bool mLastGtaoEnabled = true;
     bool mLastShadowsEnabled = true;
     bool mLastTaaEnabled = false;
-    bool mLastViewUsedJitter = true;
+    bool mLastViewUsedJitter = false;
     bool mIndirectGiHasData = false;
     VkExtent2D mPendingExtent{1280, 720};
     bool mPendingResize = false;

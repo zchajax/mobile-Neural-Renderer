@@ -170,7 +170,7 @@ def main() -> int:
             ("Cornell | Specular IBL",   "cornell_ibl.png",        ["--scene", "cornell", "--gi-backend", "gpu", "--view", "ibl"]),
             ("Cornell | Final",          "cornell_final.png",      ["--scene", "cornell", "--gi-backend", "gpu", "--view", "final"]),
             ("Studio NSS | AO",          "nss_ao.png",             ["--scene", "nss", "--view", "ao"]),
-            ("Studio NSS | Final",       "nss_final.png",          ["--scene", "nss", "--view", "final"]),
+            ("Studio NSS | Opt-in NSS",  "nss_final.png",          ["--scene", "nss", "--mode", "upscale", "--view", "final"]),
             ("Materials | Specular IBL", "materials_ibl.png",      ["--scene", "materials", "--view", "ibl"]),
             ("Materials | Final",        "materials_final.png",    ["--scene", "materials", "--view", "final"]),
         ]
@@ -273,7 +273,7 @@ def main() -> int:
             ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "dml", "--view", "ao"],
         )
         check_gate(
-            failures, "Flicker: Debug AO (Default NSS+DML)",
+            failures, "Flicker: Debug AO (Default StdUpscale+DML)",
             m_ao < 0.0001 and max_ao <= 0.005,
             f"mean={m_ao:.5f}, p99={p99_ao:.4f}, max={max_ao:.4f}, >0.03={gt_ao:.3f}%",
         )
@@ -283,7 +283,7 @@ def main() -> int:
             ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "dml", "--view", "gi"],
         )
         check_gate(
-            failures, "Flicker: Debug GI (Default NSS+DML Async)",
+            failures, "Flicker: Debug GI (Default StdUpscale+DML)",
             m_gi < 0.0002 and max_gi <= 0.008,
             f"mean={m_gi:.5f}, p99={p99_gi:.4f}, max={max_gi:.4f}, >0.03={gt_gi:.3f}%",
         )
@@ -293,7 +293,7 @@ def main() -> int:
             ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "dml", "--view", "ibl"],
         )
         check_gate(
-            failures, "Flicker: Debug IBL (Default NSS+DML)",
+            failures, "Flicker: Debug IBL (Default StdUpscale+DML)",
             m_ibl < 0.0005 and p99_ibl <= 0.005,
             f"mean={m_ibl:.5f}, p99={p99_ibl:.4f}, max={max_ibl:.4f}, >0.03={gt_ibl:.3f}%",
         )
@@ -303,9 +303,19 @@ def main() -> int:
             ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "dml", "--view", "final"],
         )
         check_gate(
-            failures, "Flicker: Final Composite (Default NSS+DML)",
+            failures, "Flicker: Final Composite (Default StdUpscale)",
             m_fin < 0.0025 and p99_fin <= 0.025,
             f"mean={m_fin:.5f}, p99={p99_fin:.4f}, max={max_fin:.4f}, >0.03={gt_fin:.3f}%",
+        )
+
+        m_nss, p99_nss, max_nss, gt_nss = measure_flicker(
+            exe, work_dir, "final_nss",
+            ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--mode", "upscale", "--gi-backend", "dml", "--view", "final"],
+        )
+        check_gate(
+            failures, "Flicker: Final Composite (Opt-in NSS+DML)",
+            m_nss < 0.0025 and p99_nss <= 0.025,
+            f"mean={m_nss:.5f}, p99={p99_nss:.4f}, max={max_nss:.4f}, >0.03={gt_nss:.3f}%",
         )
 
         print("\n=== 4. Red-Team Edge-Case & Stability Gates ===")
