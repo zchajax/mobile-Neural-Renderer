@@ -76,7 +76,7 @@ private:
         glm::vec4 gridAndRenderSize;  // xy = giGrid, zw = renderExtent
         glm::vec4 todSunDirSkyR;      // xyz = sunDir, w = skyRadiance.r
         glm::vec4 todSunRadSkyB;      // xyz = sunRadiance / 3.5, w = skyRadiance.b
-        glm::vec4 uv2Params;          // x = hasUv2Lightmap (1.0/0.0), y = lmRes, zw = unused
+        glm::vec4 uv2Params;          // x = hasUv2Lightmap (1.0/0.0), y = lmRes, z = inTensorFmt, w = outTensorFmt
         glm::vec4 lmScale[3];         // Per-channel dequantization scale (1.0 for FP16, range for INT8 RGBA8_UNORM)
         glm::vec4 lmBias[3];          // Per-channel dequantization bias  (0.0 for FP16, min   for INT8 RGBA8_UNORM)
         glm::vec4 resolveSizeAndInv;  // xy = resolveExtent (capped <= 960x540), zw = 1 / resolveExtent
@@ -153,6 +153,8 @@ private:
     bool mLightmapIsInt8Format = false;
     bool mUseInt8Lightmap = false;
     int mGridScaleMode = 0;
+    uint32_t mInTensorFormatCode = 0;  // 0=FP32 NCHW, 1=FP16 NHWC, 2=FP16 NCHW
+    uint32_t mOutTensorFormatCode = 0;
     bool mHasUv2Lightmap = false;
     ScenePreset mActiveScenePreset = ScenePreset::CornellBox_GI;
 };

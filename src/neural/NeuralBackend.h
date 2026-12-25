@@ -33,6 +33,23 @@ enum class NeuralDType : uint32_t {
     Int8 = 2
 };
 
+enum class NeuralTensorLayout : uint32_t {
+    NCHW = 0,
+    NHWC = 1
+};
+
+// Preferred hardware tensor format & zero-copy transport negotiated with active INeuralRuntime
+struct NeuralTensorSpec {
+    NeuralDType dtype = NeuralDType::Float32;
+    NeuralTensorLayout layout = NeuralTensorLayout::NCHW;
+    bool prefersZeroCopyHandle = false;
+
+    bool operator==(const NeuralTensorSpec& o) const {
+        return dtype == o.dtype && layout == o.layout && prefersZeroCopyHandle == o.prefersZeroCopyHandle;
+    }
+    bool operator!=(const NeuralTensorSpec& o) const { return !(*this == o); }
+};
+
 inline const char* NeuralBackendName(NeuralBackendKind kind) {
     switch (kind) {
         case NeuralBackendKind::Auto: return "Auto (NPU -> GPU Fallback)";
@@ -74,8 +91,9 @@ inline NeuralBackendKind BackendPrefIndexToKind(int pref) {
 
 struct NeuralTensorDesc {
     std::string name;
-    std::array<int64_t, 4> shape{1, 1, 1, 1}; // Standard NCHW: [N, C, H, W]
+    std::array<int64_t, 4> shape{1, 1, 1, 1}; // Logical NCHW dimensions: [N, C, H, W]
     NeuralDType dtype = NeuralDType::Float32;
+    NeuralTensorLayout layout = NeuralTensorLayout::NCHW;
 
     size_t ElementCount() const {
         size_t n = 1;
@@ -90,18 +108,28 @@ struct NeuralTensorDesc {
     }
 
     size_t ByteSize() const { return ElementCount() * ElementBytes(); }
+
+    // Shader-side encoding passed via UBO (0 = FP32 NCHW, 1 = FP16 NHWC, 2 = FP16 NCHW)
+    uint32_t ShaderFormatCode() const {
+        if (dtype == NeuralDType::Float16) {
+            return (layout == NeuralTensorLayout::NHWC) ? 1u : 2u;
+        }
+        return 0u;
+    }
 };
 
 // Cross-accelerator tensor buffer abstraction:
-// - Desktop: persistently mapped Vulkan SSBO (host-visible staging / external win32 handle)
-// - Android: ready for AHardwareBuffer <-> VK_ANDROID_external_memory_android_hardware_buffer
-// - iOS:     ready for IOSurface / CVPixelBuffer <-> MoltenVK shared memory
+// - Desktop: persistently mapped Vulkan SSBO (host-visible VMA buffer)
+// - Android: AHardwareBuffer <-> VK_ANDROID_external_memory_android_hardware_buffer (zero-copy DMA-BUF)
+// - iOS:     IOSurface <-> MoltenVK VK_EXT_external_memory_host / unified MTLStorageModeShared
 struct NeuralTensorBuffer {
     NeuralTensorDesc desc;
     GpuBuffer gpuBuffer;
     void* nativeSharedHandle = nullptr; // AHardwareBuffer* on Android, IOSurfaceRef on iOS
+    bool isZeroCopyHandle = false;
 
     bool IsValid() const { return gpuBuffer.IsValid(); }
+    void* RawHostPtr() const { return gpuBuffer.mapped; }
     float* HostPtr() const { return static_cast<float*>(gpuBuffer.mapped); }
 };
 
@@ -123,12 +151,14 @@ struct NeuralFeatureStats {
     NeuralBackendKind activeBackend = NeuralBackendKind::VulkanComputeFallback;
     NeuralExecMode execMode = NeuralExecMode::AsyncPipelined;
     bool usingNpuPath = false;
+    bool usingZeroCopy = false;
     uint32_t gridWidth = 0;
     uint32_t gridHeight = 0;
     float lastInferMs = 0.0f;
     float avgInferMs = 0.0f;
     std::string modelSource = "None";
     std::string activeDeviceDetail;
+    std::string tensorMemoryPath;
     std::string fallbackReason;
 };
 

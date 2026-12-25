@@ -29,6 +29,9 @@ struct HardwareCapabilities {
     bool supportsCooperativeVector = false;
     bool supportsArmTensors = false;
     bool supportsArmDataGraph = false;
+    bool supportsAndroidHardwareBuffer = false;
+    bool supportsExternalMemoryForeign = false;
+    bool supportsExternalMemoryHost = false;
     bool supportsTimestampQueries = false;
 
     uint32_t subgroupSize = 32;
@@ -80,6 +83,14 @@ public:
     bool IsHeadless() const { return mHeadless; }
     bool HasDebugUtils() const { return mHasDebugUtils; }
 
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID GetPfnGetAhbProperties() const { return mPfnGetAhbProperties; }
+    PFN_vkGetMemoryAndroidHardwareBufferANDROID GetPfnGetMemoryAhb() const { return mPfnGetMemoryAhb; }
+#endif
+#if defined(MNR_PLATFORM_IOS)
+    PFN_vkGetMemoryHostPointerPropertiesEXT GetPfnGetMemoryHostPointerProperties() const { return mPfnGetMemoryHostPointerProperties; }
+#endif
+
     // Recreate surface on Android resume (APP_CMD_INIT_WINDOW)
     void SetSurface(VkSurfaceKHR newSurface);
 
@@ -109,6 +120,13 @@ private:
     PFN_vkCmdBeginDebugUtilsLabelEXT mPfnCmdBeginDebugUtilsLabel = nullptr;
     PFN_vkCmdEndDebugUtilsLabelEXT mPfnCmdEndDebugUtilsLabel = nullptr;
     PFN_vkSetDebugUtilsObjectNameEXT mPfnSetDebugUtilsObjectName = nullptr;
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID mPfnGetAhbProperties = nullptr;
+    PFN_vkGetMemoryAndroidHardwareBufferANDROID mPfnGetMemoryAhb = nullptr;
+#endif
+#if defined(MNR_PLATFORM_IOS)
+    PFN_vkGetMemoryHostPointerPropertiesEXT mPfnGetMemoryHostPointerProperties = nullptr;
+#endif
     HardwareCapabilities mCaps;
 };
 

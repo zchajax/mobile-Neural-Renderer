@@ -515,6 +515,14 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                 } else {
                                     ImGui::Text("GPU Fallback Grid %ux%u", t.giStats.gridWidth, t.giStats.gridHeight);
                                 }
+                                if (!t.giStats.tensorMemoryPath.empty()) {
+                                    ImVec4 memCol = t.giStats.usingZeroCopy
+                                                        ? ImVec4(0.35f, 0.98f, 0.65f, 1.0f)
+                                                        : ImVec4(0.70f, 0.76f, 0.84f, 1.0f);
+                                    ImGui::PushStyleColor(ImGuiCol_Text, memCol);
+                                    ImGui::TextWrapped("Tensor I/O: %s", t.giStats.tensorMemoryPath.c_str());
+                                    ImGui::PopStyleColor();
+                                }
                                 if (t.giHasUv2Lightmap && t.giLightmapRes > 0) {
                                     ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.85f, 1.0f),
                                                        "Spatial: UV2 %ux%u %s (%.0f KB) + Probe",
@@ -644,6 +652,9 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         ImGui::Text("FP16=%d INT8=%d 16BitBuf=%d", caps.supportsFloat16, caps.supportsInt8, caps.supportsStorage16Bit);
                         ImGui::Text("CoopMat=%d CoopVec=%d ARM_Graph=%d",
                                     caps.supportsCooperativeMatrix, caps.supportsCooperativeVector, caps.supportsArmDataGraph);
+                        ImGui::Text("ZeroCopy: AHB=%d ForeignQ=%d HostExt=%d",
+                                    caps.supportsAndroidHardwareBuffer, caps.supportsExternalMemoryForeign,
+                                    caps.supportsExternalMemoryHost);
                         if (!t.runtimeProbes.empty()) {
                             ImGui::Separator();
                             ImGui::TextDisabled("NPU / Neural Runtimes:");

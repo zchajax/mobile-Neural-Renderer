@@ -7,6 +7,10 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(MNR_PLATFORM_ANDROID)
+#include <android/hardware_buffer.h>
+#endif
+
 namespace mnr::rhi {
 
 GpuBuffer CreateBuffer(VulkanContext& ctx, VkDeviceSize size, VkBufferUsageFlags usage,
@@ -65,7 +69,9 @@ GpuBuffer CreateDeviceBufferWithData(VulkanContext& ctx, const void* data, VkDev
 void UpdateBuffer(VulkanContext& ctx, GpuBuffer& dst, const void* data, VkDeviceSize size) {
     if (dst.mapped) {
         std::memcpy(dst.mapped, data, static_cast<size_t>(size));
-        vmaFlushAllocation(ctx.GetAllocator(), dst.allocation, 0, size);
+        if (dst.allocation != VK_NULL_HANDLE) {
+            vmaFlushAllocation(ctx.GetAllocator(), dst.allocation, 0, size);
+        }
         return;
     }
     GpuBuffer staging = CreateBuffer(ctx, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -84,10 +90,248 @@ void UpdateBuffer(VulkanContext& ctx, GpuBuffer& dst, const void* data, VkDevice
 
 void DestroyBuffer(VulkanContext& ctx, GpuBuffer& buf) {
     if (buf.handle != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(ctx.GetAllocator(), buf.handle, buf.allocation);
+        if (buf.externalMemory != VK_NULL_HANDLE) {
+            VkDevice dev = ctx.GetDevice();
+            if (buf.mapped) {
+                // External memory buffers created via VK_EXT_external_memory_host keep host ownership
+                // outside Vulkan (unmapped on IOSurface release); only unmap if VMA/Vk mapped it.
+                // (No vkMapMemory is called on AHB/host-imported buffers, so mapped is either null or external ptr.)
+                buf.mapped = nullptr;
+            }
+            vkDestroyBuffer(dev, buf.handle, nullptr);
+            vkFreeMemory(dev, buf.externalMemory, nullptr);
+        } else {
+            vmaDestroyBuffer(ctx.GetAllocator(), buf.handle, buf.allocation);
+        }
         buf = GpuBuffer{};
     }
 }
+
+bool CreateExternalAhbBuffer(VulkanContext& ctx, VkDeviceSize byteSize, VkBufferUsageFlags usage,
+                             GpuBuffer& outBuf, void** outAhbHandle, const char* debugName) {
+    outBuf = GpuBuffer{};
+    if (outAhbHandle) *outAhbHandle = nullptr;
+#if defined(MNR_PLATFORM_ANDROID) && defined(VK_USE_PLATFORM_ANDROID_KHR)
+    if (!ctx.GetCaps().supportsAndroidHardwareBuffer || !ctx.GetPfnGetAhbProperties() || byteSize == 0) {
+        return false;
+    }
+
+    const VkBufferUsageFlags finalUsage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+    // Vulkan spec VUID-VkBufferCreateInfo-pNext-00920: verify AHB buffer import is supported for this usage
+    VkPhysicalDeviceExternalBufferInfo extQuery{};
+    extQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+    extQuery.usage = finalUsage;
+    extQuery.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    VkExternalBufferProperties extProps{};
+    extProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+    vkGetPhysicalDeviceExternalBufferProperties(ctx.GetPhysicalDevice(), &extQuery, &extProps);
+    if ((extProps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) == 0) {
+        MNR_LOG_WARN("Driver does not advertise IMPORTABLE support for AHardwareBuffer VkBuffer (features=0x%x)",
+                     extProps.externalMemoryProperties.externalMemoryFeatures);
+        return false;
+    }
+
+    // Page-align BLOB width (4096 B) for ION/DMA-BUF & NPU hardware burst alignment
+    const VkDeviceSize alignedBytes = (byteSize + 4095ull) & ~4095ull;
+    if (alignedBytes > 0x7FFFFFFFull) {
+        return false;
+    }
+
+    // Try GPU_DATA_BUFFER + CPU flags first (broadest compatibility with NNAPI/QNN/Mali/Adreno);
+    // fall back to GPU_DATA_BUFFER-only if vendor gralloc restricts combined flags.
+    const uint64_t usageCandidates[2] = {
+        AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
+            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+            AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+        AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER
+    };
+
+    VkDevice dev = ctx.GetDevice();
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(ctx.GetPhysicalDevice(), &memProps);
+    auto pfnGetAhbProps = ctx.GetPfnGetAhbProperties();
+
+    for (uint64_t ahbUsage : usageCandidates) {
+        AHardwareBuffer_Desc ahbDesc{};
+        ahbDesc.width = static_cast<uint32_t>(alignedBytes);
+        ahbDesc.height = 1;
+        ahbDesc.layers = 1;
+        ahbDesc.format = AHARDWAREBUFFER_FORMAT_BLOB;
+        ahbDesc.usage = ahbUsage;
+
+        AHardwareBuffer* ahb = nullptr;
+        if (AHardwareBuffer_allocate(&ahbDesc, &ahb) != 0 || !ahb) {
+            continue;
+        }
+
+        VkAndroidHardwareBufferPropertiesANDROID ahbProps{};
+        ahbProps.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+        if (pfnGetAhbProps(dev, ahb, &ahbProps) != VK_SUCCESS ||
+            ahbProps.allocationSize < byteSize || ahbProps.memoryTypeBits == 0) {
+            AHardwareBuffer_release(ahb);
+            continue;
+        }
+
+        VkExternalMemoryBufferCreateInfo extBufInfo{};
+        extBufInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        extBufInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.pNext = &extBufInfo;
+        bci.size = alignedBytes;
+        bci.usage = finalUsage;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VkBuffer vkBuf = VK_NULL_HANDLE;
+        if (vkCreateBuffer(dev, &bci, nullptr, &vkBuf) != VK_SUCCESS) {
+            AHardwareBuffer_release(ahb);
+            continue;
+        }
+
+        VkBufferMemoryRequirementsInfo2 reqInfo{};
+        reqInfo.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+        reqInfo.buffer = vkBuf;
+        VkMemoryDedicatedRequirements dedReqs{};
+        dedReqs.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+        VkMemoryRequirements2 memReqs2{};
+        memReqs2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        memReqs2.pNext = &dedReqs;
+        vkGetBufferMemoryRequirements2(dev, &reqInfo, &memReqs2);
+
+        // If driver requires dedicated allocation and padded ahbProps.allocationSize > memReqs2.size,
+        // recreate VkBuffer at ahbProps.allocationSize so VUID-VkMemoryDedicatedAllocateInfo-buffer-01436 holds.
+        if (dedReqs.requiresDedicatedAllocation && ahbProps.allocationSize != memReqs2.memoryRequirements.size) {
+            vkDestroyBuffer(dev, vkBuf, nullptr);
+            vkBuf = VK_NULL_HANDLE;
+            bci.size = ahbProps.allocationSize;
+            if (vkCreateBuffer(dev, &bci, nullptr, &vkBuf) != VK_SUCCESS) {
+                AHardwareBuffer_release(ahb);
+                continue;
+            }
+            reqInfo.buffer = vkBuf;
+            vkGetBufferMemoryRequirements2(dev, &reqInfo, &memReqs2);
+        }
+
+        if (ahbProps.allocationSize < memReqs2.memoryRequirements.size) {
+            vkDestroyBuffer(dev, vkBuf, nullptr);
+            AHardwareBuffer_release(ahb);
+            continue;
+        }
+
+        const uint32_t validTypeBits = ahbProps.memoryTypeBits & memReqs2.memoryRequirements.memoryTypeBits;
+        uint32_t chosenType = UINT32_MAX;
+        // Prefer DEVICE_LOCAL (unified SoC DRAM) with HOST_COHERENT when available
+        for (uint32_t pass = 0; pass < 3 && chosenType == UINT32_MAX; ++pass) {
+            for (uint32_t t = 0; t < memProps.memoryTypeCount; ++t) {
+                if ((validTypeBits & (1u << t)) == 0) continue;
+                const VkMemoryPropertyFlags pf = memProps.memoryTypes[t].propertyFlags;
+                if (pass == 0 && (pf & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                                     (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                    chosenType = t;
+                    break;
+                }
+                if (pass == 1 && (pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                    chosenType = t;
+                    break;
+                }
+                if (pass == 2) {
+                    chosenType = t;
+                    break;
+                }
+            }
+        }
+        if (chosenType == UINT32_MAX) {
+            vkDestroyBuffer(dev, vkBuf, nullptr);
+            AHardwareBuffer_release(ahb);
+            continue;
+        }
+
+        VkImportAndroidHardwareBufferInfoANDROID importInfo{};
+        importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
+        importInfo.buffer = ahb;
+
+        VkMemoryDedicatedAllocateInfo dedAlloc{};
+        dedAlloc.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedAlloc.buffer = vkBuf;
+        if (dedReqs.requiresDedicatedAllocation) {
+            // VUID-vkBindBufferMemory-buffer-01444 & VUID-VkMemoryDedicatedAllocateInfo-buffer-01436
+            if (ahbProps.allocationSize != memReqs2.memoryRequirements.size) {
+                vkDestroyBuffer(dev, vkBuf, nullptr);
+                AHardwareBuffer_release(ahb);
+                continue;
+            }
+            importInfo.pNext = &dedAlloc;
+        }
+
+        VkMemoryAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.pNext = &importInfo;
+        allocInfo.allocationSize = ahbProps.allocationSize;
+        allocInfo.memoryTypeIndex = chosenType;
+
+        VkDeviceMemory devMem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(dev, &allocInfo, nullptr, &devMem) != VK_SUCCESS) {
+            vkDestroyBuffer(dev, vkBuf, nullptr);
+            AHardwareBuffer_release(ahb);
+            continue;
+        }
+
+        if (vkBindBufferMemory(dev, vkBuf, devMem, 0) != VK_SUCCESS) {
+            vkDestroyBuffer(dev, vkBuf, nullptr);
+            vkFreeMemory(dev, devMem, nullptr);
+            AHardwareBuffer_release(ahb);
+            continue;
+        }
+
+        outBuf.handle = vkBuf;
+        outBuf.allocation = VK_NULL_HANDLE;
+        outBuf.externalMemory = devMem;
+        outBuf.size = bci.size;
+        outBuf.mapped = nullptr;
+        outBuf.usesForeignQueue = ctx.GetCaps().supportsExternalMemoryForeign;
+        if (debugName) {
+            ctx.SetObjectName(VK_OBJECT_TYPE_BUFFER, reinterpret_cast<uint64_t>(vkBuf), debugName);
+        }
+        if (outAhbHandle) {
+            *outAhbHandle = ahb; // Caller owns this reference and releases via ReleaseExternalAhbHandle()
+        } else {
+            AHardwareBuffer_release(ahb);
+        }
+        return true;
+    }
+    return false;
+#else
+    (void)ctx; (void)byteSize; (void)usage; (void)debugName;
+    return false;
+#endif
+}
+
+void ReleaseExternalAhbHandle(void*& ahbHandle) {
+#if defined(MNR_PLATFORM_ANDROID)
+    if (ahbHandle) {
+        AHardwareBuffer_release(static_cast<AHardwareBuffer*>(ahbHandle));
+        ahbHandle = nullptr;
+    }
+#else
+    ahbHandle = nullptr;
+#endif
+}
+
+#if !defined(MNR_PLATFORM_IOS)
+bool CreateExternalIosSurfaceBuffer(VulkanContext& ctx, VkDeviceSize byteSize, VkBufferUsageFlags usage,
+                                    GpuBuffer& outBuf, void** outIoSurfaceHandle, const char* debugName) {
+    (void)ctx; (void)byteSize; (void)usage; (void)debugName;
+    outBuf = GpuBuffer{};
+    if (outIoSurfaceHandle) *outIoSurfaceHandle = nullptr;
+    return false;
+}
+
+void ReleaseExternalIosSurfaceHandle(void*& ioSurfaceHandle) {
+    ioSurfaceHandle = nullptr;
+}
+#endif
 
 GpuImage CreateImage2D(VulkanContext& ctx, uint32_t width, uint32_t height, VkFormat format,
                        VkImageUsageFlags usage, VkImageAspectFlags aspect, const char* debugName) {

@@ -69,14 +69,19 @@ protected:
                                 VkExtent2D gridExtent, const glm::mat4& tensorViewProj) = 0;
 
     // Helper for subclasses needing to invalidate async history on scene switch
-    void ResetAsyncPipeline(NeuralJobScheduler* scheduler);
+    void ResetAsyncPipeline(NeuralJobScheduler* scheduler, VulkanContext* ctx = nullptr);
 
     VkExtent2D mGridExtent{64, 36};
     NeuralFeatureStats mStats;
 
 private:
-    void AllocateTensorSlots(VulkanContext& ctx, VkExtent2D gridExtent);
+    void AllocateTensorSlots(VulkanContext& ctx, VkExtent2D gridExtent,
+                             const NeuralTensorSpec& inSpec, const NeuralTensorSpec& outSpec);
     void DestroyTensorSlots(VulkanContext& ctx);
+    NeuralBufferView MakeBufferView(const NeuralTensorBuffer& slot, uint32_t slotIdx) const;
+    void TryBindZeroCopySlots(VulkanContext& ctx);
+    void FlushTensorForGpu(VulkanContext& ctx, const NeuralTensorBuffer& slot) const;
+    void InvalidateTensorForCpu(VulkanContext& ctx, const NeuralTensorBuffer& slot) const;
     void ApplyRuntimePackage(VulkanContext& ctx, const NeuralRuntimeManager* runtimeMgr,
                              NeuralJobScheduler* scheduler, const NeuralModelPackage& pkg,
                              NeuralBackendKind preference);
@@ -84,12 +89,25 @@ private:
     void InsertComputeBufferBarrier(VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize size,
                                     VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
                                     VkPipelineStageFlags dstStage, VkAccessFlags dstAccess);
+    void ReleaseBufferToExternal(VkCommandBuffer cmd, const NeuralTensorBuffer& slot,
+                                 bool& releasedFlag, VkAccessFlags srcWriteAccess);
+    void AcquireBufferFromExternal(VkCommandBuffer cmd, const NeuralTensorBuffer& slot,
+                                   bool& releasedFlag, VkAccessFlags dstAccess);
 
     std::array<NeuralTensorBuffer, kSlotCount> mInputSlots;
     std::array<NeuralTensorBuffer, kSlotCount> mOutputSlots;
     std::array<uint64_t, kSlotCount> mSlotJobTokens{0, 0, 0};
     std::array<std::atomic<bool>, kSlotCount> mSlotHasOutput{};
     std::array<glm::mat4, kSlotCount> mSlotViewProj{glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f)};
+    std::array<bool, kSlotCount> mInReleasedToForeign{false, false, false};
+    std::array<bool, kSlotCount> mOutReleasedToForeign{false, false, false};
+
+    NeuralTensorSpec mAllocatedInSpec{};
+    NeuralTensorSpec mAllocatedOutSpec{};
+    bool mSupportsForeignQueue = false;
+    uint32_t mGraphicsQueueFamily = 0;
+    bool mZeroCopySlotsBound = false;
+    bool mZeroCopyAllocFailed = false;
 
     std::unique_ptr<INeuralRuntime> mRuntime;
     std::string mLoadedFeatureId;

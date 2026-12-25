@@ -22,7 +22,7 @@ layout(set = 0, binding = 0) uniform GiParamsUBO {
 } uGi;
 
 layout(std430, set = 0, binding = 1) readonly buffer InputTensorSSBO {
-    float uInTensor[]; // NCHW [1, 32, giH, giW]
+    uint uInTensorU32[]; // 0=FP32 NCHW, 1=FP16 NHWC, 2=FP16 NCHW
 };
 
 layout(std430, set = 0, binding = 2) readonly buffer GiWeightsSSBO {
@@ -30,8 +30,10 @@ layout(std430, set = 0, binding = 2) readonly buffer GiWeightsSSBO {
 };
 
 layout(std430, set = 0, binding = 3) writeonly buffer OutputTensorSSBO {
-    float uOutTensor[]; // NCHW [1, 3, giH, giW]
+    uint uOutTensorU32[]; // 0=FP32 NCHW, 1=FP16 NHWC, 2=FP16 NCHW
 };
+
+shared vec3 sOutOdd[32];
 
 const uint OFF_W1 = 0u;      // [64, 32] = 2048
 const uint OFF_B1 = 2048u;   // [64]
@@ -42,100 +44,151 @@ const uint OFF_B3 = 10368u;  // [64]
 const uint OFF_W4 = 10432u;  // [3,  64] = 192
 const uint OFF_B4 = 10624u;  // [3]  -> total = 10627 floats
 
+float ReadInCh(uint c, uint idx, uint stride, uint fmt) {
+    if (fmt == 0u) {
+        return uintBitsToFloat(uInTensorU32[c * stride + idx]);
+    } else if (fmt == 1u) {
+        vec2 h = unpackHalf2x16(uInTensorU32[idx * 16u + (c >> 1u)]);
+        return ((c & 1u) == 0u) ? h.x : h.y;
+    } else {
+        uint e = c * stride + idx;
+        vec2 h = unpackHalf2x16(uInTensorU32[e >> 1u]);
+        return ((e & 1u) == 0u) ? h.x : h.y;
+    }
+}
+
 void main() {
     uint gx = gl_GlobalInvocationID.x;
     uint gy = gl_GlobalInvocationID.y;
     uint giW = uint(uGi.gridAndRenderSize.x + 0.5);
     uint giH = uint(uGi.gridAndRenderSize.y + 0.5);
-    if (gx >= giW || gy >= giH) return;
+    uint inFmt = uint(uGi.uv2Params.z + 0.5);
+    uint outFmt = uint(uGi.uv2Params.w + 0.5);
+
+    bool inBounds = (gx < giW && gy < giH);
+    if (!inBounds && outFmt == 0u) return;
 
     uint stride = giW * giH;
     uint pixIdx = gy * giW + gx;
+    vec3 outRgb = vec3(0.0);
 
-    // Sky early-out: gi_pack.comp writes N=(0,0,0) for depth<=1e-5 sky pixels
-    vec3 nCheck = vec3(
-        uInTensor[3u * stride + pixIdx],
-        uInTensor[4u * stride + pixIdx],
-        uInTensor[5u * stride + pixIdx]
-    );
-    if (dot(nCheck, nCheck) < 0.01) {
-        uOutTensor[0u * stride + pixIdx] = 0.0;
-        uOutTensor[1u * stride + pixIdx] = 0.0;
-        uOutTensor[2u * stride + pixIdx] = 0.0;
-        return;
-    }
-
-    vec4 x[8];
-    for (uint g = 0u; g < 8u; ++g) {
-        uint c0 = g * 4u;
-        x[g] = vec4(
-            uInTensor[(c0 + 0u) * stride + pixIdx],
-            uInTensor[(c0 + 1u) * stride + pixIdx],
-            uInTensor[(c0 + 2u) * stride + pixIdx],
-            uInTensor[(c0 + 3u) * stride + pixIdx]
+    if (inBounds) {
+        // Sky early-out: gi_pack.comp writes N=(0,0,0) for depth<=1e-5 sky pixels
+        vec3 nCheck = vec3(
+            ReadInCh(3u, pixIdx, stride, inFmt),
+            ReadInCh(4u, pixIdx, stride, inFmt),
+            ReadInCh(5u, pixIdx, stride, inFmt)
         );
-    }
-
-    // Ping-pong hidden activation buffers (16 x vec4 = 64 floats each -> 33% fewer VGPRs!)
-    vec4 hA[16];
-    vec4 hB[16];
-
-    // Layer 1: 32 -> 64 + ReLU (writes hA)
-    for (uint og = 0u; og < 16u; ++og) {
-        vec4 out4;
-        for (uint k = 0u; k < 4u; ++k) {
-            uint o = og * 4u + k;
-            float acc = W[OFF_B1 + o];
-            uint row = OFF_W1 + o * 32u;
-            for (uint ig = 0u; ig < 8u; ++ig) {
-                uint r = row + ig * 4u;
-                acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), x[ig]);
+        if (dot(nCheck, nCheck) >= 0.01) {
+            vec4 x[8];
+            for (uint g = 0u; g < 8u; ++g) {
+                uint c0 = g * 4u;
+                x[g] = vec4(
+                    ReadInCh(c0 + 0u, pixIdx, stride, inFmt),
+                    ReadInCh(c0 + 1u, pixIdx, stride, inFmt),
+                    ReadInCh(c0 + 2u, pixIdx, stride, inFmt),
+                    ReadInCh(c0 + 3u, pixIdx, stride, inFmt)
+                );
             }
-            out4[k] = max(acc, 0.0);
-        }
-        hA[og] = out4;
-    }
 
-    // Layer 2: 64 -> 64 + Residual Skip + ReLU (reads hA, writes hB)
-    for (uint og = 0u; og < 16u; ++og) {
-        vec4 out4;
-        for (uint k = 0u; k < 4u; ++k) {
-            uint o = og * 4u + k;
-            float acc = W[OFF_B2 + o];
-            uint row = OFF_W2 + o * 64u;
-            for (uint ig = 0u; ig < 16u; ++ig) {
-                uint r = row + ig * 4u;
-                acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hA[ig]);
+            // Ping-pong hidden activation buffers (16 x vec4 = 64 floats each -> 33% fewer VGPRs!)
+            vec4 hA[16];
+            vec4 hB[16];
+
+            // Layer 1: 32 -> 64 + ReLU (writes hA)
+            for (uint og = 0u; og < 16u; ++og) {
+                vec4 out4;
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint o = og * 4u + k;
+                    float acc = W[OFF_B1 + o];
+                    uint row = OFF_W1 + o * 32u;
+                    for (uint ig = 0u; ig < 8u; ++ig) {
+                        uint r = row + ig * 4u;
+                        acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), x[ig]);
+                    }
+                    out4[k] = max(acc, 0.0);
+                }
+                hA[og] = out4;
             }
-            out4[k] = max(acc + hA[og][k], 0.0);
-        }
-        hB[og] = out4;
-    }
 
-    // Layer 3: 64 -> 64 + Residual Skip + ReLU (reads hB, writes hA)
-    for (uint og = 0u; og < 16u; ++og) {
-        vec4 out4;
-        for (uint k = 0u; k < 4u; ++k) {
-            uint o = og * 4u + k;
-            float acc = W[OFF_B3 + o];
-            uint row = OFF_W3 + o * 64u;
-            for (uint ig = 0u; ig < 16u; ++ig) {
-                uint r = row + ig * 4u;
-                acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hB[ig]);
+            // Layer 2: 64 -> 64 + Residual Skip + ReLU (reads hA, writes hB)
+            for (uint og = 0u; og < 16u; ++og) {
+                vec4 out4;
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint o = og * 4u + k;
+                    float acc = W[OFF_B2 + o];
+                    uint row = OFF_W2 + o * 64u;
+                    for (uint ig = 0u; ig < 16u; ++ig) {
+                        uint r = row + ig * 4u;
+                        acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hA[ig]);
+                    }
+                    out4[k] = max(acc + hA[og][k], 0.0);
+                }
+                hB[og] = out4;
             }
-            out4[k] = max(acc + hB[og][k], 0.0);
+
+            // Layer 3: 64 -> 64 + Residual Skip + ReLU (reads hB, writes hA)
+            for (uint og = 0u; og < 16u; ++og) {
+                vec4 out4;
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint o = og * 4u + k;
+                    float acc = W[OFF_B3 + o];
+                    uint row = OFF_W3 + o * 64u;
+                    for (uint ig = 0u; ig < 16u; ++ig) {
+                        uint r = row + ig * 4u;
+                        acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hB[ig]);
+                    }
+                    out4[k] = max(acc + hB[og][k], 0.0);
+                }
+                hA[og] = out4;
+            }
+
+            // Layer 4: 64 -> 3 + ReLU (reads hA)
+            for (uint o = 0u; o < 3u; ++o) {
+                float acc = W[OFF_B4 + o];
+                uint row = OFF_W4 + o * 64u;
+                for (uint ig = 0u; ig < 16u; ++ig) {
+                    uint r = row + ig * 4u;
+                    acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hA[ig]);
+                }
+                outRgb[o] = max(acc, 0.0);
+            }
         }
-        hA[og] = out4;
     }
 
-    // Layer 4: 64 -> 3 + ReLU (reads hA)
-    for (uint o = 0u; o < 3u; ++o) {
-        float acc = W[OFF_B4 + o];
-        uint row = OFF_W4 + o * 64u;
-        for (uint ig = 0u; ig < 16u; ++ig) {
-            uint r = row + ig * 4u;
-            acc += dot(vec4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]), hA[ig]);
+    if (outFmt == 0u) {
+        uOutTensorU32[0u * stride + pixIdx] = floatBitsToUint(outRgb.r);
+        uOutTensorU32[1u * stride + pixIdx] = floatBitsToUint(outRgb.g);
+        uOutTensorU32[2u * stride + pixIdx] = floatBitsToUint(outRgb.b);
+    } else {
+        uint pairIdx = (gl_LocalInvocationID.y << 2u) | (gl_LocalInvocationID.x >> 1u);
+        if ((gl_LocalInvocationID.x & 1u) == 1u) {
+            sOutOdd[pairIdx] = outRgb;
         }
-        uOutTensor[o * stride + pixIdx] = max(acc, 0.0);
+        memoryBarrierShared();
+        barrier();
+
+        if ((gl_LocalInvocationID.x & 1u) == 0u && gx + 1u < giW && gy < giH) {
+            vec3 raw0 = outRgb;
+            vec3 raw1 = sOutOdd[pairIdx];
+            vec3 p0 = clamp(vec3(
+                (isnan(raw0.r) || isinf(raw0.r)) ? 0.0 : raw0.r,
+                (isnan(raw0.g) || isinf(raw0.g)) ? 0.0 : raw0.g,
+                (isnan(raw0.b) || isinf(raw0.b)) ? 0.0 : raw0.b), vec3(0.0), vec3(65000.0));
+            vec3 p1 = clamp(vec3(
+                (isnan(raw1.r) || isinf(raw1.r)) ? 0.0 : raw1.r,
+                (isnan(raw1.g) || isinf(raw1.g)) ? 0.0 : raw1.g,
+                (isnan(raw1.b) || isinf(raw1.b)) ? 0.0 : raw1.b), vec3(0.0), vec3(65000.0));
+            if (outFmt == 1u) {
+                uint wBase = (pixIdx >> 1u) * 3u;
+                uOutTensorU32[wBase + 0u] = packHalf2x16(vec2(p0.r, p0.g));
+                uOutTensorU32[wBase + 1u] = packHalf2x16(vec2(p0.b, p1.r));
+                uOutTensorU32[wBase + 2u] = packHalf2x16(vec2(p1.g, p1.b));
+            } else {
+                uOutTensorU32[(0u * stride + pixIdx) >> 1u] = packHalf2x16(vec2(p0.r, p1.r));
+                uOutTensorU32[(1u * stride + pixIdx) >> 1u] = packHalf2x16(vec2(p0.g, p1.g));
+                uOutTensorU32[(2u * stride + pixIdx) >> 1u] = packHalf2x16(vec2(p0.b, p1.b));
+            }
+        }
     }
 }

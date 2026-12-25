@@ -78,6 +78,9 @@ std::string HardwareCapabilities::ToJson() const {
         << "  \"supportsCooperativeVector\": " << (supportsCooperativeVector ? "true" : "false") << ",\n"
         << "  \"supportsArmTensors\": " << (supportsArmTensors ? "true" : "false") << ",\n"
         << "  \"supportsArmDataGraph\": " << (supportsArmDataGraph ? "true" : "false") << ",\n"
+        << "  \"supportsAndroidHardwareBuffer\": " << (supportsAndroidHardwareBuffer ? "true" : "false") << ",\n"
+        << "  \"supportsExternalMemoryForeign\": " << (supportsExternalMemoryForeign ? "true" : "false") << ",\n"
+        << "  \"supportsExternalMemoryHost\": " << (supportsExternalMemoryHost ? "true" : "false") << ",\n"
         << "  \"subgroupSize\": " << subgroupSize << ",\n"
         << "  \"maxComputeSharedMemorySize\": " << maxComputeSharedMemorySize << ",\n"
         << "  \"maxComputeWorkGroupInvocations\": " << maxComputeWorkGroupInvocations << ",\n"
@@ -98,6 +101,8 @@ void HardwareCapabilities::LogSummary() const {
     MNR_LOG_INFO("Advanced ML Exts  : CoopMatrix=%d CoopVector=%d ARM_Tensors=%d ARM_DataGraph=%d",
                  supportsCooperativeMatrix, supportsCooperativeVector,
                  supportsArmTensors, supportsArmDataGraph);
+    MNR_LOG_INFO("Zero-Copy Interop : AHB=%d ForeignQueue=%d HostExtMem=%d",
+                 supportsAndroidHardwareBuffer, supportsExternalMemoryForeign, supportsExternalMemoryHost);
     MNR_LOG_INFO("================================================================");
 }
 
@@ -339,6 +344,21 @@ bool VulkanContext::PickPhysicalDevice() {
                                       HasExtension(devExts, "VK_KHR_cooperative_vector");
     mCaps.supportsArmTensors = HasExtension(devExts, "VK_ARM_tensors");
     mCaps.supportsArmDataGraph = HasExtension(devExts, "VK_ARM_data_graph");
+    // Only advertise external memory caps that CreateDevice() will actually enable on this platform
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+    const bool hasForeignExt = HasExtension(devExts, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+    const bool hasAhbExt = HasExtension(devExts, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+    mCaps.supportsAndroidHardwareBuffer = hasAhbExt && hasForeignExt;
+    mCaps.supportsExternalMemoryForeign = mCaps.supportsAndroidHardwareBuffer;
+#else
+    mCaps.supportsAndroidHardwareBuffer = false;
+    mCaps.supportsExternalMemoryForeign = false;
+#endif
+#if defined(MNR_PLATFORM_IOS)
+    mCaps.supportsExternalMemoryHost = HasExtension(devExts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#else
+    mCaps.supportsExternalMemoryHost = false;
+#endif
 
     bool hasF16Int8Ext = HasExtension(devExts, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
     bool has16BitStorageExt = HasExtension(devExts, VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
@@ -382,6 +402,17 @@ bool VulkanContext::CreateDevice() {
     if (mCaps.supportsPortabilitySubset) {
         enabledExts.push_back("VK_KHR_portability_subset");
     }
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+    if (mCaps.supportsAndroidHardwareBuffer) {
+        enabledExts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+        enabledExts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+    }
+#endif
+#if defined(MNR_PLATFORM_IOS)
+    if (mCaps.supportsExternalMemoryHost) {
+        enabledExts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
+#endif
 
     VkPhysicalDeviceFloat16Int8FeaturesKHR f16Features{};
     f16Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT16_INT8_FEATURES_KHR;
@@ -427,6 +458,28 @@ bool VulkanContext::CreateDevice() {
     }
 
     volkLoadDevice(mDevice);
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+    if (mCaps.supportsAndroidHardwareBuffer) {
+        mPfnGetAhbProperties = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
+            vkGetDeviceProcAddr(mDevice, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+        mPfnGetMemoryAhb = reinterpret_cast<PFN_vkGetMemoryAndroidHardwareBufferANDROID>(
+            vkGetDeviceProcAddr(mDevice, "vkGetMemoryAndroidHardwareBufferANDROID"));
+        if (!mPfnGetAhbProperties) {
+            MNR_LOG_WARN("VK_ANDROID_external_memory_android_hardware_buffer enabled but vkGetAndroidHardwareBufferPropertiesANDROID unavailable; disabling AHB path.");
+            mCaps.supportsAndroidHardwareBuffer = false;
+            mCaps.supportsExternalMemoryForeign = false;
+        }
+    }
+#endif
+#if defined(MNR_PLATFORM_IOS)
+    if (mCaps.supportsExternalMemoryHost) {
+        mPfnGetMemoryHostPointerProperties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+            vkGetDeviceProcAddr(mDevice, "vkGetMemoryHostPointerPropertiesEXT"));
+        if (!mPfnGetMemoryHostPointerProperties) {
+            mCaps.supportsExternalMemoryHost = false;
+        }
+    }
+#endif
     vkGetDeviceQueue(mDevice, mGraphicsQueueFamily, 0, &mGraphicsQueue);
     return true;
 }
@@ -590,6 +643,13 @@ void VulkanContext::Shutdown() {
     mPfnCmdBeginDebugUtilsLabel = nullptr;
     mPfnCmdEndDebugUtilsLabel = nullptr;
     mPfnSetDebugUtilsObjectName = nullptr;
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+    mPfnGetAhbProperties = nullptr;
+    mPfnGetMemoryAhb = nullptr;
+#endif
+#if defined(MNR_PLATFORM_IOS)
+    mPfnGetMemoryHostPointerProperties = nullptr;
+#endif
     if (mInstance != VK_NULL_HANDLE) {
         vkDestroyInstance(mInstance, nullptr);
         mInstance = VK_NULL_HANDLE;

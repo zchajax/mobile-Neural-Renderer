@@ -8,10 +8,13 @@ namespace mnr {
 struct GpuBuffer {
     VkBuffer handle = VK_NULL_HANDLE;
     VmaAllocation allocation = VK_NULL_HANDLE;
+    VkDeviceMemory externalMemory = VK_NULL_HANDLE; // Non-null for AHardwareBuffer / IOSurface zero-copy buffers
     VkDeviceSize size = 0;
     void* mapped = nullptr;
+    bool usesForeignQueue = false; // True only for AHB buffers requiring VK_QUEUE_FAMILY_FOREIGN_EXT ownership transfer
 
     bool IsValid() const { return handle != VK_NULL_HANDLE; }
+    bool IsExternalMemory() const { return externalMemory != VK_NULL_HANDLE; }
 };
 
 struct GpuImage {
@@ -39,6 +42,20 @@ GpuBuffer CreateDeviceBufferWithData(VulkanContext& ctx, const void* data, VkDev
 void UpdateBuffer(VulkanContext& ctx, GpuBuffer& dst, const void* data, VkDeviceSize size);
 
 void DestroyBuffer(VulkanContext& ctx, GpuBuffer& buf);
+
+// Zero-copy cross-accelerator shared neural tensor buffers:
+// - Android: allocates AHARDWAREBUFFER_FORMAT_BLOB and imports it into a Vulkan SSBO via
+//            VK_ANDROID_external_memory_android_hardware_buffer (shared directly with NNAPI / QNN / Neuron).
+// - iOS:     allocates a 64-byte-aligned IOSurface imported into MoltenVK via VK_EXT_external_memory_host
+//            (shared directly with CoreML ANE CVPixelBuffer / MLMultiArray).
+// Returns false if unsupported on this platform/driver (caller falls back to VMA host-mapped SSBO).
+bool CreateExternalAhbBuffer(VulkanContext& ctx, VkDeviceSize byteSize, VkBufferUsageFlags usage,
+                             GpuBuffer& outBuf, void** outAhbHandle, const char* debugName = nullptr);
+void ReleaseExternalAhbHandle(void*& ahbHandle);
+
+bool CreateExternalIosSurfaceBuffer(VulkanContext& ctx, VkDeviceSize byteSize, VkBufferUsageFlags usage,
+                                    GpuBuffer& outBuf, void** outIoSurfaceHandle, const char* debugName = nullptr);
+void ReleaseExternalIosSurfaceHandle(void*& ioSurfaceHandle);
 
 GpuImage CreateImage2D(VulkanContext& ctx, uint32_t width, uint32_t height, VkFormat format,
                        VkImageUsageFlags usage, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,

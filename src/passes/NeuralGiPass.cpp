@@ -485,6 +485,8 @@ void NeuralGiPass::OnFeatureResize(VulkanContext& ctx, const RenderTargets& targ
 void NeuralGiPass::OnTensorSlotsAllocated(VulkanContext& ctx,
                                           const std::array<NeuralTensorBuffer, kSlotCount>& inSlots,
                                           const std::array<NeuralTensorBuffer, kSlotCount>& outSlots) {
+    mInTensorFormatCode = inSlots[0].desc.ShaderFormatCode();
+    mOutTensorFormatCode = outSlots[0].desc.ShaderFormatCode();
     VkDevice dev = ctx.GetDevice();
     for (uint32_t s = 0; s < kSlotCount; ++s) {
         VkDescriptorBufferInfo biPackUbo{mParamsUbos[s].handle, 0, sizeof(GiParamsUbo)};
@@ -722,7 +724,10 @@ NeuralGiPass::GiParamsUbo NeuralGiPass::BuildGiParamsUbo(const FrameContext& fc,
         ubo.todSunDirSkyR = glm::vec4(0.0f, 1.0f, 0.0f, 0.035f);
         ubo.todSunRadSkyB = glm::vec4(0.0f, 0.0f, 0.0f, 0.065f);
     }
-    ubo.uv2Params = glm::vec4(mHasUv2Lightmap ? 1.0f : 0.0f, static_cast<float>(mLightmapRes), 0.0f, 0.0f);
+    ubo.uv2Params = glm::vec4(mHasUv2Lightmap ? 1.0f : 0.0f,
+                              static_cast<float>(mLightmapRes),
+                              static_cast<float>(mInTensorFormatCode),
+                              static_cast<float>(mOutTensorFormatCode));
     for (int p = 0; p < 3; ++p) {
         ubo.lmScale[p] = mLmScale[p];
         ubo.lmBias[p] = mLmBias[p];
