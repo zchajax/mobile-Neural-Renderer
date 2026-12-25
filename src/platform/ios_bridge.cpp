@@ -10,6 +10,7 @@ struct IosHostState {
     mnr::RendererApp app;
     uint32_t width = 1920;
     uint32_t height = 1080;
+    bool paused = false;
 
     uint64_t uiPointerId = 0;
     uint64_t joyPointerId = 0;
@@ -42,11 +43,14 @@ void* mnr_ios_create(void* caMetalLayer, uint32_t width, uint32_t height,
     };
     cfg.createSurfaceFn = [caMetalLayer](VkInstance inst) -> VkSurfaceKHR {
 #if defined(VK_USE_PLATFORM_METAL_EXT)
+        auto pfnCreateMetalSurface = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(
+            vkGetInstanceProcAddr(inst, "vkCreateMetalSurfaceEXT"));
+        if (!pfnCreateMetalSurface) return VK_NULL_HANDLE;
         VkMetalSurfaceCreateInfoEXT ci{};
         ci.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
         ci.pLayer = caMetalLayer;
         VkSurfaceKHR surf = VK_NULL_HANDLE;
-        if (vkCreateMetalSurfaceEXT(inst, &ci, nullptr, &surf) != VK_SUCCESS) return VK_NULL_HANDLE;
+        if (pfnCreateMetalSurface(inst, &ci, nullptr, &surf) != VK_SUCCESS) return VK_NULL_HANDLE;
         return surf;
 #else
         (void)inst; (void)caMetalLayer;
@@ -62,28 +66,47 @@ void* mnr_ios_create(void* caMetalLayer, uint32_t width, uint32_t height,
 }
 
 void mnr_ios_resize(void* handle, uint32_t width, uint32_t height) {
-    if (!handle) return;
+    if (!handle || width == 0 || height == 0) return;
     auto* st = static_cast<IosHostState*>(handle);
     st->width = width;
     st->height = height;
     st->app.OnWindowResized(width, height);
 }
 
+void mnr_ios_set_paused(void* handle, int paused) {
+    if (!handle) return;
+    auto* st = static_cast<IosHostState*>(handle);
+    const bool nextPaused = (paused != 0);
+    if (nextPaused == st->paused) return;
+    st->paused = nextPaused;
+    if (nextPaused) {
+        st->uiPointerId = 0;
+        st->joyPointerId = 0;
+        st->lookPointerId = 0;
+        st->app.SetVirtualJoystick(false, st->joyOrigin, st->joyOrigin, st->joyRadius, {0.0f, 0.0f});
+        st->app.WaitIdle();
+    }
+}
+
 void mnr_ios_render_frame(void* handle) {
     if (!handle) return;
-    static_cast<IosHostState*>(handle)->app.RenderFrame();
+    auto* st = static_cast<IosHostState*>(handle);
+    if (st->paused) return;
+    st->app.RenderFrame();
 }
 
 void mnr_ios_touch_event(void* handle, uint64_t pointerId, int action, float xPx, float yPx) {
     if (!handle || pointerId == 0) return;
     auto* st = static_cast<IosHostState*>(handle);
+    if (st->paused) return;
     const float splitX = static_cast<float>(st->width) * 0.45f;
     st->joyRadius = std::clamp(static_cast<float>(st->height) * 0.11f, 70.0f, 160.0f);
 
-    // Forward primary pointer to ImGui first so HUD buttons/tabs/sliders work identically on iOS
+    // Forward primary pointer to ImGui first; check cached UI window rects so the very first
+    // touch-down on HUD widgets immediately captures input without leaking a frame into camera look.
     if (st->uiPointerId == 0 && action == 0) {
         st->app.GetUi().InjectTouchPointer(xPx, yPx, true);
-        if (st->app.GetUi().WantCaptureMouse()) {
+        if (st->app.GetUi().WantCaptureMouse() || st->app.GetUi().IsPointOverUi(xPx, yPx)) {
             st->uiPointerId = pointerId;
             return;
         }

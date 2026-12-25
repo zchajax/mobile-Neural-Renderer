@@ -33,11 +33,12 @@ struct AndroidAppState {
 };
 
 int32_t HandleInputEvent(android_app* androidApp, AInputEvent* event) {
+    auto* state = static_cast<AndroidAppState*>(androidApp->userData);
+    if (!state || !state->initialized || !state->app) return 0;
+
 #if defined(MNR_ENABLE_IMGUI)
     ImGui_ImplAndroid_HandleInputEvent(event);
 #endif
-    auto* state = static_cast<AndroidAppState*>(androidApp->userData);
-    if (!state || !state->initialized || !state->app) return 0;
 
     if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
 
@@ -49,12 +50,12 @@ int32_t HandleInputEvent(android_app* androidApp, AInputEvent* event) {
     state->joyRadius = std::clamp(static_cast<float>(state->winHeight) * 0.11f, 70.0f, 160.0f);
 
     if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
-        if (state->app->GetUi().WantCaptureMouse()) {
-            return 1;
-        }
         int32_t pid = AMotionEvent_getPointerId(event, actionIdx);
         float x = AMotionEvent_getX(event, actionIdx);
         float y = AMotionEvent_getY(event, actionIdx);
+        if (state->app->GetUi().WantCaptureMouse() || state->app->GetUi().IsPointOverUi(x, y)) {
+            return 1;
+        }
 
         if (x < splitX && state->joyPointerId < 0 &&
             state->app->GetSettings().cameraMode == mnr::CameraMode::UEFreeFly) {
@@ -103,41 +104,58 @@ int32_t HandleInputEvent(android_app* androidApp, AInputEvent* event) {
     return 1;
 }
 
+void InitWindowIfReady(android_app* androidApp, AndroidAppState* state) {
+    if (!androidApp->window) return;
+    if (state->app) {
+        state->app->Shutdown();
+        state->app.reset();
+        state->initialized = false;
+        state->joyPointerId = -1;
+        state->lookPointerId = -1;
+    }
+    const int32_t rawW = ANativeWindow_getWidth(androidApp->window);
+    const int32_t rawH = ANativeWindow_getHeight(androidApp->window);
+    if (rawW <= 0 || rawH <= 0) {
+        MNR_LOG_WARN("Window extent not ready (%dx%d); deferring renderer init until resize", rawW, rawH);
+        return;
+    }
+    mnr::FileSystem::SetAndroidAssetManager(androidApp->activity->assetManager);
+    if (androidApp->activity->externalDataPath) {
+        mnr::FileSystem::SetWritableDir(androidApp->activity->externalDataPath);
+    } else if (androidApp->activity->internalDataPath) {
+        mnr::FileSystem::SetWritableDir(androidApp->activity->internalDataPath);
+    }
+
+    state->winWidth = static_cast<uint32_t>(rawW);
+    state->winHeight = static_cast<uint32_t>(rawH);
+
+    state->app = std::make_unique<mnr::RendererApp>();
+    mnr::AppConfig cfg{};
+    cfg.width = state->winWidth;
+    cfg.height = state->winHeight;
+    cfg.isMobileUi = true;
+    cfg.nativeWindowHandle = androidApp->window;
+    cfg.extraInstanceExtensions = {
+        VK_KHR_SURFACE_EXTENSION_NAME,
+        VK_KHR_ANDROID_SURFACE_EXTENSION_NAME
+    };
+    ANativeWindow* win = androidApp->window;
+    cfg.createSurfaceFn = [win](VkInstance inst) -> VkSurfaceKHR {
+        VkAndroidSurfaceCreateInfoKHR ci{};
+        ci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+        ci.window = win;
+        VkSurfaceKHR surf = VK_NULL_HANDLE;
+        if (vkCreateAndroidSurfaceKHR(inst, &ci, nullptr, &surf) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return surf;
+    };
+    state->initialized = state->app->Initialize(cfg);
+}
+
 void HandleAppCmd(android_app* androidApp, int32_t cmd) {
     auto* state = static_cast<AndroidAppState*>(androidApp->userData);
     switch (cmd) {
         case APP_CMD_INIT_WINDOW: {
-            if (!androidApp->window) break;
-            mnr::FileSystem::SetAndroidAssetManager(androidApp->activity->assetManager);
-            if (androidApp->activity->externalDataPath) {
-                mnr::FileSystem::SetWritableDir(androidApp->activity->externalDataPath);
-            } else if (androidApp->activity->internalDataPath) {
-                mnr::FileSystem::SetWritableDir(androidApp->activity->internalDataPath);
-            }
-
-            state->winWidth = static_cast<uint32_t>(ANativeWindow_getWidth(androidApp->window));
-            state->winHeight = static_cast<uint32_t>(ANativeWindow_getHeight(androidApp->window));
-
-            state->app = std::make_unique<mnr::RendererApp>();
-            mnr::AppConfig cfg{};
-            cfg.width = state->winWidth;
-            cfg.height = state->winHeight;
-            cfg.isMobileUi = true;
-            cfg.nativeWindowHandle = androidApp->window;
-            cfg.extraInstanceExtensions = {
-                VK_KHR_SURFACE_EXTENSION_NAME,
-                VK_KHR_ANDROID_SURFACE_EXTENSION_NAME
-            };
-            ANativeWindow* win = androidApp->window;
-            cfg.createSurfaceFn = [win](VkInstance inst) -> VkSurfaceKHR {
-                VkAndroidSurfaceCreateInfoKHR ci{};
-                ci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
-                ci.window = win;
-                VkSurfaceKHR surf = VK_NULL_HANDLE;
-                if (vkCreateAndroidSurfaceKHR(inst, &ci, nullptr, &surf) != VK_SUCCESS) return VK_NULL_HANDLE;
-                return surf;
-            };
-            state->initialized = state->app->Initialize(cfg);
+            InitWindowIfReady(androidApp, state);
             break;
         }
         case APP_CMD_TERM_WINDOW: {
@@ -151,10 +169,17 @@ void HandleAppCmd(android_app* androidApp, int32_t cmd) {
             break;
         }
         case APP_CMD_WINDOW_RESIZED: {
-            if (state->initialized && androidApp->window) {
-                state->winWidth = static_cast<uint32_t>(ANativeWindow_getWidth(androidApp->window));
-                state->winHeight = static_cast<uint32_t>(ANativeWindow_getHeight(androidApp->window));
-                state->app->OnWindowResized(state->winWidth, state->winHeight);
+            if (!androidApp->window) break;
+            if (!state->initialized) {
+                InitWindowIfReady(androidApp, state);
+            } else {
+                const int32_t rawW = ANativeWindow_getWidth(androidApp->window);
+                const int32_t rawH = ANativeWindow_getHeight(androidApp->window);
+                if (rawW > 0 && rawH > 0) {
+                    state->winWidth = static_cast<uint32_t>(rawW);
+                    state->winHeight = static_cast<uint32_t>(rawH);
+                    state->app->OnWindowResized(state->winWidth, state->winHeight);
+                }
             }
             break;
         }
@@ -175,7 +200,7 @@ void android_main(android_app* androidApp) {
         int events = 0;
         android_poll_source* source = nullptr;
         int timeout = state.initialized ? 0 : -1;
-        while (ALooper_pollAll(timeout, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
+        while (ALooper_pollOnce(timeout, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
             if (source) source->process(androidApp, source);
             if (androidApp->destroyRequested != 0) {
                 if (state.app) state.app->Shutdown();

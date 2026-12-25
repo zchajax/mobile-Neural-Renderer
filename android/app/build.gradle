@@ -46,27 +46,45 @@ android {
     }
 
     sourceSets {
-        main {
-            assets.srcDirs += ["${buildDir}/generated/mnr_assets"]
+        debug {
+            assets.srcDirs += ["${buildDir}/generated/mnr_assets/debug"]
+        }
+        release {
+            assets.srcDirs += ["${buildDir}/generated/mnr_assets/release"]
         }
     }
 }
 
-// Automatically copy compiled SPIR-V shaders and optional weights into APK assets/
-tasks.register('copyMnrShaders', Copy) {
-    from("${projectDir}/.cxx") {
-        include "**/shaders_spv/*.spv"
-        eachFile { f -> f.path = "shaders/${f.name}" }
-        includeEmptyDirs = false
-    }
-    from("${rootDir}/../assets") {
-        into "assets"
-    }
-    into "${buildDir}/generated/mnr_assets"
-}
-
+// Automatically sync compiled SPIR-V shaders and neural weights per variant AFTER CMake builds.
+// AGP 7.x writes CMake outputs under .cxx/Debug and .cxx/RelWithDebInfo (case-sensitive on Linux/macOS).
 afterEvaluate {
-    tasks.matching { it.name.startsWith('merge') && it.name.endsWith('Assets') }.configureEach {
-        dependsOn copyMnrShaders
+    android.applicationVariants.all { variant ->
+        def capName = variant.name.capitalize()
+        def outDir = file("${buildDir}/generated/mnr_assets/${variant.name}")
+        def cxxDirs = (variant.buildType.name == 'debug')
+                ? ["${projectDir}/.cxx/Debug", "${projectDir}/.cxx/debug"]
+                : ["${projectDir}/.cxx/RelWithDebInfo", "${projectDir}/.cxx/Release", "${projectDir}/.cxx/release"]
+        def copyTask = tasks.register("copyMnrShaders${capName}", Sync) {
+            duplicatesStrategy = DuplicatesStrategy.INCLUDE
+            cxxDirs.each { dirPath ->
+                from(dirPath) {
+                    include "**/shaders_spv/*.spv"
+                    eachFile { f -> f.path = "shaders/${f.name}" }
+                    includeEmptyDirs = false
+                }
+            }
+            from("${rootDir}/../assets") {
+                into "assets"
+            }
+            into outDir
+        }
+        def nativeBuild = tasks.findByName("externalNativeBuild${capName}")
+        if (nativeBuild != null) {
+            copyTask.configure { dependsOn nativeBuild }
+        }
+        def mergeAssets = tasks.findByName("merge${capName}Assets")
+        if (mergeAssets != null) {
+            mergeAssets.dependsOn copyTask
+        }
     }
 }

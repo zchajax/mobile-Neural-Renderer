@@ -104,6 +104,11 @@ private:
 
     bool mHeadless = false;
     bool mHasDebugUtils = false;
+    PFN_vkCreateDebugUtilsMessengerEXT mPfnCreateDebugUtilsMessenger = nullptr;
+    PFN_vkDestroyDebugUtilsMessengerEXT mPfnDestroyDebugUtilsMessenger = nullptr;
+    PFN_vkCmdBeginDebugUtilsLabelEXT mPfnCmdBeginDebugUtilsLabel = nullptr;
+    PFN_vkCmdEndDebugUtilsLabelEXT mPfnCmdEndDebugUtilsLabel = nullptr;
+    PFN_vkSetDebugUtilsObjectNameEXT mPfnSetDebugUtilsObjectName = nullptr;
     HardwareCapabilities mCaps;
 };
 

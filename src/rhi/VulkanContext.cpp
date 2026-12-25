@@ -206,7 +206,20 @@ bool VulkanContext::CreateInstance(const VulkanInitParams& params) {
 
     volkLoadInstance(mInstance);
 
-    if (mHasDebugUtils && !enabledLayers.empty() && vkCreateDebugUtilsMessengerEXT) {
+    if (mHasDebugUtils) {
+        mPfnCreateDebugUtilsMessenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(mInstance, "vkCreateDebugUtilsMessengerEXT"));
+        mPfnDestroyDebugUtilsMessenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(mInstance, "vkDestroyDebugUtilsMessengerEXT"));
+        mPfnCmdBeginDebugUtilsLabel = reinterpret_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(
+            vkGetInstanceProcAddr(mInstance, "vkCmdBeginDebugUtilsLabelEXT"));
+        mPfnCmdEndDebugUtilsLabel = reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(
+            vkGetInstanceProcAddr(mInstance, "vkCmdEndDebugUtilsLabelEXT"));
+        mPfnSetDebugUtilsObjectName = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
+            vkGetInstanceProcAddr(mInstance, "vkSetDebugUtilsObjectNameEXT"));
+    }
+
+    if (mHasDebugUtils && !enabledLayers.empty() && mPfnCreateDebugUtilsMessenger) {
         VkDebugUtilsMessengerCreateInfoEXT dbg{};
         dbg.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
         dbg.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
@@ -215,7 +228,7 @@ bool VulkanContext::CreateInstance(const VulkanInitParams& params) {
                           VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
                           VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
         dbg.pfnUserCallback = DebugMessengerCallback;
-        vkCreateDebugUtilsMessengerEXT(mInstance, &dbg, nullptr, &mDebugMessenger);
+        mPfnCreateDebugUtilsMessenger(mInstance, &dbg, nullptr, &mDebugMessenger);
     }
 
     return true;
@@ -505,7 +518,7 @@ void VulkanContext::ImmediateSubmit(const std::function<void(VkCommandBuffer)>& 
 }
 
 void VulkanContext::BeginDebugLabel(VkCommandBuffer cmd, const char* label, const glm::vec4& color) const {
-    if (!mHasDebugUtils || !vkCmdBeginDebugUtilsLabelEXT) return;
+    if (!mHasDebugUtils || !mPfnCmdBeginDebugUtilsLabel) return;
     VkDebugUtilsLabelEXT info{};
     info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
     info.pLabelName = label;
@@ -513,22 +526,22 @@ void VulkanContext::BeginDebugLabel(VkCommandBuffer cmd, const char* label, cons
     info.color[1] = color.g;
     info.color[2] = color.b;
     info.color[3] = color.a;
-    vkCmdBeginDebugUtilsLabelEXT(cmd, &info);
+    mPfnCmdBeginDebugUtilsLabel(cmd, &info);
 }
 
 void VulkanContext::EndDebugLabel(VkCommandBuffer cmd) const {
-    if (!mHasDebugUtils || !vkCmdEndDebugUtilsLabelEXT) return;
-    vkCmdEndDebugUtilsLabelEXT(cmd);
+    if (!mHasDebugUtils || !mPfnCmdEndDebugUtilsLabel) return;
+    mPfnCmdEndDebugUtilsLabel(cmd);
 }
 
 void VulkanContext::SetObjectName(VkObjectType type, uint64_t handle, const char* name) const {
-    if (!mHasDebugUtils || !vkSetDebugUtilsObjectNameEXT || !name) return;
+    if (!mHasDebugUtils || !mPfnSetDebugUtilsObjectName || !name) return;
     VkDebugUtilsObjectNameInfoEXT info{};
     info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
     info.objectType = type;
     info.objectHandle = handle;
     info.pObjectName = name;
-    vkSetDebugUtilsObjectNameEXT(mDevice, &info);
+    mPfnSetDebugUtilsObjectName(mDevice, &info);
 }
 
 void VulkanContext::SetSurface(VkSurfaceKHR newSurface) {
@@ -568,10 +581,15 @@ void VulkanContext::Shutdown() {
         vkDestroySurfaceKHR(mInstance, mSurface, nullptr);
         mSurface = VK_NULL_HANDLE;
     }
-    if (mDebugMessenger != VK_NULL_HANDLE && vkDestroyDebugUtilsMessengerEXT) {
-        vkDestroyDebugUtilsMessengerEXT(mInstance, mDebugMessenger, nullptr);
+    if (mDebugMessenger != VK_NULL_HANDLE && mPfnDestroyDebugUtilsMessenger) {
+        mPfnDestroyDebugUtilsMessenger(mInstance, mDebugMessenger, nullptr);
         mDebugMessenger = VK_NULL_HANDLE;
     }
+    mPfnCreateDebugUtilsMessenger = nullptr;
+    mPfnDestroyDebugUtilsMessenger = nullptr;
+    mPfnCmdBeginDebugUtilsLabel = nullptr;
+    mPfnCmdEndDebugUtilsLabel = nullptr;
+    mPfnSetDebugUtilsObjectName = nullptr;
     if (mInstance != VK_NULL_HANDLE) {
         vkDestroyInstance(mInstance, nullptr);
         mInstance = VK_NULL_HANDLE;

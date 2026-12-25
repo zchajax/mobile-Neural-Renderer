@@ -54,6 +54,7 @@ public:
     void InjectTouchPointer(float x, float y, bool down);
 
     bool WantCaptureMouse() const;
+    bool IsPointOverUi(float xPx, float yPx) const;
     bool WantCaptureKeyboard() const;
     bool WantTextInput() const;
     void ClearFocus();
@@ -61,6 +62,13 @@ public:
     float GetUiScale() const { return mUiScale; }
 
 private:
+    struct UiRect {
+        float x0 = 0.0f;
+        float y0 = 0.0f;
+        float x1 = 0.0f;
+        float y1 = 0.0f;
+    };
+
     bool mInitialized = false;
     bool mHasPlatformBackend = false;
     bool mIsMobileUi = false;
@@ -68,6 +76,7 @@ private:
     bool mRequestClearFocus = false;
     float mUiScale = 1.0f;
     VkDescriptorPool mPool = VK_NULL_HANDLE;
+    std::vector<UiRect> mWindowRects;
 };
 
 } // namespace mnr

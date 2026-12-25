@@ -11,9 +11,39 @@
 }
 @end
 
+// Weak proxy breaks the CADisplayLink -> MNRViewController strong retain cycle
+@interface MNRDisplayLinkProxy : NSObject
+@property (nonatomic, weak) id target;
+@property (nonatomic, assign) SEL selector;
+- (instancetype)initWithTarget:(id)target selector:(SEL)selector;
+- (void)onTick:(CADisplayLink *)link;
+@end
+
+@implementation MNRDisplayLinkProxy
+- (instancetype)initWithTarget:(id)target selector:(SEL)selector {
+    if ((self = [super init])) {
+        _target = target;
+        _selector = selector;
+    }
+    return self;
+}
+- (void)onTick:(CADisplayLink *)link {
+    id strongTarget = _target;
+    if (strongTarget && [strongTarget respondsToSelector:_selector]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [strongTarget performSelector:_selector withObject:link];
+#pragma clang diagnostic pop
+    } else {
+        [link invalidate];
+    }
+}
+@end
+
 @interface MNRViewController : UIViewController {
     void *_renderer;
     CADisplayLink *_displayLink;
+    BOOL _isBackgrounded;
 }
 @end
 
@@ -40,29 +70,57 @@
     _renderer = mnr_ios_create((__bridge void *)metalLayer, width, height,
                                [resPath UTF8String], [docPath UTF8String]);
 
-    _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame:)];
+    MNRDisplayLinkProxy *proxy = [[MNRDisplayLinkProxy alloc] initWithTarget:self selector:@selector(onFrame:)];
+    _displayLink = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onTick:)];
     [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(onWillResignActive:)
+               name:UIApplicationWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(onWillResignActive:)
+               name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [nc addObserver:self selector:@selector(onDidBecomeActive:)
+               name:UIApplicationDidBecomeActiveNotification object:nil];
+}
+
+- (void)onWillResignActive:(NSNotification *)note {
+    _isBackgrounded = YES;
+    _displayLink.paused = YES;
+    if (_renderer) {
+        // Flush in-flight Metal/MoltenVK command buffers before iOS suspends GPU access
+        mnr_ios_set_paused(_renderer, 1);
+    }
+}
+
+- (void)onDidBecomeActive:(NSNotification *)note {
+    _isBackgrounded = NO;
+    if (_renderer) {
+        mnr_ios_set_paused(_renderer, 0);
+    }
+    _displayLink.paused = NO;
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    if (_renderer) {
+    if (_renderer && !_isBackgrounded) {
         CGFloat scale = self.view.contentScaleFactor;
         uint32_t width = (uint32_t)(self.view.bounds.size.width * scale);
         uint32_t height = (uint32_t)(self.view.bounds.size.height * scale);
-        ((CAMetalLayer *)self.view.layer).drawableSize = CGSizeMake(width, height);
-        mnr_ios_resize(_renderer, width, height);
+        if (width > 0 && height > 0) {
+            ((CAMetalLayer *)self.view.layer).drawableSize = CGSizeMake(width, height);
+            mnr_ios_resize(_renderer, width, height);
+        }
     }
 }
 
 - (void)onFrame:(CADisplayLink *)link {
-    if (_renderer) {
+    if (_renderer && !_isBackgrounded) {
         mnr_ios_render_frame(_renderer);
     }
 }
 
 - (void)dispatchTouches:(NSSet<UITouch *> *)touches action:(int)action {
-    if (!_renderer) return;
+    if (!_renderer || _isBackgrounded) return;
     CGFloat scale = self.view.contentScaleFactor;
     for (UITouch *touch in touches) {
         CGPoint pt = [touch locationInView:self.view];
@@ -88,7 +146,9 @@
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_displayLink invalidate];
+    _displayLink = nil;
     if (_renderer) {
         mnr_ios_destroy(_renderer);
         _renderer = nullptr;

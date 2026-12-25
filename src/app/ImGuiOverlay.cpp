@@ -177,6 +177,8 @@ void ImGuiOverlay::Shutdown(VulkanContext& ctx) {
         vkDestroyDescriptorPool(ctx.GetDevice(), mPool, nullptr);
         mPool = VK_NULL_HANDLE;
     }
+    mHasPlatformBackend = false;
+    mWindowRects.clear();
     mInitialized = false;
 #else
     (void)ctx;
@@ -222,6 +224,7 @@ void ImGuiOverlay::BeginFrame(VkExtent2D displayExtent, float dt) {
 void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& settings,
                                       const NeuralWeightBank& weights, const UiTelemetry& t) {
 #if defined(MNR_ENABLE_IMGUI)
+    mWindowRects.clear();
     if (!mInitialized || !settings.showImGui) return;
 
     const float pad = 10.0f * mUiScale;
@@ -278,7 +281,9 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
             }
         }
     }
+    ImVec2 barPos = ImGui::GetWindowPos();
     ImVec2 barSize = ImGui::GetWindowSize();
+    mWindowRects.push_back({barPos.x, barPos.y, barPos.x + barSize.x, barPos.y + barSize.y});
     ImGui::End();
 
     // =========================================================================
@@ -602,6 +607,9 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                 ImGui::TextColored(ImVec4(0.55f, 0.95f, 0.65f, 1.0f), "%s", t.statusBanner.c_str());
             }
         }
+        ImVec2 drawerPos = ImGui::GetWindowPos();
+        ImVec2 drawerSize = ImGui::GetWindowSize();
+        mWindowRects.push_back({drawerPos.x, drawerPos.y, drawerPos.x + drawerSize.x, drawerPos.y + drawerSize.y});
         ImGui::End();
     }
 
@@ -682,6 +690,16 @@ bool ImGuiOverlay::WantCaptureMouse() const {
 #else
     return false;
 #endif
+}
+
+bool ImGuiOverlay::IsPointOverUi(float xPx, float yPx) const {
+    if (!mInitialized) return false;
+    for (const auto& r : mWindowRects) {
+        if (xPx >= r.x0 && xPx <= r.x1 && yPx >= r.y0 && yPx <= r.y1) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ImGuiOverlay::WantCaptureKeyboard() const {

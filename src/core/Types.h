@@ -9,7 +9,15 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#if defined(MNR_PLATFORM_IOS)
+#include <vulkan/vulkan.h>
+// Static MoltenVK.xcframework exports Vulkan symbols directly; provide zero-overhead volk shims.
+inline VkResult volkInitialize() { return VK_SUCCESS; }
+inline void volkLoadInstance(VkInstance) {}
+inline void volkLoadDevice(VkDevice) {}
+#else
 #include <volk.h>
+#endif
 
 #include "core/Log.h"
 
