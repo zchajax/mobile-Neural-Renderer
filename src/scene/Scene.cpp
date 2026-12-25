@@ -1029,7 +1029,9 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
                 if (normAcc) {
                     float nrm[3] = {0, 1, 0};
                     cgltf_accessor_read_float(normAcc, k, nrm, 3);
-                    verts[k].normal = glm::normalize(glm::vec3(nrm[0], nrm[1], nrm[2]));
+                    glm::vec3 nv(nrm[0], nrm[1], nrm[2]);
+                    float lenSq = glm::dot(nv, nv);
+                    verts[k].normal = (lenSq > 1e-12f) ? (nv * glm::inversesqrt(lenSq)) : glm::vec3(0.0f, 1.0f, 0.0f);
                 } else {
                     verts[k].normal = {0.0f, 1.0f, 0.0f};
                 }

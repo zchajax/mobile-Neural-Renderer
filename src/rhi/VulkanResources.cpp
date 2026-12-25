@@ -387,7 +387,9 @@ void TransitionRawImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags a
 
 void TransitionImage(VkCommandBuffer cmd, GpuImage& img, VkImageLayout newLayout,
                      VkPipelineStageFlags dstStage, VkAccessFlags dstAccess) {
-    if (img.layout == newLayout) return;
+    // Never elide GENERAL -> GENERAL transitions: consecutive storage compute/copy passes
+    // still require an execution + memory barrier even when the layout stays GENERAL.
+    if (img.layout == newLayout && newLayout != VK_IMAGE_LAYOUT_GENERAL) return;
 
     VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkAccessFlags srcAccess = VK_ACCESS_MEMORY_WRITE_BIT;

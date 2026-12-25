@@ -49,8 +49,11 @@ struct AppConfig {
 
 class RendererApp {
 public:
+    ~RendererApp() { Shutdown(); }
+
     bool Initialize(const AppConfig& config);
     void Shutdown();
+    void WaitIdle() { mCtx.WaitIdle(); }
 
     void OnWindowResized(uint32_t width, uint32_t height);
     void RenderFrame();
@@ -126,6 +129,9 @@ private:
     VkExtent2D mPendingExtent{1280, 720};
     bool mPendingResize = false;
     bool mVsync = true;
+    void* mNativeWindowHandle = nullptr;
+    VkFormat mSwapchainFormat = VK_FORMAT_UNDEFINED;
+    uint32_t mSwapchainImageCount = 0;
     uint32_t mFrameIndex = 0;
     uint64_t mFrameNumber = 0;
     bool mIsMobileUi = false;

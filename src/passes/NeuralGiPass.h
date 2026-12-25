@@ -97,7 +97,7 @@ private:
     std::array<GpuBuffer, kSlotCount> mParamsUbos{};
     std::array<GpuBuffer, kSlotCount> mApplyUbos{}; // Separate UBO so Apply & Pack never overwrite each other in same cmd!
     GpuBuffer mFallbackWeightsBuf;
-    GpuBuffer mInfillQueueBuf;            // [16B VkDispatchIndirectCommand+count | packed uint32 pixels[]]
+    std::array<GpuBuffer, kSlotCount> mInfillQueueBufs{}; // Per-slot indirect queues (zero cross-frame WAR/WAW race!)
     std::array<GpuImage, 3> mTriPlanes{}; // XY, XZ, YZ 64x64 RGBA16F 3D Volumetric Probe fallback
     std::array<GpuImage, 3> mLightmapPlanes{}; // 3x RxR RGBA16F UV2 Lightmap Neural PRT (zero cross-talk!)
     VkSampler mLinearSampler = VK_NULL_HANDLE;

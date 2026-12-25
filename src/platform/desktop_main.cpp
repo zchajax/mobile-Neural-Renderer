@@ -109,8 +109,8 @@ int main(int argc, char** argv) {
             return (i + 1 < argc) ? std::string(argv[++i]) : std::string();
         };
         if (a == "--help" || a == "-h") { PrintHelp(); return 0; }
-        else if (a == "--width") cfg.width = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
-        else if (a == "--height") cfg.height = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
+        else if (a == "--width") cfg.width = static_cast<uint32_t>(std::max(1, std::atoi(nextArg().c_str())));
+        else if (a == "--height") cfg.height = static_cast<uint32_t>(std::max(1, std::atoi(nextArg().c_str())));
         else if (a == "--scale") cfg.initialSettings.renderScale = static_cast<float>(std::atof(nextArg().c_str()));
         else if (a == "--gltf") cfg.gltfPath = nextArg();
         else if (a == "--scene") {

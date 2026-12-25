@@ -11,7 +11,8 @@ namespace mnr {
 
 class Scene {
 public:
-    static constexpr uint32_t kMaxTextures = 16;
+    // 15 albedo textures + 1 shadow map = 16 fragment samplers (strict Vulkan 1.1 mobile / MoltenVK limit!)
+    static constexpr uint32_t kMaxTextures = 15;
 
     // Builds one of the 4 built-in classic graphics benchmark scenes
     void LoadPreset(VulkanContext& ctx, ScenePreset preset);

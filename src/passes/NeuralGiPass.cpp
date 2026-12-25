@@ -91,14 +91,16 @@ NeuralExecMode NeuralGiPass::GetRequestedExecMode(const FrameContext& fc) const 
 }
 
 void NeuralGiPass::RecreateInfillQueueBuffer(VulkanContext& ctx, VkExtent2D renderExtent) {
-    rhi::DestroyBuffer(ctx, mInfillQueueBuf);
     const VkDeviceSize maxPixels = static_cast<VkDeviceSize>(std::max(1u, renderExtent.width)) *
                                    static_cast<VkDeviceSize>(std::max(1u, renderExtent.height));
     const VkDeviceSize totalBytes = 16 + maxPixels * sizeof(uint32_t);
-    mInfillQueueBuf = rhi::CreateBuffer(
-        ctx, totalBytes,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VMA_MEMORY_USAGE_GPU_ONLY, false, "GiInfillIndirectQueue");
+    for (uint32_t s = 0; s < kSlotCount; ++s) {
+        rhi::DestroyBuffer(ctx, mInfillQueueBufs[s]);
+        mInfillQueueBufs[s] = rhi::CreateBuffer(
+            ctx, totalBytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VMA_MEMORY_USAGE_GPU_ONLY, false, "GiInfillIndirectQueue");
+    }
 }
 
 void NeuralGiPass::RecreateLightmapPlanes(VulkanContext& ctx, uint32_t res) {
@@ -340,9 +342,9 @@ void NeuralGiPass::UpdateStaticDescriptors(VulkanContext& ctx, const RenderTarge
     };
     VkDescriptorImageInfo sceneColorImg{VK_NULL_HANDLE, targets.sceneColor.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo indirectGiImg{VK_NULL_HANDLE, targets.indirectGi.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorBufferInfo biQueue{mInfillQueueBuf.handle, 0, mInfillQueueBuf.size};
 
     for (uint32_t s = 0; s < kSlotCount; ++s) {
+        VkDescriptorBufferInfo biQueue{mInfillQueueBufs[s].handle, 0, mInfillQueueBufs[s].size};
         VkWriteDescriptorSet w[24]{};
         // Pack: Depth(1), NormalRough(2), TriXY(4), TriXZ(5), TriYZ(6), MotionUv2(7)
         w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
@@ -525,9 +527,10 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
     const GiParamsUbo ubo = BuildGiParamsUbo(fc, gridExtent, tensorViewProj);
     rhi::UpdateBuffer(*fc.ctx, mApplyUbos[slotIdx], &ubo, sizeof(ubo));
 
-    // Reset GPU-driven indirect dispatch header: {dispatchX=0, dispatchY=1, dispatchZ=1, pixelCount=0}
+    // Reset this slot's dedicated GPU-driven indirect dispatch header: {dispatchX=0, dispatchY=1, dispatchZ=1, pixelCount=0}
+    GpuBuffer& queueBuf = mInfillQueueBufs[slotIdx];
     const uint32_t initHeader[4] = {0u, 1u, 1u, 0u};
-    vkCmdUpdateBuffer(fc.cmd, mInfillQueueBuf.handle, 0, sizeof(initHeader), initHeader);
+    vkCmdUpdateBuffer(fc.cmd, queueBuf.handle, 0, sizeof(initHeader), initHeader);
 
     VkBufferMemoryBarrier initBar{};
     initBar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -535,7 +538,7 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
     initBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     initBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     initBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    initBar.buffer = mInfillQueueBuf.handle;
+    initBar.buffer = queueBuf.handle;
     initBar.offset = 0;
     initBar.size = 16;
     vkCmdPipelineBarrier(fc.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -559,9 +562,9 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
     queueBar.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
     queueBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     queueBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    queueBar.buffer = mInfillQueueBuf.handle;
+    queueBar.buffer = queueBuf.handle;
     queueBar.offset = 0;
-    queueBar.size = mInfillQueueBuf.size;
+    queueBar.size = queueBuf.size;
 
     VkImageMemoryBarrier imgBars[2]{};
     const VkImage imgs[2] = {targets.sceneColor.handle, targets.indirectGi.handle};
@@ -585,14 +588,15 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
     const bool useFp16 = (mInfillPipelineFp16 != VK_NULL_HANDLE) && (!fc.settings || fc.settings->useFp16Hint);
     vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, useFp16 ? mInfillPipelineFp16 : mInfillPipeline);
     vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mInfillPipeLayout, 0, 1, &mInfillSets[slotIdx], 0, nullptr);
-    vkCmdDispatchIndirect(fc.cmd, mInfillQueueBuf.handle, 0);
+    vkCmdDispatchIndirect(fc.cmd, queueBuf.handle, 0);
 
-    // Restore SHADER_READ_ONLY_OPTIMAL cleanly for TranslucentPass, UpscalePass, TAA, CompositePass
+    // Restore SHADER_READ_ONLY_OPTIMAL cleanly for IblPass (compute), TranslucentPass, UpscalePass, TAA, CompositePass
     rhi::TransitionImage(fc.cmd, targets.sceneColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
     rhi::TransitionImage(fc.cmd, targets.indirectGi, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_ACCESS_SHADER_READ_BIT);
 }
 
 void NeuralGiPass::OnFeatureDestroy(VulkanContext& ctx) {
@@ -615,7 +619,7 @@ void NeuralGiPass::OnFeatureDestroy(VulkanContext& ctx) {
     for (auto& u : mParamsUbos) rhi::DestroyBuffer(ctx, u);
     for (auto& u : mApplyUbos) rhi::DestroyBuffer(ctx, u);
     rhi::DestroyBuffer(ctx, mFallbackWeightsBuf);
-    rhi::DestroyBuffer(ctx, mInfillQueueBuf);
+    for (auto& q : mInfillQueueBufs) rhi::DestroyBuffer(ctx, q);
     for (auto& tp : mTriPlanes) rhi::DestroyImage(ctx, tp);
     for (auto& lm : mLightmapPlanes) rhi::DestroyImage(ctx, lm);
     mLightmapRes = 0;

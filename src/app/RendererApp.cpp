@@ -32,7 +32,10 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mAppliedRenderScale = std::clamp(mSettings.renderScale, 0.25f, 1.0f);
     mLastNeuralMode = mSettings.neuralMode;
     mVsync = config.vsync;
-    mPendingExtent = {config.width, config.height};
+    mNativeWindowHandle = config.nativeWindowHandle;
+    const uint32_t safeWidth = std::max(1u, config.width);
+    const uint32_t safeHeight = std::max(1u, config.height);
+    mPendingExtent = {safeWidth, safeHeight};
 
     VulkanInitParams vkParams{};
     vkParams.appName = "MobileNeuralRenderer";
@@ -44,15 +47,17 @@ bool RendererApp::Initialize(const AppConfig& config) {
         return false;
     }
 
-    VkExtent2D displayExtent{config.width, config.height};
+    VkExtent2D displayExtent{safeWidth, safeHeight};
     VkFormat outputFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
     if (!config.headless) {
-        if (!mSwapchain.Create(mCtx, config.width, config.height, mVsync)) {
+        if (!mSwapchain.Create(mCtx, safeWidth, safeHeight, mVsync)) {
             return false;
         }
         displayExtent = mSwapchain.GetExtent();
         outputFormat = mSwapchain.GetFormat();
+        mSwapchainFormat = outputFormat;
+        mSwapchainImageCount = mSwapchain.GetImageCount();
     }
 
     CreateSyncObjects();
@@ -205,13 +210,15 @@ void RendererApp::DestroySyncObjects() {
 void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScale) {
     DestroyRenderTargets();
 
+    displayExtent.width = std::max(1u, displayExtent.width);
+    displayExtent.height = std::max(1u, displayExtent.height);
     mTargets.displayExtent = displayExtent;
     uint32_t rw = std::max(64u, static_cast<uint32_t>(std::round(displayExtent.width * renderScale)));
     uint32_t rh = std::max(64u, static_cast<uint32_t>(std::round(displayExtent.height * renderScale)));
     mTargets.renderExtent = {rw, rh};
 
     VkImageUsageFlags colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    VkImageUsageFlags sceneColorUsage = colorUsage | VK_IMAGE_USAGE_STORAGE_BIT;
+    VkImageUsageFlags sceneColorUsage = colorUsage | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VkImageUsageFlags storageUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
     mTargets.sceneColor = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, sceneColorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_SceneColor");
@@ -230,7 +237,7 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
     uint32_t shadowRes = static_cast<uint32_t>(std::clamp(mSettings.shadowResolution, 512, 2048));
     mTargets.shadowExtent = {shadowRes, shadowRes};
     mTargets.shadowMap = rhi::CreateImage2D(mCtx, shadowRes, shadowRes, VK_FORMAT_D16_UNORM,
-                                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                             VK_IMAGE_ASPECT_DEPTH_BIT, "RT_ShadowMap_D16");
 
     // Quarter-res Bloom ping-pong targets
@@ -279,6 +286,12 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                  VK_ACCESS_SHADER_READ_BIT);
         }
+        VkClearDepthStencilValue depthClear{1.0f, 0};
+        VkImageSubresourceRange depthRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        rhi::TransitionImage(cmd, mTargets.shadowMap, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdClearDepthStencilImage(cmd, mTargets.shadowMap.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    &depthClear, 1, &depthRange);
         rhi::TransitionImage(cmd, mTargets.shadowMap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     });
@@ -355,6 +368,13 @@ void RendererApp::HandlePendingResizeOrScaleChange() {
             views.push_back(mSwapchain.GetImageView(i));
         }
         mCompositePass->SetOutputViews(mCtx, views, displayExtent);
+        if (outFmt != mSwapchainFormat || mSwapchain.GetImageCount() != mSwapchainImageCount) {
+            mUi.Shutdown(mCtx);
+            mUi.Initialize(mCtx, mCompositePass->GetRenderPass(), mSwapchain.GetImageCount(),
+                           mNativeWindowHandle, displayExtent, mIsMobileUi);
+            mSwapchainFormat = outFmt;
+            mSwapchainImageCount = mSwapchain.GetImageCount();
+        }
     }
     mPendingResize = false;
 }
@@ -550,7 +570,8 @@ void RendererApp::RenderFrame() {
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cmd, mTargets.indirectGi.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
         rhi::TransitionImage(cmd, mTargets.indirectGi, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_ACCESS_SHADER_READ_BIT);
         mIndirectGiHasData = false;
     }
 

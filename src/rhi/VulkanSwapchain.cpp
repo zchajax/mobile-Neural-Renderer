@@ -15,6 +15,10 @@ bool VulkanSwapchain::Create(VulkanContext& ctx, uint32_t requestedWidth, uint32
 
     uint32_t fmtCount = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, nullptr);
+    if (fmtCount == 0) {
+        MNR_LOG_ERROR("vkGetPhysicalDeviceSurfaceFormatsKHR returned 0 formats");
+        return false;
+    }
     std::vector<VkSurfaceFormatKHR> formats(fmtCount);
     vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, formats.data());
 
@@ -85,7 +89,11 @@ bool VulkanSwapchain::Create(VulkanContext& ctx, uint32_t requestedWidth, uint32
     sci.imageColorSpace = chosenFmt.colorSpace;
     sci.imageExtent = extent;
     sci.imageArrayLayers = 1;
-    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageUsageFlags swapUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+        swapUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+    sci.imageUsage = swapUsage;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = mPreTransform;
     sci.compositeAlpha = compositeAlpha;

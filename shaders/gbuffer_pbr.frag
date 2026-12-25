@@ -21,7 +21,7 @@ layout(set = 0, binding = 0) uniform FrameUBO {
     FrameUniforms uFrame;
 };
 
-layout(set = 0, binding = 1) uniform sampler2D uTextures[16];
+layout(set = 0, binding = 1) uniform sampler2D uTextures[15];
 
 layout(std430, set = 0, binding = 2) readonly buffer ObjectSSBO {
     ObjectData uObjects[];
@@ -62,7 +62,8 @@ vec3 EvalPbrLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float roug
     float NdotL = max(dot(N, L), 0.0);
     if (NdotL <= 0.0) return vec3(0.0);
 
-    vec3 H = normalize(V + L);
+    vec3 h = V + L;
+    vec3 H = (dot(h, h) > 1e-8) ? normalize(h) : N;
     float NdotV = max(dot(N, V), 1e-4);
     float NdotH = max(dot(N, H), 0.0);
     float HdotV = max(dot(H, V), 0.0);
@@ -92,7 +93,6 @@ vec4 SampleTexByIndex(int idx, vec2 uv, float mipBias) {
     if (idx == 12) return texture(uTextures[12], uv, mipBias);
     if (idx == 13) return texture(uTextures[13], uv, mipBias);
     if (idx == 14) return texture(uTextures[14], uv, mipBias);
-    if (idx == 15) return texture(uTextures[15], uv, mipBias);
     return texture(uTextures[0], uv, mipBias);
 }
 
@@ -132,8 +132,9 @@ void main() {
     float metallic = clamp(obj.pbrParams.y, 0.0, 1.0);
     float emissive = obj.pbrParams.z;
 
-    vec3 N = normalize(inWorldNormal);
-    vec3 V = normalize(uFrame.cameraPosTime.xyz - inWorldPos);
+    vec3 N = (dot(inWorldNormal, inWorldNormal) > 1e-8) ? normalize(inWorldNormal) : vec3(0.0, 1.0, 0.0);
+    vec3 toCam = uFrame.cameraPosTime.xyz - inWorldPos;
+    vec3 V = (dot(toCam, toCam) > 1e-8) ? normalize(toCam) : N;
     float t = uFrame.cameraPosTime.w;
     int lightingProfile = int(uFrame.mipAndSceneParams.y + 0.5);
 
