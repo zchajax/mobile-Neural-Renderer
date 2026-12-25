@@ -1001,7 +1001,10 @@ def sample_tod_conditions(pt: VectorizedPathTracer, n_pts: int, device: torch.de
 def ensure_layout_json(scene_name: str, layout_dir: str, exe_path: str) -> str:
     os.makedirs(layout_dir, exist_ok=True)
     path = os.path.join(layout_dir, f"{scene_name}_layout.json")
-    if not os.path.exists(path):
+    stale = (not os.path.exists(path)) or (
+        os.path.exists(exe_path) and os.path.getmtime(exe_path) > os.path.getmtime(path)
+    )
+    if stale:
         print(f"  Exporting exact C++ UV2 Lightmap layout via {exe_path} ...")
         subprocess.run(
             [exe_path, "--headless", "--scene", scene_name, "--export-gi-layout", path],

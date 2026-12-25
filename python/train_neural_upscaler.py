@@ -11,10 +11,24 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import sys
 
 from mnr_format import read_pfm, save_mnrw
+
+
+def karis_forward(rgb):
+    """Exact mirror of shaders/neural_upscale.comp KarisForward (strictly invertible max-RGB)."""
+    import numpy as np
+    c = np.clip(rgb, 0.0, 256.0)
+    peak = np.max(c, axis=-1, keepdims=True)
+    return c / (1.0 + peak)
+
+
+def rgb_to_ycocg_y(rgb):
+    """Luma channel Y of RgbToYCoCg in shaders/neural_upscale.comp."""
+    return 0.25 * rgb[..., 0:1] + 0.50 * rgb[..., 1:2] + 0.25 * rgb[..., 2:3]
 
 
 def export_torch_model(model, out_path: str) -> None:
@@ -68,48 +82,78 @@ def main() -> int:
 
     if frame_dirs:
         print(f"[MNR-Py] Loading {len(frame_dirs)} dumped frames from {args.dataset}...")
+        rng = np.random.default_rng(42)
         for fd in frame_dirs:
             low_p = os.path.join(fd, "color_lowres.pfm")
             mv_p = os.path.join(fd, "motion.pfm")
             if not (os.path.exists(low_p) and os.path.exists(mv_p)):
                 continue
-            low = np.clip(read_pfm(low_p), 0.0, 100.0)
+            low = np.clip(read_pfm(low_p), 0.0, 256.0)
             mv = read_pfm(mv_p)[..., :2]
-            log_low = np.log1p(low)
-            # 3x3 box mean in numpy
-            pad = np.pad(log_low, ((1, 1), (1, 1), (0, 0)), mode="edge")
-            mean_log = sum(
-                pad[dy : dy + log_low.shape[0], dx : dx + log_low.shape[1]]
-                for dy in range(3)
-                for dx in range(3)
-            ) / 9.0
-            detail = log_low - mean_log
-            luma_std = np.clip(np.abs(detail).mean(axis=-1, keepdims=True) * 4.0, 0.0, 1.0)
-            mv_mag = np.clip(np.linalg.norm(mv, axis=-1, keepdims=True) * 32.0, 0.0, 1.0)
-            edge = luma_std
-            # Self-supervised sharpness + motion-aware alpha target
-            hist_log = log_low + np.random.normal(0.0, 0.02, size=log_low.shape).astype(np.float32)
-            feat = np.concatenate([log_low, hist_log, detail, luma_std, mv_mag, edge], axis=-1).reshape(-1, 12)
-            target_res = np.clip(0.32 * detail, -0.35, 0.35).reshape(-1, 3)
-            target_alpha = np.clip(0.92 - 0.65 * mv_mag - 0.25 * edge, 0.08, 0.95).reshape(-1, 1)
+            disp_w, disp_h = low.shape[1] * 2.0, low.shape[0] * 2.0
+            meta_p = os.path.join(fd, "meta.json")
+            if os.path.exists(meta_p):
+                with open(meta_p, "r", encoding="utf-8") as mf:
+                    meta = json.load(mf)
+                    disp_w = float(meta.get("displayWidth", disp_w))
+                    disp_h = float(meta.get("displayHeight", disp_h))
+
+            # Feature space matches shaders/neural_upscale.comp lines 226-233 verbatim:
+            # x[0..2]=sampleKaris, x[3..5]=clippedHistKaris, x[6..8]=detailFeat,
+            # x[9]=clamp(sigmaYcc.x * 2.5, 0, 1), x[10]=clamp(motionPx * 0.08, 0, 1), x[11]=disocclude/edge
+            karis_low = karis_forward(low)
+            pad = np.pad(karis_low, ((1, 1), (1, 1), (0, 0)), mode="edge")
+            nb_sum = np.zeros_like(karis_low)
+            y_sum = np.zeros(karis_low.shape[:2] + (1,), dtype=np.float32)
+            y_sq_sum = np.zeros_like(y_sum)
+            for dy in range(3):
+                for dx in range(3):
+                    tap = pad[dy : dy + karis_low.shape[0], dx : dx + karis_low.shape[1]]
+                    nb_sum += tap
+                    ty = rgb_to_ycocg_y(tap)
+                    y_sum += ty
+                    y_sq_sum += ty * ty
+            mean_karis = nb_sum / 9.0
+            mean_y = y_sum / 9.0
+            sigma_y = np.sqrt(np.maximum(y_sq_sum / 9.0 - mean_y * mean_y, 0.0))
+
+            hist_karis = np.clip(
+                karis_low + rng.normal(0.0, 0.015, size=karis_low.shape).astype(np.float32),
+                0.0,
+                0.992,
+            )
+            detail = (0.5 * (karis_low + hist_karis)) - mean_karis
+            luma_std_feat = np.clip(sigma_y * 2.5, 0.0, 1.0)
+            mv_px = np.sqrt((mv[..., 0:1] * disp_w) ** 2 + (mv[..., 1:2] * disp_h) ** 2)
+            mv_feat = np.clip(mv_px * 0.08, 0.0, 1.0)
+            motion_factor = np.clip(mv_px * 0.35, 0.0, 1.0)
+            edge_feat = np.clip(luma_std_feat * motion_factor, 0.0, 1.0)
+
+            feat = np.concatenate(
+                [karis_low, hist_karis, detail, luma_std_feat, mv_feat, edge_feat], axis=-1
+            ).reshape(-1, 12)
+            target_res = np.clip(0.24 * detail, -0.20, 0.20).reshape(-1, 3)
+            target_alpha = np.clip(0.92 - 0.65 * mv_feat - 0.25 * edge_feat, 0.08, 0.95).reshape(-1, 1)
             tgt = np.concatenate([target_res, target_alpha], axis=-1)
-            idx = np.random.choice(feat.shape[0], size=min(8192, feat.shape[0]), replace=False)
+            idx = rng.choice(feat.shape[0], size=min(8192, feat.shape[0]), replace=False)
             samples_x.append(feat[idx])
             samples_target.append(tgt[idx])
 
     if not samples_x:
-        print("[MNR-Py] Training on synthetic high-frequency edge & motion distribution...")
+        print("[MNR-Py] Training on synthetic Karis-space high-frequency edge & motion distribution...")
         rng = np.random.default_rng(42)
         n = 16384
-        curr = rng.uniform(0.0, 1.5, size=(n, 3)).astype(np.float32)
-        detail = rng.normal(0.0, 0.12, size=(n, 3)).astype(np.float32)
-        hist = np.clip(curr + rng.normal(0.0, 0.04, size=(n, 3)), 0.0, 2.0).astype(np.float32)
-        luma_std = np.clip(np.abs(detail).mean(axis=-1, keepdims=True) * 3.0, 0.0, 1.0)
-        mv_mag = rng.uniform(0.0, 1.0, size=(n, 1)).astype(np.float32)
-        edge = rng.uniform(0.0, 1.0, size=(n, 1)).astype(np.float32)
-        feat = np.concatenate([curr, hist, detail, luma_std, mv_mag, edge], axis=-1)
-        target_res = np.clip(0.35 * detail + 0.08 * (curr - hist), -0.35, 0.35)
-        target_alpha = np.clip(0.90 - 0.60 * mv_mag - 0.25 * edge, 0.1, 0.94)
+        # Sample HDR linear RGB and transform via exact max-RGB KarisForward -> [0, 0.992]
+        hdr_curr = np.exp(rng.uniform(-3.0, 2.0, size=(n, 3)).astype(np.float32))
+        curr = karis_forward(hdr_curr).astype(np.float32)
+        detail = rng.normal(0.0, 0.06, size=(n, 3)).astype(np.float32)
+        hist = np.clip(curr + rng.normal(0.0, 0.025, size=(n, 3)), 0.0, 0.992).astype(np.float32)
+        luma_std_feat = np.clip(np.abs(rgb_to_ycocg_y(detail)) * 5.0, 0.0, 1.0).astype(np.float32)
+        mv_feat = rng.uniform(0.0, 1.0, size=(n, 1)).astype(np.float32)
+        edge_feat = rng.uniform(0.0, 1.0, size=(n, 1)).astype(np.float32)
+        feat = np.concatenate([curr, hist, detail, luma_std_feat, mv_feat, edge_feat], axis=-1)
+        target_res = np.clip(0.24 * detail, -0.20, 0.20)
+        target_alpha = np.clip(0.92 - 0.65 * mv_feat - 0.25 * edge_feat, 0.08, 0.95)
         samples_x.append(feat)
         samples_target.append(np.concatenate([target_res, target_alpha], axis=-1))
 

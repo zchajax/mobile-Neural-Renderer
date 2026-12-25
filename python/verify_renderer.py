@@ -308,8 +308,48 @@ def main() -> int:
             f"mean={m_fin:.5f}, p99={p99_fin:.4f}, max={max_fin:.4f}, >0.03={gt_fin:.3f}%",
         )
 
+        print("\n=== 4. Red-Team Edge-Case & Stability Gates ===")
+        # 4a. --no-ibl --view ibl must clear sceneColor cleanly to black (verifies TRANSFER_DST_BIT & clear path)
+        noibl_view_p = work_dir / "edge_noibl_view.png"
+        run_capture(exe, noibl_view_p, ["--scene", "materials", "--no-ibl", "--view", "ibl"], frames=6)
+        noibl_arr = load_rgb01(noibl_view_p)
+        check_gate(
+            failures, "Edge: --no-ibl --view ibl clears cleanly to black",
+            float(noibl_arr.max()) <= 0.01,
+            f"max_rgb={noibl_arr.max():.4f} (need <= 0.01)",
+        )
+
+        # 4b. --mode off --taa --dump-dataset must read resolved neuralHistory (non-black & finite)
+        taa_dump_dir = work_dir / "edge_taa_dump"
+        subprocess.run(
+            [str(exe), "--headless", "--width", "640", "--height", "360", "--scene", "materials",
+             "--mode", "off", "--taa", "--frames", "6", "--dump-dataset", str(taa_dump_dir)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        taa_dumps = sorted(taa_dump_dir.glob("frame_*/neural_output.png"))
+        taa_nonblack = False
+        taa_mean = 0.0
+        if taa_dumps:
+            taa_img = load_rgb01(taa_dumps[-1])
+            taa_mean = float(taa_img.mean())
+            taa_nonblack = taa_mean > 0.05
+        check_gate(
+            failures, "Edge: --mode off --taa dataset dump non-black",
+            taa_nonblack,
+            f"dumps={len(taa_dumps)}, mean_rgb={taa_mean:.4f} (need > 0.05)",
+        )
+
+        # 4c. Degenerate --width 0 --height 0 must clamp safely without crashing
+        zero_p = work_dir / "edge_zero_dim.png"
+        run_capture(exe, zero_p, ["--scene", "nss", "--width", "0", "--height", "0", "--view", "final"], frames=3)
+        check_gate(
+            failures, "Edge: --width 0 --height 0 clamps safely",
+            zero_p.exists() and zero_p.stat().st_size > 0,
+            f"file_bytes={zero_p.stat().st_size if zero_p.exists() else 0}",
+        )
+
         if args.full:
-            print("\n=== 4. Moving-Camera Async NPU Parity & 4K GPU Budget Gates ===")
+            print("\n=== 5. Moving-Camera Async NPU Parity & 4K GPU Budget Gates ===")
             mv_a_p = work_dir / "mv_async_gi.png"
             mv_s_p = work_dir / "mv_sync_gi.png"
             run_capture(exe, mv_a_p, ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "dml", "--view", "gi", "--benchmark", str(work_dir / "mv_a")], frames=18)
