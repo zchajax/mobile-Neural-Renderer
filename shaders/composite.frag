@@ -90,12 +90,10 @@ vec3 EvalView(vec2 uv, int mode, float splitPos, bool resolvedActive) {
                 ivec2 t = clamp(i0 + ivec2(dx, dy), ivec2(0), maxIdx);
                 vec3 sc = max(texelFetch(uBaselineColor, t, 0).rgb, vec3(0.0));
                 vec4 albMet = texelFetch(uAlbedo, t, 0);
-                float rough = clamp(texelFetch(uNormalRoughness, t, 0).w, 0.05, 1.0);
                 float ao = clamp(texelFetch(uAoBuffer, t, 0).r, 0.04, 1.0);
                 vec3 giW = max(texelFetch(uIndirectGi, t, 0).rgb, vec3(0.0));
                 vec3 mbAo = MultiBounceAO(ao, albMet.rgb);
-                vec3 giAdd = (giW / ao) * mbAo * albMet.rgb * (1.0 - albMet.a) +
-                             giW * albMet.rgb * albMet.a * (0.30 + 0.55 * (1.0 - rough));
+                vec3 giAdd = (giW / ao) * mbAo * albMet.rgb * (1.0 - albMet.a);
                 vec3 dirT = max(sc - giAdd, vec3(0.0));
                 vec3 fracT = clamp(dirT / max(sc, vec3(1e-4)), vec3(0.0), vec3(1.0));
                 ratioSum += fracT * (wx * wy);
@@ -136,6 +134,9 @@ vec3 EvalView(vec2 uv, int mode, float splitPos, bool resolvedActive) {
     } else if (mode == 10) {
         // Mobile Horizon-Based GTAO visibility buffer (grayscale linear -> sRGB)
         return LinearToSrgb(vec3(texture(uAoBuffer, lowUv).r));
+    } else if (mode == 11) {
+        // Isolated Mobile Split-Sum Specular IBL + Specular Occlusion (written into uBaselineColor by IblPass)
+        return ApplyPostAndSrgb(texture(uBaselineColor, lowUv).rgb, uv, false);
     }
     return ApplyPostAndSrgb(resolvedHdr, uv, true);
 }

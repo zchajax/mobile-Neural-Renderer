@@ -24,6 +24,7 @@ class ShadowMapPass;
 class GBufferPbrPass;
 class GtaoPass;
 class NeuralGiPass;
+class IblPass;
 class TranslucentPass;
 class NeuralUpscalePass;
 class NeuralMaterialMlpPass;
@@ -101,6 +102,7 @@ private:
     GBufferPbrPass* mGBufferPass = nullptr;
     GtaoPass* mGtaoPass = nullptr;
     NeuralGiPass* mGiPass = nullptr;
+    IblPass* mIblPass = nullptr;
     TranslucentPass* mTranslucentPass = nullptr;
     NeuralUpscalePass* mUpscalePass = nullptr;
     NeuralMaterialMlpPass* mMlpPass = nullptr;

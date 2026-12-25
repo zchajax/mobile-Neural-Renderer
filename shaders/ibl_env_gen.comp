@@ -1,0 +1,198 @@
+#version 450
+
+// Dynamic Scene-Aware & TOD-Aware Environment Reflection Probe Generator (128x128x6 RGBA16F):
+// Runs ONLY when scene preset or TOD solar hour changes (0.000 ms steady-state cost!).
+// Generates physically consistent HDR reflection captures for:
+//   profile 0: Studio Softbox + TOD Physical Sky Dome (ideal for Material Gallery 5x5 PBR & NSS & glTF)
+//   profile 1: Cornell Box Closed Enclosure (Red/Green walls, White ceiling/back/floor, HDR Area Light + Blocks)
+//   profile 2: Sponza Atrium Courtyard (Open TOD Sky/Sun + Limestone Colonnade + Colored Banners + 4 Warm Lanterns)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform IblGenUBO {
+    vec4 sunDirIntensity; // xyz = sunDir, w = lightingProfile (0=Studio, 1=Cornell, 2=Sponza)
+    vec4 sunColorAndHour; // xyz = sunRadiance, w = todHour
+    vec4 skyColorAndTod;  // xyz = skyRadiance, w = todEnabled
+    vec4 probeCenterPad;  // xyz = reflection capture world origin, w = cubemapSize
+} uGen;
+
+layout(rgba16f, set = 0, binding = 1) uniform writeonly image2DArray uEnvCube;
+
+vec3 CubeDirFromTexel(ivec2 px, int face, float invSize) {
+    float u = (float(px.x) + 0.5) * invSize * 2.0 - 1.0;
+    float v = (float(px.y) + 0.5) * invSize * 2.0 - 1.0;
+    if (face == 0) return normalize(vec3( 1.0, -v, -u));
+    if (face == 1) return normalize(vec3(-1.0, -v,  u));
+    if (face == 2) return normalize(vec3(   u,  1.0,  v));
+    if (face == 3) return normalize(vec3(   u, -1.0, -v));
+    if (face == 4) return normalize(vec3(   u, -v,  1.0));
+    return normalize(vec3(-u, -v, -1.0));
+}
+
+// Physical TOD sky dome + crisp solar disc (used by Studio/Materials & Sponza open atrium)
+vec3 EvalTodSky(vec3 dir, vec3 sunDir, vec3 sunRad, vec3 skyRad) {
+    float up = clamp(dir.y, 0.0, 1.0);
+    float sunHeight = clamp(sunDir.y, 0.0, 1.0);
+    vec3 horizonCol = mix(skyRad * 0.55 + vec3(0.025, 0.028, 0.04),
+                          skyRad * 1.45 + sunRad * 0.16,
+                          smoothstep(0.0, 0.35, sunHeight + 0.15));
+    vec3 zenithCol = skyRad * 1.65 + vec3(0.015, 0.025, 0.045);
+    vec3 sky = mix(horizonCol, zenithCol, pow(up, 0.52));
+
+    float sunCos = max(dot(dir, sunDir), 0.0);
+    float sunGlow = pow(sunCos, 16.0) * 0.30 + pow(sunCos, 140.0) * 1.8;
+    float sunDisc = smoothstep(0.9970, 0.9994, sunCos) * 7.5;
+    sky += sunRad * (sunGlow + sunDisc);
+    return sky;
+}
+
+// Ray-AABB interior intersection (returns hit position & inward normal for box reflection capture)
+void IntersectInteriorBox(vec3 orig, vec3 dir, vec3 bMin, vec3 bMax, out vec3 hitPos, out vec3 hitNormal) {
+    vec3 invD = 1.0 / (dir + vec3(lessThan(abs(dir), vec3(1e-5))) * 1e-5);
+    vec3 t0 = (bMin - orig) * invD;
+    vec3 t1 = (bMax - orig) * invD;
+    vec3 tFar = max(t0, t1);
+    float t = min(min(tFar.x, tFar.y), tFar.z);
+    hitPos = orig + dir * max(t, 0.0);
+
+    vec3 c = 0.5 * (bMin + bMax);
+    vec3 h = max(0.5 * (bMax - bMin), vec3(1e-4));
+    vec3 rel = (hitPos - c) / h;
+    vec3 aRel = abs(rel);
+    if (aRel.x >= aRel.y && aRel.x >= aRel.z) {
+        hitNormal = vec3(-sign(rel.x), 0.0, 0.0);
+    } else if (aRel.y >= aRel.x && aRel.y >= aRel.z) {
+        hitNormal = vec3(0.0, -sign(rel.y), 0.0);
+    } else {
+        hitNormal = vec3(0.0, 0.0, -sign(rel.z));
+    }
+}
+
+vec3 EvalStudioHdri(vec3 dir, vec3 sunDir, vec3 sunRad, vec3 skyRad) {
+    vec3 col;
+    if (dir.y >= 0.0) {
+        // Blend TOD physical sky with crisp Substance/UE5-style Studio Softboxes for vivid PBR metallic contrast
+        vec3 sky = EvalTodSky(dir, sunDir, sunRad * 0.75, skyRad);
+        // Overhead warm-white key softbox + cool-white rim softbox strip
+        float boxKey = smoothstep(0.55, 0.88, dir.y) * smoothstep(0.55, 0.25, abs(dir.x - 0.35)) * smoothstep(0.65, 0.35, abs(dir.z - 0.10));
+        float boxRim = smoothstep(0.20, 0.55, dir.y) * smoothstep(0.45, 0.15, abs(dir.x + 0.65)) * smoothstep(0.55, 0.25, abs(dir.z + 0.25));
+        float horizonBand = exp(-abs(dir.y - 0.06) * 14.0) * 0.38;
+        col = sky * 0.72 + vec3(3.4, 3.2, 2.95) * boxKey + vec3(1.45, 1.85, 2.55) * boxRim + (skyRad + vec3(0.28, 0.30, 0.34)) * horizonBand;
+    } else {
+        // Studio ground reflection with subtle grid contrast so curved chrome spheres show clean horizon silhouette
+        float down = clamp(-dir.y, 0.0, 1.0);
+        vec3 baseGround = vec3(0.09, 0.095, 0.11) + sunRad * 0.035;
+        vec2 gUv = dir.xz / max(-dir.y, 0.12);
+        float checker = step(0.0, sin(gUv.x * 3.14159) * sin(gUv.y * 3.14159));
+        col = baseGround * mix(0.72, 1.25, checker * smoothstep(0.02, 0.25, down));
+    }
+    return col;
+}
+
+vec3 EvalCornellEnv(vec3 dir, vec3 probePos) {
+    vec3 bMin = vec3(-2.75, 0.0, -2.75);
+    vec3 bMax = vec3( 2.75, 5.0,  2.75);
+    vec3 hitP, hitN;
+    IntersectInteriorBox(probePos, dir, bMin, bMax, hitP, hitN);
+
+    // Ceiling HDR area light panel (matches Cornell Box Scene.cpp: x in [-0.78..0.78], z in [-0.88..0.68])
+    if (hitN.y < -0.5 && abs(hitP.x) <= 0.78 && abs(hitP.z + 0.10) <= 0.78) {
+        return vec3(6.8, 6.4, 5.7);
+    }
+
+    // Wall base colors matching Scene::BuildCornellBoxScene
+    vec3 albedo = vec3(0.82, 0.80, 0.78);
+    if (hitN.x > 0.5) albedo = vec3(0.84, 0.14, 0.12);       // Left Red Wall
+    else if (hitN.x < -0.5) albedo = vec3(0.14, 0.72, 0.22); // Right Green Wall
+    else if (hitN.z < -0.5) albedo = vec3(0.20, 0.21, 0.24); // Open front camera side (darker studio backdrop)
+
+    // Physical direct illumination from ceiling area light + subtle warm/cool inter-reflection gradient
+    vec3 toLight = vec3(0.0, 4.95, -0.1) - hitP;
+    float dist = length(toLight);
+    vec3 L = toLight / max(dist, 1e-3);
+    float ndotl = max(dot(hitN, L), 0.0);
+    float facing = clamp(-L.y, 0.15, 1.0);
+    float direct = ndotl * facing * (12.0 / (dist * dist + 1.5));
+
+    // Subtle red/green color bleed across the room so reflections carry authentic GI warmth
+    vec3 bleed = mix(vec3(0.26, 0.14, 0.12), vec3(0.14, 0.24, 0.15), clamp(hitP.x / 2.75 * 0.5 + 0.5, 0.0, 1.0));
+    return albedo * (vec3(1.0, 0.96, 0.88) * direct + bleed);
+}
+
+vec3 EvalSponzaEnv(vec3 dir, vec3 probePos, vec3 sunDir, vec3 sunRad, vec3 skyRad) {
+    vec3 bMin = vec3(-8.5, 0.0, -5.4);
+    vec3 bMax = vec3( 8.5, 8.4,  5.4);
+    vec3 hitP, hitN;
+    IntersectInteriorBox(probePos, dir, bMin, bMax, hitP, hitN);
+
+    // Open central sky atrium roof (|z| < 3.05, |x| < 8.0) -> real TOD sky + sun disc!
+    if (hitN.y < -0.5 && abs(hitP.z) < 3.05) {
+        return EvalTodSky(dir, sunDir, sunRad, skyRad);
+    }
+
+    // Courtyard floor, colonnade walls, hanging colored banners & 2nd floor gallery
+    vec3 albedo = vec3(0.84, 0.78, 0.69); // Warm limestone
+    if (hitN.y > 0.5) {
+        albedo = vec3(0.76, 0.70, 0.60); // Courtyard stone tiles
+    } else if (abs(hitN.z) > 0.5 && hitP.y > 0.8 && hitP.y < 3.2) {
+        // Approximate hanging colored Sponza banners along North/South colonnades for vivid metallic reflection cues
+        float bay = fract((hitP.x + 6.0) / 2.6);
+        if (bay > 0.22 && bay < 0.78) {
+            int bayIdx = int(floor((hitP.x + 6.0) / 2.6));
+            int mod3 = ((bayIdx % 3) + 3) % 3;
+            if (mod3 == 0) albedo = vec3(0.80, 0.22, 0.18);      // Red banner
+            else if (mod3 == 1) albedo = vec3(0.20, 0.54, 0.32); // Green banner
+            else albedo = vec3(0.20, 0.36, 0.74);                // Blue banner
+        }
+    }
+
+    // Direct sun illumination on surfaces visible to the central sky opening
+    float ndotl = max(dot(hitN, sunDir), 0.0);
+    float atriumVis = smoothstep(4.6, 2.2, abs(hitP.z)) * smoothstep(0.0, 2.0, hitP.y + 1.2);
+    vec3 rad = albedo * (sunRad * ndotl * atriumVis * 0.65 + skyRad * (0.45 + 0.35 * max(hitN.y, 0.0)));
+
+    // Add the 4 warm glowing corridor lanterns so metals & floors pick up crisp warm golden reflection hotspots
+    vec3 lanterns[4] = {
+        vec3(-4.0, 1.7, -2.4),
+        vec3(-1.2, 1.7,  2.4),
+        vec3( 1.6, 1.7, -2.4),
+        vec3( 4.4, 1.7,  2.4)
+    };
+    for (int i = 0; i < 4; ++i) {
+        vec3 toL = lanterns[i] - hitP;
+        float d2 = dot(toL, toL);
+        rad += albedo * vec3(1.5, 0.78, 0.30) * (2.2 / (d2 + 1.2));
+
+        // Direct specular hotspot when reflection ray points straight toward a lantern bulb
+        vec3 lDir = normalize(lanterns[i] - probePos);
+        float bulb = smoothstep(0.985, 0.997, dot(dir, lDir));
+        rad += vec3(4.5, 2.8, 1.1) * bulb;
+    }
+    return rad;
+}
+
+void main() {
+    int sz = int(uGen.probeCenterPad.w + 0.5);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int face = int(gl_GlobalInvocationID.z);
+    if (px.x >= sz || px.y >= sz || face >= 6) return;
+
+    vec3 dir = CubeDirFromTexel(px, face, 1.0 / float(sz));
+    int profile = int(uGen.sunDirIntensity.w + 0.5);
+    vec3 sunDir = normalize(uGen.sunDirIntensity.xyz);
+    vec3 sunRad = uGen.sunColorAndHour.rgb;
+    vec3 skyRad = uGen.skyColorAndTod.rgb;
+
+    vec3 col;
+    if (profile == 1) {
+        col = EvalCornellEnv(dir, uGen.probeCenterPad.xyz);
+    } else if (profile == 2) {
+        col = EvalSponzaEnv(dir, uGen.probeCenterPad.xyz, sunDir, sunRad, skyRad);
+    } else {
+        col = EvalStudioHdri(dir, sunDir, sunRad, skyRad);
+    }
+
+    // Clamp extreme firefly peaks so prefiltered GGX mips stay butter-smooth on mobile FP16
+    col = clamp(col, vec3(0.0), vec3(12.0));
+    imageStore(uEnvCube, ivec3(px, face), vec4(col, 1.0));
+}

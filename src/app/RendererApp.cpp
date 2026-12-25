@@ -5,6 +5,7 @@
 #include "passes/CompositePass.h"
 #include "passes/GBufferPbrPass.h"
 #include "passes/GtaoPass.h"
+#include "passes/IblPass.h"
 #include "passes/NeuralGiPass.h"
 #include "passes/NeuralMaterialMlpPass.h"
 #include "passes/NeuralUpscalePass.h"
@@ -100,6 +101,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
     mGtaoPass = mGraph.AddPass<GtaoPass>();
     mGiPass = mGraph.AddPass<NeuralGiPass>();
+    mIblPass = mGraph.AddPass<IblPass>();
     mTranslucentPass = mGraph.AddPass<TranslucentPass>();
     mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
     mMlpPass = mGraph.AddPass<NeuralMaterialMlpPass>();

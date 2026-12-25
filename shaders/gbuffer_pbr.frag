@@ -206,14 +206,13 @@ void main() {
         float dist2 = length(toL2);
         Lo += EvalPbrLight(N, V, toL2 / max(dist2, 1e-3), vec3(0.45, 0.75, 1.35) * (10.0 / (dist2 * dist2 + 1.0)), albedo, roughness, metallic);
 
-        vec3 R = reflect(-V, N);
         vec3 skyCol = uFrame.skyColorAndFactor.rgb;
         vec3 groundCol = vec3(0.05, 0.045, 0.045) + sunRad * 0.032;
         vec3 diffuseEnv = mix(groundCol, skyCol, N.y * 0.5 + 0.5);
-        vec3 specEnv = mix(groundCol, skyCol * 1.4, R.y * 0.5 + 0.5) * (1.0 - roughness * 0.75);
         vec3 F0 = mix(vec3(0.04), albedo, metallic);
         vec3 F = FresnelSchlick(max(dot(N, V), 0.0), F0);
-        ambient = (1.0 - F) * (1.0 - metallic) * diffuseEnv * albedo + F * specEnv;
+        // Specular environment reflection is handled physically by IblPass (Split-Sum Cubemap + BRDF LUT)
+        ambient = (1.0 - F) * (1.0 - metallic) * diffuseEnv * albedo;
     }
 
     // Decouple direct vs indirect ambient so NeuralGiPass can inject true multi-bounce GI cleanly

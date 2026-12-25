@@ -169,15 +169,14 @@ void main() {
             imageStore(uIndirectGi, px, vec4(indirectIrradiance * ao, 1.0));
 
             vec4 directRgba = imageLoad(uSceneColor, px);
-            float roughness = clamp(nr.w, 0.05, 1.0);
             vec4 albMet = texelFetch(uAlbedo, px, 0);
             vec3 albedo = albMet.rgb;
             float metallic = clamp(albMet.a, 0.0, 1.0);
 
+            // Diffuse Multi-Bounce GI only; indirect specular reflection is provided physically by IblPass!
             vec3 mbAo = MultiBounceAO(ao, albedo);
             vec3 diffuseGi = indirectIrradiance * mbAo * albedo * (1.0 - metallic);
-            vec3 metalSpecGi = indirectIrradiance * ao * albedo * metallic * (0.30 + 0.55 * (1.0 - roughness));
-            imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi + metalSpecGi, directRgba.a));
+            imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi, directRgba.a));
             return;
         }
 

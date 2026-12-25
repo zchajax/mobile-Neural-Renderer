@@ -133,6 +133,52 @@ GpuImage CreateImage2D(VulkanContext& ctx, uint32_t width, uint32_t height, VkFo
     return img;
 }
 
+GpuImage CreateCubemap(VulkanContext& ctx, uint32_t size, uint32_t mipLevels, VkFormat format,
+                       VkImageUsageFlags usage, const char* debugName) {
+    GpuImage img{};
+    img.format = format;
+    img.extent = {size, size};
+    img.mipLevels = std::max(1u, mipLevels);
+    img.arrayLayers = 6;
+    img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {size, size, 1};
+    ici.mipLevels = img.mipLevels;
+    ici.arrayLayers = 6;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    MNR_VK_CHECK(vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &img.handle, &img.allocation, nullptr));
+
+    VkImageViewCreateInfo iv{};
+    iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    iv.image = img.handle;
+    iv.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+    iv.format = format;
+    iv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    iv.subresourceRange.baseMipLevel = 0;
+    iv.subresourceRange.levelCount = img.mipLevels;
+    iv.subresourceRange.baseArrayLayer = 0;
+    iv.subresourceRange.layerCount = 6;
+    MNR_VK_CHECK(vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &img.view));
+
+    if (debugName) {
+        ctx.SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(img.handle), debugName);
+    }
+    return img;
+}
+
 GpuImage CreateTexture2DFromRGBA8(VulkanContext& ctx, const uint8_t* pixels, uint32_t width, uint32_t height,
                                   bool srgb, const char* debugName) {
     VkFormat fmt = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
@@ -319,7 +365,8 @@ void DestroyImage(VulkanContext& ctx, GpuImage& img) {
 void TransitionRawImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
                         VkImageLayout oldLayout, VkImageLayout newLayout,
                         VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
-                        VkPipelineStageFlags dstStage, VkAccessFlags dstAccess) {
+                        VkPipelineStageFlags dstStage, VkAccessFlags dstAccess,
+                        uint32_t mipLevels, uint32_t arrayLayers) {
     VkImageMemoryBarrier barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrier.oldLayout = oldLayout;
@@ -329,9 +376,9 @@ void TransitionRawImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags a
     barrier.image = image;
     barrier.subresourceRange.aspectMask = aspect;
     barrier.subresourceRange.baseMipLevel = 0;
-    barrier.subresourceRange.levelCount = 1;
+    barrier.subresourceRange.levelCount = mipLevels;
     barrier.subresourceRange.baseArrayLayer = 0;
-    barrier.subresourceRange.layerCount = 1;
+    barrier.subresourceRange.layerCount = arrayLayers;
     barrier.srcAccessMask = srcAccess;
     barrier.dstAccessMask = dstAccess;
 
@@ -369,7 +416,8 @@ void TransitionImage(VkCommandBuffer cmd, GpuImage& img, VkImageLayout newLayout
     }
 
     TransitionRawImage(cmd, img.handle, img.aspect, img.layout, newLayout,
-                       srcStage, srcAccess, dstStage, dstAccess);
+                       srcStage, srcAccess, dstStage, dstAccess,
+                       img.mipLevels, img.arrayLayers);
     img.layout = newLayout;
 }
 

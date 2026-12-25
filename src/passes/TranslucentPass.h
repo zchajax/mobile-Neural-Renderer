@@ -14,7 +14,8 @@ public:
     glm::vec4 GetDebugColor() const override { return {0.30f, 0.88f, 0.92f, 1.0f}; }
 
     bool IsEnabled(const FrameContext& fc) const override {
-        return fc.settings && fc.settings->enableTranslucency;
+        return fc.settings && fc.settings->enableTranslucency &&
+               fc.settings->debugView != DebugViewMode::SpecularIbl;
     }
 
     void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;

@@ -21,6 +21,7 @@ struct GpuImage {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent2D extent{0, 0};
     uint32_t mipLevels = 1;
+    uint32_t arrayLayers = 1;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -43,6 +44,9 @@ GpuImage CreateImage2D(VulkanContext& ctx, uint32_t width, uint32_t height, VkFo
                        VkImageUsageFlags usage, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
                        const char* debugName = nullptr);
 
+GpuImage CreateCubemap(VulkanContext& ctx, uint32_t size, uint32_t mipLevels, VkFormat format,
+                       VkImageUsageFlags usage, const char* debugName = nullptr);
+
 GpuImage CreateTexture2DFromRGBA8(VulkanContext& ctx, const uint8_t* pixels, uint32_t width, uint32_t height,
                                   bool srgb = true, const char* debugName = nullptr);
 
@@ -58,7 +62,8 @@ void TransitionImage(VkCommandBuffer cmd, GpuImage& img, VkImageLayout newLayout
 void TransitionRawImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
                         VkImageLayout oldLayout, VkImageLayout newLayout,
                         VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
-                        VkPipelineStageFlags dstStage, VkAccessFlags dstAccess);
+                        VkPipelineStageFlags dstStage, VkAccessFlags dstAccess,
+                        uint32_t mipLevels = 1, uint32_t arrayLayers = 1);
 
 VkSampler CreateSampler(VulkanContext& ctx, VkFilter filter = VK_FILTER_LINEAR,
                         VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);

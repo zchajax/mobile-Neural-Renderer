@@ -169,7 +169,6 @@ void main() {
     vec2 uv = (vec2(px) + 0.5) / vec2(float(rw), float(rh));
     vec4 nr = texelFetch(uNormalRoughness, px, 0);
     vec3 N = normalize(nr.xyz + vec3(1e-6));
-    float roughness = clamp(nr.w, 0.05, 1.0);
     vec4 albMet = texelFetch(uAlbedo, px, 0);
     vec3 albedo = albMet.rgb;
     float metallic = clamp(albMet.a, 0.0, 1.0);
@@ -190,6 +189,5 @@ void main() {
     vec4 directRgba = imageLoad(uSceneColor, px);
     vec3 mbAo = MultiBounceAO(ao, albedo);
     vec3 diffuseGi = indirectIrradiance * mbAo * albedo * (1.0 - metallic);
-    vec3 metalSpecGi = indirectIrradiance * ao * albedo * metallic * (0.30 + 0.55 * (1.0 - roughness));
-    imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi + metalSpecGi, directRgba.a));
+    imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi, directRgba.a));
 }

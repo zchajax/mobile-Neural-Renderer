@@ -47,6 +47,7 @@ set(MNR_CORE_SOURCES
     src/passes/GtaoPass.cpp
     src/passes/NeuralFeaturePass.cpp
     src/passes/NeuralGiPass.cpp
+    src/passes/IblPass.cpp
     src/passes/TranslucentPass.cpp
     src/passes/NeuralUpscalePass.cpp
     src/passes/NeuralMaterialMlpPass.cpp

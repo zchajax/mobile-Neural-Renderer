@@ -366,6 +366,12 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         ImGui::TreePop();
                     }
 
+                    ImGui::Checkbox("Mobile IBL (Specular GI)", &settings.enableIbl);
+                    if (settings.enableIbl && ImGui::TreeNode("IBL Settings")) {
+                        ImGui::SliderFloat("IBL Intensity", &settings.iblIntensity, 0.0f, 2.50f, "%.2f");
+                        ImGui::TreePop();
+                    }
+
                     ImGui::Checkbox("Translucency (Forward Glass)", &settings.enableTranslucency);
 
                     if (settings.neuralMode == NeuralMode::TemporalUpscale) {
@@ -538,10 +544,11 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         "G-Buffer: Reversed-Z Depth",
                         "Error Heatmap (|Resolved - Base|)",
                         "Indirect GI Only (Neural GI)",
-                        "Ambient Occlusion (Mobile GTAO)"
+                        "Ambient Occlusion (Mobile GTAO)",
+                        "Specular IBL (Mobile Split-Sum)"
                     };
                     int dView = static_cast<int>(settings.debugView);
-                    if (ImGui::Combo("View Mode", &dView, debugViews, 11)) {
+                    if (ImGui::Combo("View Mode", &dView, debugViews, 12)) {
                         settings.debugView = static_cast<DebugViewMode>(dView);
                     }
                     if (settings.debugView == DebugViewMode::SplitCompare) {

@@ -70,7 +70,7 @@ void PrintHelp() {
         "  --tod-hour <5.0..20.0>                  Enable TOD at exact solar hour (e.g. 6.4, 12.0, 17.4, 19.5)\n"
         "  --tod-auto                              Enable automatic Time-Of-Day progression\n"
         "  --mode <off|upscale|mlp>Neural pass mode (default upscale)\n"
-        "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error|gi|ao>\n"
+        "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error|gi|ao|ibl>\n"
         "  --weights-upscaler <f>  Load .mnrw upscaler weights\n"
         "  --weights-mlp <f>       Load .mnrw inline MLP weights\n"
         "  --headless              Run offscreen without a window\n"
@@ -126,6 +126,7 @@ int main(int argc, char** argv) {
         else if (a == "--loupe") cfg.initialSettings.enableLoupe = true;
         else if (a == "--no-shadows") cfg.initialSettings.enableShadows = false;
         else if (a == "--no-gtao") cfg.initialSettings.enableGtao = false;
+        else if (a == "--no-ibl") cfg.initialSettings.enableIbl = false;
         else if (a == "--no-translucency") cfg.initialSettings.enableTranslucency = false;
         else if (a == "--no-bloom") cfg.initialSettings.enableBloom = false;
         else if (a == "--taa") cfg.initialSettings.enableTaa = true;
@@ -193,6 +194,7 @@ int main(int argc, char** argv) {
             else if (v == "error") cfg.initialSettings.debugView = mnr::DebugViewMode::ErrorHeatmap;
             else if (v == "gi") cfg.initialSettings.debugView = mnr::DebugViewMode::IndirectGiOnly;
             else if (v == "ao") cfg.initialSettings.debugView = mnr::DebugViewMode::AmbientOcclusion;
+            else if (v == "ibl") cfg.initialSettings.debugView = mnr::DebugViewMode::SpecularIbl;
         }
     }
 

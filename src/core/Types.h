@@ -34,7 +34,8 @@ enum class DebugViewMode : int {
     Depth = 7,
     ErrorHeatmap = 8,      // |Neural - Baseline| amplified heatmap
     IndirectGiOnly = 9,    // Isolated indirect GI irradiance (for Neural GI verification)
-    AmbientOcclusion = 10  // Mobile GTAO horizon-based contact visibility buffer
+    AmbientOcclusion = 10, // Mobile GTAO horizon-based contact visibility buffer
+    SpecularIbl = 11       // Isolated Mobile Split-Sum Specular IBL + Specular Occlusion
 };
 
 enum class GiMode : int {
@@ -74,6 +75,8 @@ struct RenderSettings {
     bool enableGtao = true;      // Mobile Horizon-Based GTAO (modulates indirect GI + crevices)
     float gtaoRadius = 0.55f;    // World-space contact AO radius in meters
     float gtaoIntensity = 1.15f; // Perceptual AO strength exponent
+    bool enableIbl = true;       // Mobile Split-Sum Specular IBL + Box Reflection Probe + Specular Occlusion
+    float iblIntensity = 1.0f;   // Specular IBL intensity multiplier
     bool enableTranslucency = true;
     bool enableTaa = false;      // Standalone Mobile TAA (active when NeuralMode != TemporalUpscale)
     bool enablePostProcess = true;
