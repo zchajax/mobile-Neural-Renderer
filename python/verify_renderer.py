@@ -36,6 +36,12 @@ from PIL import Image, ImageDraw
 
 
 SPONZA_2F_CAM = "-4.0,4.6,-4.2,4.5,95.0,6.0"
+SPONZA_EAST_CAM = "5.5,1.6,0.2,4.2,-55.0,10.0"
+
+
+def compute_psnr(a: np.ndarray, b: np.ndarray) -> float:
+    mse = float(np.mean((a - b) ** 2))
+    return 99.0 if mse < 1e-10 else float(-10.0 * np.log10(mse))
 
 
 def run_capture(exe: Path, out_png: Path, extra_args: List[str],
@@ -149,18 +155,22 @@ def main() -> int:
     try:
         print("=== 1. Multi-Scene Visual Matrix Capture ===")
         cases: List[Tuple[str, str, List[str]]] = [
-            ("Sponza 2F | AO",          "sponza_2f_ao.png",       ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--view", "ao"]),
-            ("Sponza 2F | GI + GTAO",   "sponza_2f_gi.png",       ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--view", "gi"]),
-            ("Sponza 2F | GI No-GTAO",  "sponza_2f_gi_noao.png",  ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--no-gtao", "--view", "gi"]),
-            ("Sponza 2F | Final",       "sponza_2f_final.png",    ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--view", "final"]),
-            ("Sponza 17.4h | AO",       "sponza_nave_ao.png",     ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "gpu", "--view", "ao"]),
-            ("Sponza 17.4h | Final",    "sponza_nave_final.png",  ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "gpu", "--view", "final"]),
-            ("Sponza 06.5h Dawn | Final","sponza_dawn_final.png", ["--scene", "sponza", "--tod-hour", "6.5",  "--gi-backend", "gpu", "--view", "final"]),
-            ("Cornell | AO",            "cornell_ao.png",         ["--scene", "cornell", "--gi-backend", "gpu", "--view", "ao"]),
-            ("Cornell | GI + GTAO",     "cornell_gi.png",         ["--scene", "cornell", "--gi-backend", "gpu", "--view", "gi"]),
-            ("Cornell | Final",         "cornell_final.png",      ["--scene", "cornell", "--gi-backend", "gpu", "--view", "final"]),
-            ("Studio NSS | AO",         "nss_ao.png",             ["--scene", "nss", "--view", "ao"]),
-            ("Studio NSS | Final",      "nss_final.png",          ["--scene", "nss", "--view", "final"]),
+            ("Sponza 2F | AO",           "sponza_2f_ao.png",       ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--view", "ao"]),
+            ("Sponza 2F | GI + GTAO",    "sponza_2f_gi.png",       ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--view", "gi"]),
+            ("Sponza 2F | GI No-GTAO",   "sponza_2f_gi_noao.png",  ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--no-gtao", "--view", "gi"]),
+            ("Sponza 2F | Final",        "sponza_2f_final.png",    ["--scene", "sponza", "--cam", SPONZA_2F_CAM, "--gi-backend", "gpu", "--view", "final"]),
+            ("Sponza 17.4h | AO",        "sponza_nave_ao.png",     ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "gpu", "--view", "ao"]),
+            ("Sponza 17.4h | Final",     "sponza_nave_final.png",  ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "gpu", "--view", "final"]),
+            ("Sponza 17.4h | GI Split",  "sponza_gi_split.png",    ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "dml", "--gi-split"]),
+            ("Sponza 06.5h Dawn | Final","sponza_dawn_final.png",  ["--scene", "sponza", "--tod-hour", "6.5",  "--gi-backend", "gpu", "--view", "final"]),
+            ("Sponza 19.5h Night | GI",  "sponza_night_gi.png",    ["--scene", "sponza", "--tod-hour", "19.5", "--gi-backend", "dml", "--view", "gi"]),
+            ("Sponza East 16.7h | GI",   "sponza_east_gi.png",     ["--scene", "sponza", "--tod-hour", "16.67", "--cam", SPONZA_EAST_CAM, "--gi-backend", "dml", "--view", "gi"]),
+            ("Cornell | AO",             "cornell_ao.png",         ["--scene", "cornell", "--gi-backend", "gpu", "--view", "ao"]),
+            ("Cornell | GI + GTAO",      "cornell_gi.png",         ["--scene", "cornell", "--gi-backend", "gpu", "--view", "gi"]),
+            ("Cornell | Final",          "cornell_final.png",      ["--scene", "cornell", "--gi-backend", "gpu", "--view", "final"]),
+            ("Studio NSS | AO",          "nss_ao.png",             ["--scene", "nss", "--view", "ao"]),
+            ("Studio NSS | Final",       "nss_final.png",          ["--scene", "nss", "--view", "final"]),
+            ("Materials | Final",        "materials_final.png",    ["--scene", "materials", "--view", "final"]),
         ]
         tiles: List[Tuple[str, Path]] = []
         imgs: Dict[str, np.ndarray] = {}
@@ -169,14 +179,10 @@ def main() -> int:
             run_capture(exe, out_p, extra, frames=12)
             tiles.append((label, out_p))
             imgs[fname] = load_rgb01(out_p)
-        # Also verify Material Gallery runs cleanly
-        mat_p = work_dir / "materials_final.png"
-        run_capture(exe, mat_p, ["--scene", "materials", "--view", "final"], frames=8)
-        imgs["materials_final.png"] = load_rgb01(mat_p)
 
         sheet_path = work_dir / "contact_sheet.png"
         build_contact_sheet(tiles, sheet_path, cols=4)
-        print(f"  Saved 4x3 visual contact sheet -> {sheet_path}")
+        print(f"  Saved 4x4 visual contact sheet -> {sheet_path}")
 
         print("\n=== 2. Quantitative Visual & AO/GI Sanity Gates ===")
         for fname, arr in imgs.items():
@@ -200,9 +206,41 @@ def main() -> int:
             f"mean_darkening={ao_delta.mean():.4f}, p99={np.percentile(ao_delta, 99):.4f}, p01={np.percentile(ao_delta, 1):.4f}",
         )
 
+        # Verify emissive ceiling light in Cornell Box is exempt from self-AO (stays ~1.0)
+        cornell_emit_ao = float(imgs["cornell_ao.png"][52:86, 560:720].mean())
+        check_gate(failures, "Emissive ceiling light AO exempt", cornell_emit_ao >= 0.99, f"mean_ao={cornell_emit_ao:.4f} (need >= 0.99)")
+
+        # Verify A/B GI split left half matches true Direct-Only without bright white crevice/silhouette halos
+        direct_ref_p = work_dir / "sponza_direct_ref.png"
+        run_capture(exe, direct_ref_p, ["--scene", "sponza", "--tod-hour", "17.4", "--gi", "off", "--no-gtao", "--view", "final"], frames=12)
+        direct_ref = load_rgb01(direct_ref_p)
+        # Compare opaque left architecture band (avoids translucent pane x=450..600 and center divider x=640)
+        split_overshoot = imgs["sponza_gi_split.png"][40:680, 20:420] - direct_ref[40:680, 20:420]
+        p99_over = float(np.percentile(split_overshoot, 99))
+        check_gate(failures, "GI A/B split left has zero crevice halo", p99_over <= 0.045, f"p99_overshoot={p99_over:.4f} (need <= 0.045)")
+
+        # Verify Night 19:30 TOD switches cleanly to warm corridor lantern bounce (R > G > B, no day leak)
+        night_gi = imgs["sponza_night_gi.png"]
+        nr, ng, nb = float(night_gi[:, :, 0].mean()), float(night_gi[:, :, 1].mean()), float(night_gi[:, :, 2].mean())
+        check_gate(failures, "Night 19:30 GI warm lantern bounce", nr > ng > nb and 0.10 <= night_gi.mean() <= 0.45,
+                   f"meanRGB=({nr:.3f},{ng:.3f},{nb:.3f})")
+
         # Verify TOD actually changes lighting between 06:30 Dawn and 17:40 Golden Hour
         tod_diff = float(np.abs(imgs["sponza_nave_final.png"] - imgs["sponza_dawn_final.png"]).mean())
         check_gate(failures, "TOD sun/GI dynamic shift (6.5h vs 17.4h)", tod_diff > 0.03, f"mean_abs_diff={tod_diff:.4f}")
+
+        # Verify DirectML NPU, Vulkan FP16, and Vulkan FP32 backend parity on Sponza 17.4h GI
+        gi_dml_p = work_dir / "par_dml_sync.png"
+        gi_f16_p = work_dir / "par_gpu_fp16.png"
+        gi_f32_p = work_dir / "par_gpu_fp32.png"
+        run_capture(exe, gi_dml_p, ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "dml", "--gi-sync", "--view", "gi"], frames=12)
+        run_capture(exe, gi_f16_p, ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "gpu", "--view", "gi"], frames=12)
+        run_capture(exe, gi_f32_p, ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "gpu", "--no-fp16", "--view", "gi"], frames=12)
+        a_dml, a_f16, a_f32 = load_rgb01(gi_dml_p), load_rgb01(gi_f16_p), load_rgb01(gi_f32_p)
+        psnr_dml = compute_psnr(a_dml, a_f32)
+        psnr_f16 = compute_psnr(a_f16, a_f32)
+        check_gate(failures, "Backend parity: DML NPU vs GPU FP32", psnr_dml >= 55.0, f"PSNR={psnr_dml:.2f} dB (need >= 55)")
+        check_gate(failures, "Backend parity: GPU FP16 vs GPU FP32", psnr_f16 >= 55.0, f"PSNR={psnr_f16:.2f} dB (need >= 55)")
 
         print("\n=== 3. Multi-Frame Temporal Stability (Flicker) Gates (Interactive Defaults) ===")
         m_ao, p99_ao, max_ao, gt_ao = measure_flicker(
@@ -236,7 +274,14 @@ def main() -> int:
         )
 
         if args.full:
-            print("\n=== 4. 4K GPU Per-Pass & DirectML NPU Budget Gates (3840x2160 @ 0.50x) ===")
+            print("\n=== 4. Moving-Camera Async NPU Parity & 4K GPU Budget Gates ===")
+            mv_a_p = work_dir / "mv_async_gi.png"
+            mv_s_p = work_dir / "mv_sync_gi.png"
+            run_capture(exe, mv_a_p, ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "dml", "--view", "gi", "--benchmark", str(work_dir / "mv_a")], frames=18)
+            run_capture(exe, mv_s_p, ["--scene", "sponza", "--tod-hour", "17.4", "--gi-backend", "dml", "--gi-sync", "--view", "gi", "--benchmark", str(work_dir / "mv_s")], frames=18)
+            mv_psnr = compute_psnr(load_rgb01(mv_a_p), load_rgb01(mv_s_p))
+            check_gate(failures, "Moving-camera Async vs Sync GI parity", mv_psnr >= 45.0, f"PSNR={mv_psnr:.2f} dB (need >= 45)")
+
             dml = run_benchmark_4k(exe, work_dir / "bench_4k_dml", "dml", ["--gi-sync"])
             gpu = run_benchmark_4k(exe, work_dir / "bench_4k_gpu", "gpu", [])
             for tag, m in (("4K DirectML NPU", dml), ("4K Vulkan FP16 GPU", gpu)):
