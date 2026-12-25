@@ -38,6 +38,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mAppliedGiInt8Lightmap = mSettings.giUseInt8Lightmap;
     mLastNeuralMode = mSettings.neuralMode;
     mLastGiMode = mSettings.giMode;
+    mLastTexCompressionMode = mSettings.texCompressionMode;
     mLastGtaoEnabled = mSettings.enableGtao;
     mLastShadowsEnabled = mSettings.enableShadows;
     mLastTaaEnabled = mSettings.enableTaa;
@@ -90,6 +91,11 @@ bool RendererApp::Initialize(const AppConfig& config) {
         }
     } else {
         mScene.LoadPreset(mCtx, mSettings.scenePreset);
+    }
+    if (mScene.HasPbrLabMaterials()) {
+        mScene.SwitchPbrCompressionMode(mCtx, mSettings.texCompressionMode);
+        mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
+        mLastTexCompressionMode = mSettings.texCompressionMode;
     }
 
     ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
@@ -429,6 +435,16 @@ void RendererApp::RenderFrame() {
         mNeuralScheduler.FlushAll();
         mCtx.WaitIdle();
         mScene.LoadPreset(mCtx, mSettings.scenePreset);
+        if (mScene.HasPbrLabMaterials()) {
+            // Interactive switch into Texture Compression Lab defaults to crisp 1.00x native resolution
+            // so 0.50x bilinear blur never masks pixel-level ASTC / NTC compression differences.
+            if (!mCtx.IsHeadless() && mSettings.renderScale < 0.99f) {
+                mSettings.renderScale = 1.0f;
+            }
+            mScene.SwitchPbrCompressionMode(mCtx, mSettings.texCompressionMode);
+            mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
+            mLastTexCompressionMode = mSettings.texCompressionMode;
+        }
         ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
         mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
         mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
@@ -436,6 +452,26 @@ void RendererApp::RenderFrame() {
         mTargets.historyValid = false;
         mTargets.aoHistoryValid = false;
         mStatusBanner = "Switched scene to: " + mScene.GetName();
+    }
+
+    if (mSettings.texCompressionMode != mLastTexCompressionMode) {
+        mLastTexCompressionMode = mSettings.texCompressionMode;
+        if (mScene.HasPbrLabMaterials()) {
+            mNeuralScheduler.FlushAll();
+            mCtx.WaitIdle();
+            if (mScene.SwitchPbrCompressionMode(mCtx, mSettings.texCompressionMode)) {
+                mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
+                mLastTexCompressionMode = mSettings.texCompressionMode;
+                mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
+                mTargets.historyValid = false;
+                mTargets.aoHistoryValid = false;
+                const auto& pbrSet = mScene.GetActivePbrArraySet();
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "Texture mode switched (%.1f ms load, %.1f MB disk)",
+                              pbrSet.loadTimeMs, static_cast<double>(pbrSet.diskBytes) / (1024.0 * 1024.0));
+                mStatusBanner = buf;
+            }
+        }
     }
 
     if (mSettings.requestCameraReset) {
@@ -555,6 +591,62 @@ void RendererApp::RenderFrame() {
             tel.giUsingInt8Lightmap = mGiPass->IsUsingInt8Lightmap();
             tel.giLightmapVramKb = mGiPass->GetLightmapVramKb();
         }
+        if (mScene.HasPbrLabMaterials()) {
+            const auto& activeSet = mScene.GetActivePbrArraySet();
+            const auto& metas = mScene.GetPbrLabMaterials();
+            const auto mode = mScene.GetActiveTexCompressionMode();
+            tel.texLab.active = true;
+            tel.texLab.materialCount = static_cast<uint32_t>(metas.size());
+            tel.texLab.resolution = activeSet.resolution;
+            tel.texLab.diskMb = static_cast<float>(activeSet.diskBytes) / (1024.0f * 1024.0f);
+            tel.texLab.vramMb = static_cast<float>(activeSet.vramBytes) / (1024.0f * 1024.0f);
+            tel.texLab.loadTimeMs = activeSet.loadTimeMs;
+            tel.texLab.nativeHardwareCompressed = activeSet.nativeHardwareCompressed;
+            tel.texLab.materials.reserve(metas.size());
+            double sumAlb = 0.0, sumNor = 0.0, sumOrm = 0.0, sumBpp = 0.0;
+            for (const auto& m : metas) {
+                TexLabMaterialStat st{};
+                st.displayName = m.displayName;
+                st.category = m.category;
+                if (mode == TextureCompressionMode::Astc4x4) {
+                    st.albedoPsnrDb = m.astc4x4.albedoPsnrDb;
+                    st.normalAngErrDeg = m.astc4x4.normalAngErrDeg;
+                    st.ormPsnrDb = m.astc4x4.ormPsnrDb;
+                    st.bppWithMips = m.astc4x4.bppWithMips;
+                    st.sizeKb = static_cast<float>(m.astc4x4.compressedBytes) / 1024.0f;
+                } else if (mode == TextureCompressionMode::Astc6x6) {
+                    st.albedoPsnrDb = m.astc6x6.albedoPsnrDb;
+                    st.normalAngErrDeg = m.astc6x6.normalAngErrDeg;
+                    st.ormPsnrDb = m.astc6x6.ormPsnrDb;
+                    st.bppWithMips = m.astc6x6.bppWithMips;
+                    st.sizeKb = static_cast<float>(m.astc6x6.compressedBytes) / 1024.0f;
+                } else if (mode == TextureCompressionMode::Astc8x8) {
+                    st.albedoPsnrDb = m.astc8x8.albedoPsnrDb;
+                    st.normalAngErrDeg = m.astc8x8.normalAngErrDeg;
+                    st.ormPsnrDb = m.astc8x8.ormPsnrDb;
+                    st.bppWithMips = m.astc8x8.bppWithMips;
+                    st.sizeKb = static_cast<float>(m.astc8x8.compressedBytes) / 1024.0f;
+                } else {
+                    st.albedoPsnrDb = 99.0f;
+                    st.normalAngErrDeg = 0.0f;
+                    st.ormPsnrDb = 99.0f;
+                    st.bppWithMips = 128.0f;
+                    st.sizeKb = 16384.0f;
+                }
+                sumAlb += st.albedoPsnrDb;
+                sumNor += st.normalAngErrDeg;
+                sumOrm += st.ormPsnrDb;
+                sumBpp += st.bppWithMips;
+                tel.texLab.materials.push_back(std::move(st));
+            }
+            if (!metas.empty()) {
+                const double invN = 1.0 / static_cast<double>(metas.size());
+                tel.texLab.avgAlbedoPsnrDb = static_cast<float>(sumAlb * invN);
+                tel.texLab.avgNormalAngErrDeg = static_cast<float>(sumNor * invN);
+                tel.texLab.avgOrmPsnrDb = static_cast<float>(sumOrm * invN);
+                tel.texLab.avgBppWithMips = static_cast<float>(sumBpp * invN);
+            }
+        }
         tel.runtimeProbes = mNeuralRuntime.GetProbeReport();
 
         mUi.BeginFrame(mTargets.displayExtent, dt);
@@ -622,6 +714,46 @@ void RendererApp::RenderFrame() {
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                              VK_ACCESS_SHADER_READ_BIT);
         mIndirectGiHasData = false;
+    }
+
+    // In Texture Compression Lab, when Split / Loupe / ErrorHeatmap compares Uncompressed vs Compressed,
+    // snapshot full Lit+Shadow+GTAO+IBL Uncompressed Reference into unused targets.indirectGi first so
+    // CompositePass can render both exact full-screen A/B wipe AND twin same-pixel 4x-8x Loupe!
+    const bool needTexCompareRef =
+        mScene.HasPbrLabMaterials() &&
+        mScene.GetActiveTexCompressionMode() != TextureCompressionMode::Uncompressed &&
+        ((mSettings.debugView == DebugViewMode::SplitCompare) ||
+         (mSettings.debugView == DebugViewMode::ErrorHeatmap) ||
+         mSettings.enableLoupe);
+    if (needTexCompareRef) {
+        if (mShadowPass && mShadowPass->IsEnabled(fc)) {
+            mShadowPass->Execute(fc);
+        }
+        if (mGBufferPass) {
+            mGBufferPass->ExecuteWithMode(fc, true);
+        }
+        if (mGtaoPass && mGtaoPass->IsEnabled(fc)) {
+            mGtaoPass->Execute(fc);
+        }
+        if (mIblPass && mIblPass->IsEnabled(fc)) {
+            mIblPass->Execute(fc);
+        }
+        rhi::TransitionImage(cmd, mTargets.sceneColor, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        rhi::TransitionImage(cmd, mTargets.indirectGi, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageCopy cp{};
+        cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.extent = {mTargets.renderExtent.width, mTargets.renderExtent.height, 1};
+        vkCmdCopyImage(cmd, mTargets.sceneColor.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       mTargets.indirectGi.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+        rhi::TransitionImage(cmd, mTargets.sceneColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        rhi::TransitionImage(cmd, mTargets.indirectGi, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_ACCESS_SHADER_READ_BIT);
     }
 
     mGraph.ExecuteAll(fc, mProfiler);

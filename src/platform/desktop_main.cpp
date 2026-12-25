@@ -62,7 +62,9 @@ void PrintHelp() {
         "  --height <px>           Display height (default 720)\n"
         "  --scale <0.25..1.0>     Internal render scale (default 0.5)\n"
         "  --gltf <path>           Load custom glTF 2.0 / .glb scene\n"
-        "  --scene <nss|cornell|sponza|materials>  Select built-in benchmark scene\n"
+        "  --scene <nss|cornell|sponza|materials|texlab> Select built-in benchmark scene\n"
+        "  --tex-mode <raw|astc4x4|astc6x6|astc8x8> Select Texture Compression Lab PBR mode\n"
+        "  --tex-split                             A/B split compares Raw vs Compressed PBR in TexLab\n"
         "  --gi <off|ambient|neural>               Select GI mode (default neural)\n"
         "  --gi-backend <auto|gpu|dml|cpu|nnapi>   Select Neural GI runtime backend\n"
         "  --gi-grid-scale <high|medium|low>       Select Neural GI coarse grid scale (1/2, 1/3, 1/4)\n"
@@ -126,6 +128,16 @@ int main(int argc, char** argv) {
             else if (s == "cornell") cfg.initialSettings.scenePreset = mnr::ScenePreset::CornellBox_GI;
             else if (s == "sponza") cfg.initialSettings.scenePreset = mnr::ScenePreset::SponzaAtrium_MultiLight;
             else if (s == "materials") cfg.initialSettings.scenePreset = mnr::ScenePreset::MaterialGallery_NTC;
+            else if (s == "texlab") cfg.initialSettings.scenePreset = mnr::ScenePreset::TextureCompressionLab;
+        } else if (a == "--tex-mode") {
+            std::string tm = nextArg();
+            if (tm == "raw" || tm == "uncompressed") cfg.initialSettings.texCompressionMode = mnr::TextureCompressionMode::Uncompressed;
+            else if (tm == "astc4x4") cfg.initialSettings.texCompressionMode = mnr::TextureCompressionMode::Astc4x4;
+            else if (tm == "astc6x6") cfg.initialSettings.texCompressionMode = mnr::TextureCompressionMode::Astc6x6;
+            else if (tm == "astc8x8") cfg.initialSettings.texCompressionMode = mnr::TextureCompressionMode::Astc8x8;
+        } else if (a == "--tex-split") {
+            cfg.initialSettings.texSplitCompare = true;
+            cfg.initialSettings.debugView = mnr::DebugViewMode::SplitCompare;
         }
         else if (a == "--weights-upscaler") cfg.upscalerWeightsPath = nextArg();
         else if (a == "--weights-mlp") cfg.inlineMlpWeightsPath = nextArg();
@@ -219,6 +231,7 @@ int main(int argc, char** argv) {
             else if (v == "gi") cfg.initialSettings.debugView = mnr::DebugViewMode::IndirectGiOnly;
             else if (v == "ao") cfg.initialSettings.debugView = mnr::DebugViewMode::AmbientOcclusion;
             else if (v == "ibl") cfg.initialSettings.debugView = mnr::DebugViewMode::SpecularIbl;
+            else if (v == "texerr") cfg.initialSettings.debugView = mnr::DebugViewMode::CompressionError;
         }
     }
 
@@ -374,7 +387,7 @@ int main(int argc, char** argv) {
                 st->app->GetSettings().showImGui = !st->app->GetSettings().showImGui;
             } else if (key == GLFW_KEY_F) {
                 st->app->GetSettings().requestCameraReset = true;
-            } else if (key >= GLFW_KEY_1 && key <= GLFW_KEY_4) {
+            } else if (key >= GLFW_KEY_1 && key <= GLFW_KEY_5) {
                 auto& s = st->app->GetSettings();
                 s.scenePreset = static_cast<mnr::ScenePreset>(key - GLFW_KEY_1);
                 s.requestSceneSwitch = true;

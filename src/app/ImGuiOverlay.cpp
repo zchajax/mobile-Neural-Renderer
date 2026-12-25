@@ -257,12 +257,12 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
             settings.enableLoupe = !settings.enableLoupe;
         }
         ImGui::SameLine();
-        const char* sceneShort[5] = {"NSS", "Cornell", "Sponza", "PBR", "glTF"};
+        const char* sceneShort[6] = {"NSS", "Cornell", "Sponza", "PBR", "TexLab", "glTF"};
         int sIdx = static_cast<int>(settings.scenePreset);
         char sceneBtn[48];
-        std::snprintf(sceneBtn, sizeof(sceneBtn), "Scene: %s", sceneShort[(sIdx >= 0 && sIdx < 5) ? sIdx : 0]);
+        std::snprintf(sceneBtn, sizeof(sceneBtn), "Scene: %s", sceneShort[(sIdx >= 0 && sIdx < 6) ? sIdx : 0]);
         if (ImGui::Button(sceneBtn)) {
-            settings.scenePreset = static_cast<ScenePreset>((sIdx + 1) % 4);
+            settings.scenePreset = static_cast<ScenePreset>((sIdx + 1) % 5);
             settings.requestSceneSwitch = true;
         }
         ImGui::SameLine();
@@ -540,6 +540,72 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                     }
 
                     ImGui::Separator();
+                    ImGuiTreeNodeFlags texFlags = t.texLab.active ? ImGuiTreeNodeFlags_DefaultOpen : 0;
+                    if (ImGui::CollapsingHeader("Texture Compression (ASTC vs NTC)", texFlags)) {
+                        if (!t.texLab.active) {
+                            ImGui::TextDisabled("12x CC0 PBR Lab (Metal/Plastic/Wood/Brick/Fabric/Leather)");
+                            if (ImGui::Button("Open Texture Compression Lab (Key 5)")) {
+                                settings.scenePreset = ScenePreset::TextureCompressionLab;
+                                settings.requestSceneSwitch = true;
+                            }
+                        } else {
+                            const char* texModes[] = {
+                                "Uncompressed RGBA8 (128 bpp Ref)",
+                                "ASTC 4x4 (HW Mobile | 32 bpp)",
+                                "ASTC 6x6 (HW Mobile | 14.3 bpp)",
+                                "ASTC 8x8 (HW Mobile | 8.0 bpp)",
+                                "NTC-Streaming (Phase 3 - Coming)",
+                                "NTC-Inline (Phase 4 - Coming)"
+                            };
+                            int tmIdx = static_cast<int>(settings.texCompressionMode);
+                            if (ImGui::Combo("Tex Mode", &tmIdx, texModes, 6)) {
+                                settings.texCompressionMode = static_cast<TextureCompressionMode>(tmIdx);
+                            }
+                            if (settings.renderScale < 0.99f) {
+                                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                                                   "Note: %.2fx scale blurs fine ASTC blocks!", settings.renderScale);
+                                if (ImGui::Button("Switch to 1.00x Native for Pixel Inspection")) {
+                                    settings.renderScale = 1.0f;
+                                }
+                            }
+                            bool splitOn = (settings.debugView == DebugViewMode::SplitCompare);
+                            if (ImGui::Checkbox("A/B Split: Raw Left vs Compressed Right", &splitOn)) {
+                                settings.texSplitCompare = splitOn;
+                                settings.debugView = splitOn ? DebugViewMode::SplitCompare : DebugViewMode::FinalComposite;
+                            }
+                            bool errOn = (settings.debugView == DebugViewMode::CompressionError);
+                            if (ImGui::Checkbox("Compression Error Heatmap (10x)", &errOn)) {
+                                settings.debugView = errOn ? DebugViewMode::CompressionError : DebugViewMode::FinalComposite;
+                            }
+                            ImGui::SliderFloat("Normal Map Strength", &settings.normalMapStrength, 0.0f, 2.0f, "%.2f");
+
+                            ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.85f, 1.0f),
+                                               "12x %upx PBR | %.2f MB Disk | %.1f bpp",
+                                               t.texLab.resolution, t.texLab.diskMb, t.texLab.avgBppWithMips);
+                            ImGui::Text("VRAM: %.2f MB (%s) | Load: %.1f ms",
+                                        t.texLab.vramMb,
+                                        t.texLab.nativeHardwareCompressed ? "Native HW ASTC" : "RGBA8 / Bit-Exact Preview",
+                                        t.texLab.loadTimeMs);
+                            if (settings.texCompressionMode == TextureCompressionMode::Uncompressed) {
+                                ImGui::TextDisabled("Ground Truth: Lossless CC0 Reference");
+                            } else {
+                                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.40f, 1.0f),
+                                                   "Avg Alb %.2f dB | Nor %.2f deg | ORM %.2f dB",
+                                                   t.texLab.avgAlbedoPsnrDb, t.texLab.avgNormalAngErrDeg, t.texLab.avgOrmPsnrDb);
+                            }
+                            if (ImGui::TreeNode("12-Material Quality Breakdown")) {
+                                for (size_t mi = 0; mi < t.texLab.materials.size(); ++mi) {
+                                    const auto& ms = t.texLab.materials[mi];
+                                    ImGui::Text("%02zu %-18s [%-7s] Alb%.1f Nor%.2f",
+                                                mi, ms.displayName.substr(0, 18).c_str(), ms.category.c_str(),
+                                                ms.albedoPsnrDb, ms.normalAngErrDeg);
+                                }
+                                ImGui::TreePop();
+                            }
+                        }
+                    }
+
+                    ImGui::Separator();
                     const char* neuralModes[] = {
                         "Off (Standard Hardware Upscale)",
                         "Temporal Neural Upscale (NSS)",
@@ -568,10 +634,11 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         "1: SubPixel Stress (NSS / Siemens Star)",
                         "2: Cornell Box (GI / Area Light / Glass)",
                         "3: Sponza Atrium (Multi-Light / Occlusion)",
-                        "4: Material Gallery (5x5 PBR / NTC)"
+                        "4: Material Gallery (5x5 PBR Spheres)",
+                        "5: Texture Compression Lab (12x CC0 PBR)"
                     };
-                    int sIdx = std::clamp(static_cast<int>(settings.scenePreset), 0, 3);
-                    if (ImGui::Combo("Scene Preset", &sIdx, scenePresets, 4)) {
+                    int sIdx = std::clamp(static_cast<int>(settings.scenePreset), 0, 4);
+                    if (ImGui::Combo("Scene Preset", &sIdx, scenePresets, 5)) {
                         settings.scenePreset = static_cast<ScenePreset>(sIdx);
                         settings.requestSceneSwitch = true;
                     }
@@ -598,7 +665,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                     if (!mIsMobileUi) {
                         ImGui::Separator();
                         ImGui::TextWrapped("UE Controls: RMB/LMB Look | Alt+LMB Orbit | Alt+RMB Zoom | MMB Pan | WASD+QE Fly (Shift Fast) | RMB+Wheel Speed | F Focus");
-                        ImGui::TextDisabled("Hotkeys: 1-4 Scene | V Split | Z Loupe | H HUD");
+                        ImGui::TextDisabled("Hotkeys: 1-5 Scene | V Split | Z Loupe | H HUD");
                     } else {
                         ImGui::Separator();
                         ImGui::TextDisabled("Touch: Left Pad = Walk | Right Screen = Look");
@@ -620,10 +687,11 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         "Error Heatmap (|Resolved - Base|)",
                         "Indirect GI Only (Neural GI)",
                         "Ambient Occlusion (Mobile GTAO)",
-                        "Specular IBL (Mobile Split-Sum)"
+                        "Specular IBL (Mobile Split-Sum)",
+                        "Compression Error Heatmap (TexLab)"
                     };
                     int dView = static_cast<int>(settings.debugView);
-                    if (ImGui::Combo("View Mode", &dView, debugViews, 12)) {
+                    if (ImGui::Combo("View Mode", &dView, debugViews, 13)) {
                         settings.debugView = static_cast<DebugViewMode>(dView);
                     }
                     if (settings.debugView == DebugViewMode::SplitCompare) {
@@ -652,9 +720,9 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         ImGui::Text("FP16=%d INT8=%d 16BitBuf=%d", caps.supportsFloat16, caps.supportsInt8, caps.supportsStorage16Bit);
                         ImGui::Text("CoopMat=%d CoopVec=%d ARM_Graph=%d",
                                     caps.supportsCooperativeMatrix, caps.supportsCooperativeVector, caps.supportsArmDataGraph);
-                        ImGui::Text("ZeroCopy: AHB=%d ForeignQ=%d HostExt=%d",
+                        ImGui::Text("ZeroCopy: AHB=%d ForeignQ=%d HostExt=%d | ASTC=%d",
                                     caps.supportsAndroidHardwareBuffer, caps.supportsExternalMemoryForeign,
-                                    caps.supportsExternalMemoryHost);
+                                    caps.supportsExternalMemoryHost, caps.supportsAstcLdr);
                         if (!t.runtimeProbes.empty()) {
                             ImGui::Separator();
                             ImGui::TextDisabled("NPU / Neural Runtimes:");
@@ -691,19 +759,37 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
     // =========================================================================
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
 
+    auto getCompareLabels = [&](const char*& outLeft, const char*& outRight) {
+        const bool texCompare = t.texLab.active &&
+                                (settings.texCompressionMode != TextureCompressionMode::Uncompressed);
+        const bool giSplitActive = !texCompare && settings.giShowBaselineSplit &&
+                                   settings.giMode == GiMode::NeuralGi;
+        if (texCompare) {
+            outLeft = "Uncompressed (128 bpp)";
+            if (settings.texCompressionMode == TextureCompressionMode::Astc4x4) outRight = "ASTC 4x4 (32 bpp)";
+            else if (settings.texCompressionMode == TextureCompressionMode::Astc6x6) outRight = "ASTC 6x6 (14.3 bpp)";
+            else if (settings.texCompressionMode == TextureCompressionMode::Astc8x8) outRight = "ASTC 8x8 (8.0 bpp)";
+            else outRight = "NTC Compressed";
+        } else if (giSplitActive) {
+            outLeft = "Direct Only (No GI)";
+            outRight = "With Neural GI";
+        } else {
+            outLeft = "Low-Res Input";
+            outRight = (settings.neuralMode == NeuralMode::TemporalUpscale)
+                           ? "Neural Upscale (NSS)"
+                           : (settings.neuralMode == NeuralMode::InlineMaterialMlp
+                                  ? "Inline Material / GI MLP"
+                                  : (settings.enableTaa ? "Mobile TAA" : "Same (Select Compressed/NSS)"));
+        }
+    };
+
     if (settings.debugView == DebugViewMode::SplitCompare) {
         const float splitX = w * settings.splitPosition;
         const float yTop = pad + barSize.y + 8.0f * mUiScale;
 
-        const bool giSplitActive = settings.giShowBaselineSplit && settings.giMode == GiMode::NeuralGi;
-        const char* leftLabel = giSplitActive ? "Direct Only (No GI)" : "Baseline (Low-Res)";
-        const char* rightLabel = giSplitActive
-                                     ? "With Neural GI"
-                                     : ((settings.neuralMode == NeuralMode::TemporalUpscale)
-                                            ? "Neural Upscale (NSS)"
-                                            : (settings.neuralMode == NeuralMode::InlineMaterialMlp
-                                                   ? "Inline Material / GI MLP"
-                                                   : (settings.enableTaa ? "Mobile TAA" : "Standard Upscale")));
+        const char* leftLabel = "";
+        const char* rightLabel = "";
+        getCompareLabels(leftLabel, rightLabel);
 
         ImVec2 lSz = ImGui::CalcTextSize(leftLabel);
         ImVec2 rSz = ImGui::CalcTextSize(rightLabel);
@@ -721,13 +807,17 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
     }
 
     if (settings.enableLoupe) {
-        char title[96];
-        std::snprintf(title, sizeof(title), "%.0fx Loupe:  LEFT = Baseline  |  RIGHT = Resolved", settings.loupeZoom);
+        const char* leftLabel = "";
+        const char* rightLabel = "";
+        getCompareLabels(leftLabel, rightLabel);
+        char title[128];
+        std::snprintf(title, sizeof(title), "%.0fx Twin Loupe:  LEFT = %s  |  RIGHT = %s",
+                      settings.loupeZoom, leftLabel, rightLabel);
         ImVec2 sz = ImGui::CalcTextSize(title);
-        ImVec2 pos(w * 0.68f, h * 0.61f - sz.y - pad * 1.1f);
+        ImVec2 pos(std::min(w * 0.64f, w - sz.x - pad), h * 0.58f - sz.y - pad * 1.1f);
         bg->AddRectFilled(ImVec2(pos.x - pad * 0.5f, pos.y - pad * 0.35f),
                           ImVec2(pos.x + sz.x + pad * 0.5f, pos.y + sz.y + pad * 0.35f),
-                          IM_COL32(15, 20, 28, 210), 4.0f * mUiScale);
+                          IM_COL32(15, 20, 28, 215), 4.0f * mUiScale);
         bg->AddText(pos, IM_COL32(125, 240, 255, 255), title);
     }
 

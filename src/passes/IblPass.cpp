@@ -264,6 +264,9 @@ void IblPass::RebuildProbeIfDirty(FrameContext& fc, int lightingProfile, const g
 }
 
 void IblPass::Execute(FrameContext& fc) {
+    if (fc.settings && fc.settings->debugView == DebugViewMode::CompressionError) {
+        return; // Preserve pure sRGB compression error heatmap written by GBufferPbrPass
+    }
     auto& targets = *fc.targets;
     const bool enabled = (fc.settings == nullptr) || fc.settings->enableIbl;
     const bool debugIsolate = fc.settings && (fc.settings->debugView == DebugViewMode::SpecularIbl);

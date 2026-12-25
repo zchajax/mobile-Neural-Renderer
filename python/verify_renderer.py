@@ -173,6 +173,10 @@ def main() -> int:
             ("Studio NSS | Opt-in NSS",  "nss_final.png",          ["--scene", "nss", "--mode", "upscale", "--view", "final"]),
             ("Materials | Specular IBL", "materials_ibl.png",      ["--scene", "materials", "--view", "ibl"]),
             ("Materials | Final",        "materials_final.png",    ["--scene", "materials", "--view", "final"]),
+            ("TexLab 12x | Raw PBR",     "texlab_raw.png",         ["--scene", "texlab", "--tex-mode", "raw", "--view", "final"]),
+            ("TexLab 12x | ASTC 6x6",    "texlab_astc6x6.png",     ["--scene", "texlab", "--tex-mode", "astc6x6", "--view", "final"]),
+            ("TexLab 12x | Raw|ASTC6x6", "texlab_split.png",       ["--scene", "texlab", "--tex-mode", "astc6x6", "--tex-split"]),
+            ("TexLab 12x | ErrHeat 10x", "texlab_texerr.png",      ["--scene", "texlab", "--tex-mode", "astc6x6", "--view", "texerr"]),
         ]
         tiles: List[Tuple[str, Path]] = []
         imgs: Dict[str, np.ndarray] = {}
@@ -356,6 +360,48 @@ def main() -> int:
             failures, "Edge: --width 0 --height 0 clamps safely",
             zero_p.exists() and zero_p.stat().st_size > 0,
             f"file_bytes={zero_p.stat().st_size if zero_p.exists() else 0}",
+        )
+
+        # 4d. Texture Compression Lab: Close-up Raw vs ASTC 4x4/6x6/8x8 monotonic quality, Static Lighting, & Error Heatmap
+        texlab_cam = "-1.1,1.35,-0.1,3.0,0.0,6.0"
+        tl_raw_p = work_dir / "texlab_cu_raw.png"
+        tl_a4_p = work_dir / "texlab_cu_a4.png"
+        tl_a6_p = work_dir / "texlab_cu_a6.png"
+        tl_a8_p = work_dir / "texlab_cu_a8.png"
+        tl_err_raw_p = work_dir / "texlab_cu_err_raw.png"
+        tl_err_a6_p = work_dir / "texlab_cu_err_a6.png"
+        run_capture(exe, tl_raw_p, ["--scene", "texlab", "--tex-mode", "raw", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_a4_p, ["--scene", "texlab", "--tex-mode", "astc4x4", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_a6_p, ["--scene", "texlab", "--tex-mode", "astc6x6", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_a8_p, ["--scene", "texlab", "--tex-mode", "astc8x8", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_err_raw_p, ["--scene", "texlab", "--tex-mode", "raw", "--cam", texlab_cam, "--view", "texerr"], scale=1.0, frames=6)
+        run_capture(exe, tl_err_a6_p, ["--scene", "texlab", "--tex-mode", "astc6x6", "--cam", texlab_cam, "--view", "texerr"], scale=1.0, frames=6)
+        raw_t, a4_t, a6_t, a8_t = load_rgb01(tl_raw_p), load_rgb01(tl_a4_p), load_rgb01(tl_a6_p), load_rgb01(tl_a8_p)
+        psnr_a4 = compute_psnr(raw_t, a4_t)
+        psnr_a6 = compute_psnr(raw_t, a6_t)
+        psnr_a8 = compute_psnr(raw_t, a8_t)
+        check_gate(
+            failures, "TexLab: ASTC 4x4 > 6x6 > 8x8 quality order",
+            psnr_a4 > psnr_a6 + 2.0 and psnr_a6 > psnr_a8 + 1.5 and psnr_a4 >= 44.0,
+            f"4x4={psnr_a4:.2f} dB > 6x6={psnr_a6:.2f} dB > 8x8={psnr_a8:.2f} dB",
+        )
+        # Verify TexLab lighting is 100% static across frames (zero orbiting light drift!)
+        tl_raw_f12_p = work_dir / "texlab_cu_raw_f12.png"
+        run_capture(exe, tl_raw_f12_p, ["--scene", "texlab", "--tex-mode", "raw", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=12)
+        static_diff = float(np.abs(raw_t - load_rgb01(tl_raw_f12_p)).max())
+        check_gate(
+            failures, "TexLab: Static studio lighting (zero drift)",
+            static_diff <= 0.005,
+            f"max_frame_diff(f6 vs f12)={static_diff:.5f} (need <= 0.005)",
+        )
+        err_raw = load_rgb01(tl_err_raw_p)
+        err_a6 = load_rgb01(tl_err_a6_p)
+        # ASTC 6x6 error heatmap must light up warmer (higher G+R energy) than zero-error Raw heatmap
+        heat_delta = float((err_a6[:, :, 0] + err_a6[:, :, 1]).mean() - (err_raw[:, :, 0] + err_raw[:, :, 1]).mean())
+        check_gate(
+            failures, "TexLab: ASTC 6x6 error heatmap highlights artifacts",
+            heat_delta > 0.08,
+            f"warm_delta={heat_delta:+.4f} (need > +0.08)",
         )
 
         if args.full:

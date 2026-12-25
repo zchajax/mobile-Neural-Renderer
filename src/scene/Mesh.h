@@ -13,7 +13,8 @@ struct Vertex {
     glm::vec3 normal;
     glm::vec2 uv;
     glm::vec4 color{1.0f};
-    glm::vec2 uv2{-1.0f, -1.0f}; // Non-overlapping Lightmap UV2 in [0,1]^2; (-1,-1) = dynamic/3D probe fallback
+    glm::vec2 uv2{-1.0f, -1.0f};       // Non-overlapping Lightmap UV2 in [0,1]^2; (-1,-1) = dynamic/3D probe fallback
+    glm::vec4 tangent{1.0f, 0.0f, 0.0f, 1.0f}; // xyz = object tangent, w = bitangent sign (+1 / -1)
 
     static VkVertexInputBindingDescription GetBindingDesc() {
         VkVertexInputBindingDescription b{};
@@ -30,6 +31,7 @@ struct Vertex {
             {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)},
             {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, color)},
             {4, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv2)},
+            {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, tangent)},
         };
     }
 };
@@ -45,7 +47,9 @@ struct PbrMaterial {
     float roughness = 0.5f;
     float metallic = 0.0f;
     float emissive = 0.0f;
-    uint32_t textureIndex = 0; // 0 = white, 1 = procedural checker, >=2 = loaded glTF textures
+    uint32_t textureIndex = 0;   // Legacy albedo slot in uTextures[0..kMaxTextures-1]
+    int32_t pbrArrayIndex = -1;  // >= 0: multi-channel PBR material layer in uPbr{Albedo,Normal,Orm}Array
+    float normalStrength = 1.0f; // Tangent-space normal map scale
 };
 
 struct SceneObject {

@@ -58,6 +58,18 @@ void ShadowMapPass::UpdateSceneLighting(const Scene& scene, const RenderSettings
             zFar = 28.0f;
             camBackDist = 13.5f;
             break;
+        case ScenePreset::TextureCompressionLab:
+            targets.lightDir = useTod ? tod.sunDir : glm::normalize(glm::vec3(0.38f, 0.78f, 0.50f));
+            targets.sunRadiance = useTod ? tod.sunRadiance : glm::vec3(2.9f, 2.75f, 2.55f);
+            targets.skyRadiance = useTod ? tod.skyRadiance : glm::vec3(0.32f, 0.46f, 0.68f);
+            targets.skyClearColor = useTod ? tod.skyClearColor : glm::vec3(0.055f, 0.075f, 0.115f);
+            targets.effectiveTodHour = tod.hour;
+            target = {0.0f, 1.5f, -1.2f};
+            halfExtent = 10.5f;
+            zNear = 0.5f;
+            zFar = 32.0f;
+            camBackDist = 15.0f;
+            break;
         case ScenePreset::SubPixelStress_NSS:
         default:
             targets.lightDir = useTod ? tod.sunDir : glm::normalize(glm::vec3(0.48f, 0.82f, 0.42f));

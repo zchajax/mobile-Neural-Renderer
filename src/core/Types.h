@@ -43,7 +43,17 @@ enum class DebugViewMode : int {
     ErrorHeatmap = 8,      // |Neural - Baseline| amplified heatmap
     IndirectGiOnly = 9,    // Isolated indirect GI irradiance (for Neural GI verification)
     AmbientOcclusion = 10, // Mobile GTAO horizon-based contact visibility buffer
-    SpecularIbl = 11       // Isolated Mobile Split-Sum Specular IBL + Specular Occlusion
+    SpecularIbl = 11,      // Isolated Mobile Split-Sum Specular IBL + Specular Occlusion
+    CompressionError = 12  // Amplified |Compressed - Uncompressed| multi-channel PBR error heatmap (Texture Compression Lab)
+};
+
+enum class TextureCompressionMode : int {
+    Uncompressed = 0, // Ground truth RGBA8 (128 bpp w/ mips across Albedo+Normal+ORM)
+    Astc4x4 = 1,      // True Arm ASTC 4x4 hardware baseline (32 bpp w/ mips)
+    Astc6x6 = 2,      // True Arm ASTC 6x6 hardware baseline (~14.3 bpp w/ mips)
+    Astc8x8 = 3,      // True Arm ASTC 8x8 hardware baseline (~8.0 bpp w/ mips — exposes clear block artifacts)
+    NtcStreaming = 4, // Phase 3: Unified .mntc NPU/GPU async tile cache
+    NtcInline = 5     // Phase 4: Unified .mntc zero-cache GPU shader decode
 };
 
 enum class GiMode : int {
@@ -57,7 +67,8 @@ enum class ScenePreset : int {
     CornellBox_GI = 1,          // Classic closed Cornell Box (red/green walls, area light, rotated tall/short blocks)
     SponzaAtrium_MultiLight = 2,// Two-story Sponza-inspired colonnade courtyard with banners & multi-light occlusion
     MaterialGallery_NTC = 3,    // 5x5 Roughness/Metallic PBR sphere matrix + high-freq texture calibration panels
-    CustomGltf = 4              // External user-loaded glTF 2.0 / .glb scene
+    TextureCompressionLab = 4,  // 12x high-detail CC0 multi-channel PBR materials for ASTC vs NTC stress testing
+    CustomGltf = 5              // External user-loaded glTF 2.0 / .glb scene
 };
 
 enum class TonemapMode : int {
@@ -117,6 +128,11 @@ struct RenderSettings {
     bool giShowBaselineSplit = false; // When SplitCompare is active, compare Direct/Ambient vs Neural GI
     int giGridScaleMode = 0;     // 0=High (320w / 1/2), 1=Medium (224w / 1/3), 2=Low (160w / 1/4)
     bool giUseInt8Lightmap = false; // Compress UV2 Lightmap to RGBA8_UNORM per-channel INT8 (50% VRAM & bandwidth)
+
+    // Texture Compression Lab (ASTC 4x4 / 6x6 vs Mobile NTC multi-channel PBR stress test)
+    TextureCompressionMode texCompressionMode = TextureCompressionMode::Uncompressed;
+    bool texSplitCompare = false; // When SplitCompare active in TexLab: Left = Raw Ground Truth, Right = Compressed
+    float normalMapStrength = 1.0f;
 
     MobileQualityPreset qualityPreset = MobileQualityPreset::Custom;
     int targetFpsCap = 0;        // 0=Uncapped/VSync, 60, 90, 120 (mobile thermal-sustained pacing)

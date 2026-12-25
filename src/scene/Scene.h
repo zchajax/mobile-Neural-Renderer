@@ -11,15 +11,52 @@ namespace mnr {
 
 class Scene {
 public:
-    // 15 albedo textures + 1 shadow map = 16 fragment samplers (strict Vulkan 1.1 mobile / MoltenVK limit!)
-    static constexpr uint32_t kMaxTextures = 15;
+    // 9 legacy albedo + 1 shadow + 3 active PBR arrays + 3 reference PBR arrays = 16 fragment samplers (Vulkan 1.1 floor!)
+    static constexpr uint32_t kMaxTextures = 9;
+    static constexpr uint32_t kPbrLabMaterialCount = 12;
 
-    // Builds one of the 4 built-in classic graphics benchmark scenes
+    struct PbrCompressionMetrics {
+        float albedoPsnrDb = 0.0f;
+        float normalPsnrDb = 0.0f;
+        float normalAngErrDeg = 0.0f;
+        float ormPsnrDb = 0.0f;
+        float bppWithMips = 0.0f;
+        uint32_t compressedBytes = 0;
+    };
+
+    struct PbrMaterialMeta {
+        std::string slot;
+        std::string displayName;
+        std::string category;
+        std::string provider;
+        std::string assetId;
+        PbrCompressionMetrics astc4x4;
+        PbrCompressionMetrics astc6x6;
+        PbrCompressionMetrics astc8x8;
+    };
+
+    struct PbrTextureArraySet {
+        GpuImage albedoArray;
+        GpuImage normalArray;
+        GpuImage ormArray;
+        uint32_t layerCount = 0;
+        uint32_t resolution = 0;
+        size_t diskBytes = 0;
+        size_t vramBytes = 0;
+        float loadTimeMs = 0.0f;
+        bool nativeHardwareCompressed = false;
+        bool valid = false;
+    };
+
+    // Builds one of the 5 built-in graphics/neural benchmark scenes
     void LoadPreset(VulkanContext& ctx, ScenePreset preset);
     void BuildShowcaseScene(VulkanContext& ctx) { LoadPreset(ctx, ScenePreset::SubPixelStress_NSS); }
 
     // Loads a custom glTF 2.0 (.gltf / .glb) scene (falls back to SubPixelStress on error)
     bool LoadGltf(VulkanContext& ctx, const std::string& gltfPath);
+
+    // Switches active multi-channel PBR texture compression mode in TextureCompressionLab
+    bool SwitchPbrCompressionMode(VulkanContext& ctx, TextureCompressionMode mode);
 
     void Update(float dt, bool animate);
     void SetDeterministicTime(float timeSec);
@@ -28,6 +65,11 @@ public:
     const std::vector<GpuMesh>& GetMeshes() const { return mMeshes; }
     const std::vector<SceneObject>& GetObjects() const { return mObjects; }
     const std::vector<GpuImage>& GetTextures() const { return mTextures; }
+    const PbrTextureArraySet& GetActivePbrArraySet() const;
+    const PbrTextureArraySet& GetReferencePbrArraySet() const;
+    const std::vector<PbrMaterialMeta>& GetPbrLabMaterials() const { return mPbrLabMaterials; }
+    TextureCompressionMode GetActiveTexCompressionMode() const { return mActiveTexMode; }
+    bool HasPbrLabMaterials() const { return !mPbrLabMaterials.empty(); }
     const std::string& GetName() const { return mSceneName; }
     ScenePreset GetPreset() const { return mPreset; }
     // Lighting profile hint passed to PBR shader: 0=Studio/Outdoor, 1=CornellBox Indoor GI, 2=Sponza Atrium
@@ -45,10 +87,15 @@ public:
 
 private:
     void CreateDefaultTextures(VulkanContext& ctx);
+    void CreateDummyPbrArraySet(VulkanContext& ctx);
+    void DestroyPbrArraySet(VulkanContext& ctx, PbrTextureArraySet& set);
+    bool EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode);
+    void LoadPbrLabManifest();
     void BuildSubPixelStressScene(VulkanContext& ctx);
     void BuildCornellBoxScene(VulkanContext& ctx);
     void BuildSponzaAtriumScene(VulkanContext& ctx);
     void BuildMaterialGalleryScene(VulkanContext& ctx);
+    void BuildTextureCompressionLabScene(VulkanContext& ctx);
 
     uint32_t UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices);
     void UpdateTransforms(bool savePrev);
@@ -59,6 +106,10 @@ private:
     std::vector<GpuMesh> mMeshes;
     std::vector<SceneObject> mObjects;
     std::vector<GpuImage> mTextures;
+    PbrTextureArraySet mDummyPbrSet;
+    PbrTextureArraySet mPbrModeSets[4]; // 0=Uncompressed, 1=Astc4x4, 2=Astc6x6, 3=Astc8x8
+    TextureCompressionMode mActiveTexMode = TextureCompressionMode::Uncompressed;
+    std::vector<PbrMaterialMeta> mPbrLabMaterials;
     std::vector<GiPrimitiveLayout> mGiPrimitives;
     uint32_t mLightmapAtlasRes = 0;
     float mElapsedTime = 0.0f;

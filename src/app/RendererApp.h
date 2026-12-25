@@ -126,6 +126,7 @@ private:
     bool mAppliedGiInt8Lightmap = false;
     NeuralMode mLastNeuralMode = NeuralMode::Off;
     GiMode mLastGiMode = GiMode::NeuralGi;
+    TextureCompressionMode mLastTexCompressionMode = TextureCompressionMode::Uncompressed;
     bool mLastGtaoEnabled = true;
     bool mLastShadowsEnabled = true;
     bool mLastTaaEnabled = false;

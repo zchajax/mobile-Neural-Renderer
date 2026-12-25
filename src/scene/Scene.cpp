@@ -9,8 +9,10 @@
 #include <stb_image.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <limits>
 
@@ -21,7 +23,7 @@ namespace {
 constexpr float kPi = 3.14159265359f;
 
 void MakeBox(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float sx = 1.0f, float sy = 1.0f, float sz = 1.0f,
-             float uvScale = 1.0f, const LightmapChartRect* faceUv2 = nullptr) {
+             float uvScale = 1.0f, const LightmapChartRect* faceUv2 = nullptr, bool flipV = false) {
     const glm::vec3 normals[6] = {
         { 0, 0, 1}, { 0, 0,-1}, { 1, 0, 0},
         {-1, 0, 0}, { 0, 1, 0}, { 0,-1, 0}
@@ -41,24 +43,29 @@ void MakeBox(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float sx = 1.0f
         glm::vec3 n = normals[f];
         glm::vec3 t = tangents[f];
         glm::vec3 b = bitangents[f];
+        // OpenGL tangent-space +G points toward decreasing V (top of image):
+        // when flipV==true, top (+b) is v=0 so +G aligns with +b; when flipV==false, +G aligns with -b.
+        const glm::vec3 glBitangent = flipV ? b : -b;
+        const float tanSign = (glm::dot(glm::cross(n, t), glBitangent) < 0.0f) ? -1.0f : 1.0f;
+        const glm::vec4 tangent4(t, tanSign);
         const bool hasChart = (faceUv2 != nullptr && faceUv2[f].IsValid());
         const glm::vec2 corners[4] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
         for (int c = 0; c < 4; ++c) {
             glm::vec3 p = (n + t * corners[c].x + b * corners[c].y) * half;
             glm::vec2 localUv = corners[c] * 0.5f + 0.5f;
-            glm::vec2 uv = localUv * uvScale;
+            glm::vec2 uv(localUv.x * uvScale, (flipV ? (1.0f - localUv.y) : localUv.y) * uvScale);
             glm::vec2 uv2 = hasChart
                                 ? glm::vec2(faceUv2[f].u0 + localUv.x * (faceUv2[f].u1 - faceUv2[f].u0),
                                             faceUv2[f].v0 + localUv.y * (faceUv2[f].v1 - faceUv2[f].v0))
                                 : glm::vec2(-1.0f, -1.0f);
-            v.push_back({p, n, uv, glm::vec4(1.0f), uv2});
+            v.push_back({p, n, uv, glm::vec4(1.0f), uv2, tangent4});
         }
         idx.insert(idx.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
     }
 }
 
 void MakeSphere(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius = 0.5f, int rings = 28, int sectors = 40,
-                const LightmapChartRect* chartUv2 = nullptr) {
+                const LightmapChartRect* chartUv2 = nullptr, float uvScaleU = 1.0f, float uvScaleV = 1.0f) {
     const bool hasChart = (chartUv2 != nullptr && chartUv2->IsValid());
     for (int r = 0; r <= rings; ++r) {
         float lv = static_cast<float>(r) / static_cast<float>(rings);
@@ -69,12 +76,15 @@ void MakeSphere(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radius
             float lu = static_cast<float>(s) / static_cast<float>(sectors);
             float theta = 2.0f * kPi * lu;
             glm::vec3 n(sinPhi * std::cos(theta), y, sinPhi * std::sin(theta));
-            glm::vec2 uv(lu, lv);
+            // dP/dtheta = (-sin(theta), 0, cos(theta)); v=0 at north pole (+Y), so OpenGL +G (-dP/dv) = -cross(N, T)
+            glm::vec3 t(-std::sin(theta), 0.0f, std::cos(theta));
+            glm::vec4 tangent4(t, -1.0f);
+            glm::vec2 uv(lu * uvScaleU, lv * uvScaleV);
             glm::vec2 uv2 = hasChart
                                 ? glm::vec2(chartUv2->u0 + lu * (chartUv2->u1 - chartUv2->u0),
                                             chartUv2->v0 + lv * (chartUv2->v1 - chartUv2->v0))
                                 : glm::vec2(-1.0f, -1.0f);
-            v.push_back({n * radius, n, uv, glm::vec4(1.0f), uv2});
+            v.push_back({n * radius, n, uv, glm::vec4(1.0f), uv2, tangent4});
         }
     }
     for (int r = 0; r < rings; ++r) {
@@ -93,14 +103,15 @@ void MakeTorus(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float R = 0.8
     for (int i = 0; i <= majorSeg; ++i) {
         float u = 2.0f * kPi * static_cast<float>(i) / majorSeg;
         float cu = std::cos(u), su = std::sin(u);
+        glm::vec3 t(-su, 0.0f, cu);
         for (int j = 0; j <= minorSeg; ++j) {
             float w = 2.0f * kPi * static_cast<float>(j) / minorSeg;
             float cw = std::cos(w), sw = std::sin(w);
             glm::vec3 center(R * cu, 0.0f, R * su);
-            glm::vec3 n(cw * cu, sw, cw * su);
+            glm::vec3 n = glm::normalize(glm::vec3(cw * cu, sw, cw * su));
             glm::vec3 p = center + n * r;
             glm::vec2 uv(static_cast<float>(i) / majorSeg * 4.0f, static_cast<float>(j) / minorSeg * 2.0f);
-            v.push_back({p, glm::normalize(n), uv, glm::vec4(1.0f), glm::vec2(-1.0f, -1.0f)});
+            v.push_back({p, n, uv, glm::vec4(1.0f), glm::vec2(-1.0f, -1.0f), glm::vec4(t, 1.0f)});
         }
     }
     for (int i = 0; i < majorSeg; ++i) {
@@ -123,6 +134,7 @@ void MakeCylinder(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radi
         float a = 2.0f * kPi * lu;
         float ca = std::cos(a), sa = std::sin(a);
         glm::vec3 n(ca, 0.0f, sa);
+        glm::vec4 tangent4(-sa, 0.0f, ca, 1.0f);
         float u = lu * 2.0f;
         glm::vec2 uv2Bot = hasChart
                                ? glm::vec2(chartUv2->u0 + lu * (chartUv2->u1 - chartUv2->u0), chartUv2->v0)
@@ -130,13 +142,116 @@ void MakeCylinder(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radi
         glm::vec2 uv2Top = hasChart
                                ? glm::vec2(chartUv2->u0 + lu * (chartUv2->u1 - chartUv2->u0), chartUv2->v1)
                                : glm::vec2(-1.0f, -1.0f);
-        v.push_back({{ca * radius, -halfH, sa * radius}, n, {u, 0.0f}, glm::vec4(1.0f), uv2Bot});
-        v.push_back({{ca * radius,  halfH, sa * radius}, n, {u, 2.0f}, glm::vec4(1.0f), uv2Top});
+        v.push_back({{ca * radius, -halfH, sa * radius}, n, {u, 0.0f}, glm::vec4(1.0f), uv2Bot, tangent4});
+        v.push_back({{ca * radius,  halfH, sa * radius}, n, {u, 2.0f}, glm::vec4(1.0f), uv2Top, tangent4});
     }
     for (int i = 0; i < segs; ++i) {
         uint32_t b = static_cast<uint32_t>(i * 2);
         // Outward CCW winding: (b+1 - b) x (b+2 - b) = (+Y) x (+Z) = (+X) outward normal
         idx.insert(idx.end(), {b, b + 1, b + 2, b + 1, b + 3, b + 2});
+    }
+}
+
+bool ParseMnAstcContainer(const std::vector<uint8_t>& blob,
+                          std::vector<rhi::AstcMipLevelData>& outMips,
+                          uint32_t& outW, uint32_t& outH,
+                          uint32_t& outBW, uint32_t& outBH,
+                          bool& outSrgb) {
+    outMips.clear();
+    if (blob.size() < 28 || std::memcmp(blob.data(), "MNA1", 4) != 0) return false;
+    uint32_t hdr[6]{};
+    std::memcpy(hdr, blob.data() + 4, sizeof(hdr));
+    outW = hdr[0];
+    outH = hdr[1];
+    outBW = hdr[2];
+    outBH = hdr[3];
+    outSrgb = (hdr[4] != 0);
+    const uint32_t mipLevels = hdr[5];
+    if (outW == 0 || outH == 0 || mipLevels == 0 || mipLevels > 16) return false;
+
+    size_t pos = 28;
+    outMips.reserve(mipLevels);
+    for (uint32_t m = 0; m < mipLevels; ++m) {
+        if (pos + 12 > blob.size()) return false;
+        uint32_t mhdr[3]{};
+        std::memcpy(mhdr, blob.data() + pos, 12);
+        pos += 12;
+        if (pos + mhdr[2] > blob.size()) return false;
+        outMips.push_back({mhdr[0], mhdr[1], blob.data() + pos, static_cast<size_t>(mhdr[2])});
+        pos += mhdr[2];
+    }
+    return true;
+}
+
+bool DecodePngResizedRGBA8(const std::vector<uint8_t>& fileBytes, uint32_t targetRes, std::vector<uint8_t>& outRgba) {
+    int w = 0, h = 0, comp = 0;
+    stbi_uc* px = stbi_load_from_memory(fileBytes.data(), static_cast<int>(fileBytes.size()), &w, &h, &comp, 4);
+    if (!px || w <= 0 || h <= 0) {
+        if (px) stbi_image_free(px);
+        return false;
+    }
+    outRgba.resize(static_cast<size_t>(targetRes) * targetRes * 4);
+    if (static_cast<uint32_t>(w) == targetRes && static_cast<uint32_t>(h) == targetRes) {
+        std::memcpy(outRgba.data(), px, outRgba.size());
+    } else {
+        for (uint32_t y = 0; y < targetRes; ++y) {
+            uint32_t sy = std::min<uint32_t>(static_cast<uint32_t>(h - 1), (y * static_cast<uint32_t>(h)) / targetRes);
+            for (uint32_t x = 0; x < targetRes; ++x) {
+                uint32_t sx = std::min<uint32_t>(static_cast<uint32_t>(w - 1), (x * static_cast<uint32_t>(w)) / targetRes);
+                std::memcpy(&outRgba[(static_cast<size_t>(y) * targetRes + x) * 4],
+                            &px[(static_cast<size_t>(sy) * w + sx) * 4], 4);
+            }
+        }
+    }
+    stbi_image_free(px);
+    return true;
+}
+
+std::string ExtractJsonStringField(const std::string& block, const char* key) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t p = block.find(pat);
+    if (p == std::string::npos) return {};
+    p = block.find(':', p + pat.size());
+    if (p == std::string::npos) return {};
+    p = block.find('"', p + 1);
+    if (p == std::string::npos) return {};
+    size_t e = block.find('"', p + 1);
+    if (e == std::string::npos) return {};
+    return block.substr(p + 1, e - p - 1);
+}
+
+float ExtractJsonFloatField(const std::string& block, const char* key, float fallback = 0.0f) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t p = block.find(pat);
+    if (p == std::string::npos) return fallback;
+    p = block.find(':', p + pat.size());
+    if (p == std::string::npos) return fallback;
+    return static_cast<float>(std::atof(block.c_str() + p + 1));
+}
+
+void BuildFallbackPbrLayer(uint32_t idx, uint32_t res,
+                           std::vector<uint8_t>& alb,
+                           std::vector<uint8_t>& nor,
+                           std::vector<uint8_t>& orm) {
+    alb.resize(static_cast<size_t>(res) * res * 4);
+    nor.resize(static_cast<size_t>(res) * res * 4);
+    orm.resize(static_cast<size_t>(res) * res * 4);
+    const float hue = static_cast<float>(idx) * 0.53f;
+    const float r0 = 0.45f + 0.35f * std::sin(hue);
+    const float g0 = 0.45f + 0.35f * std::sin(hue + 2.1f);
+    const float b0 = 0.45f + 0.35f * std::sin(hue + 4.2f);
+    for (uint32_t y = 0; y < res; ++y) {
+        for (uint32_t x = 0; x < res; ++x) {
+            const size_t o = (static_cast<size_t>(y) * res + x) * 4;
+            bool chk = (((x / 32) + (y / 32)) & 1) != 0;
+            float m = chk ? 0.92f : 0.62f;
+            alb[o + 0] = static_cast<uint8_t>(std::clamp(r0 * m, 0.0f, 1.0f) * 255.0f);
+            alb[o + 1] = static_cast<uint8_t>(std::clamp(g0 * m, 0.0f, 1.0f) * 255.0f);
+            alb[o + 2] = static_cast<uint8_t>(std::clamp(b0 * m, 0.0f, 1.0f) * 255.0f);
+            alb[o + 3] = 255;
+            nor[o + 0] = 128; nor[o + 1] = 128; nor[o + 2] = 255; nor[o + 3] = 255;
+            orm[o + 0] = 255; orm[o + 1] = chk ? 110 : 170; orm[o + 2] = (idx < 3) ? 230 : 0; orm[o + 3] = 255;
+        }
     }
 }
 
@@ -262,6 +377,259 @@ void Scene::CreateDefaultTextures(VulkanContext& ctx) {
         }
     }
     mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, fabric.data(), sz, sz, true, "Tex_WovenBanner"));
+    CreateDummyPbrArraySet(ctx);
+}
+
+void Scene::CreateDummyPbrArraySet(VulkanContext& ctx) {
+    if (mDummyPbrSet.valid) return;
+    std::vector<uint8_t> white(4 * 4 * 4, 255);
+    std::vector<uint8_t> flatNor(4 * 4 * 4, 255);
+    std::vector<uint8_t> defOrm(4 * 4 * 4, 255);
+    for (size_t i = 0; i < 16; ++i) {
+        flatNor[i * 4 + 0] = 128; flatNor[i * 4 + 1] = 128; flatNor[i * 4 + 2] = 255; flatNor[i * 4 + 3] = 255;
+        defOrm[i * 4 + 0] = 255; defOrm[i * 4 + 1] = 128; defOrm[i * 4 + 2] = 0; defOrm[i * 4 + 3] = 255;
+    }
+    mDummyPbrSet.albedoArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, {white.data()}, 4, 4, true, "PbrDummyAlbedo");
+    mDummyPbrSet.normalArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, {flatNor.data()}, 4, 4, false, "PbrDummyNormal");
+    mDummyPbrSet.ormArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, {defOrm.data()}, 4, 4, false, "PbrDummyOrm");
+    mDummyPbrSet.layerCount = 1;
+    mDummyPbrSet.resolution = 4;
+    mDummyPbrSet.valid = true;
+}
+
+void Scene::DestroyPbrArraySet(VulkanContext& ctx, PbrTextureArraySet& set) {
+    rhi::DestroyImage(ctx, set.albedoArray);
+    rhi::DestroyImage(ctx, set.normalArray);
+    rhi::DestroyImage(ctx, set.ormArray);
+    set = PbrTextureArraySet{};
+}
+
+const Scene::PbrTextureArraySet& Scene::GetActivePbrArraySet() const {
+    const int idx = static_cast<int>(mActiveTexMode);
+    if (idx >= 0 && idx < 4 && mPbrModeSets[idx].valid) {
+        return mPbrModeSets[idx];
+    }
+    if (mPbrModeSets[0].valid) return mPbrModeSets[0];
+    return mDummyPbrSet;
+}
+
+const Scene::PbrTextureArraySet& Scene::GetReferencePbrArraySet() const {
+    if (mPbrModeSets[0].valid) return mPbrModeSets[0];
+    return mDummyPbrSet;
+}
+
+void Scene::LoadPbrLabManifest() {
+    mPbrLabMaterials.clear();
+    // Default 12-material manifest metadata (always populated even if manifest.json is missing)
+    const struct DefaultEntry {
+        const char* slot;
+        const char* name;
+        const char* cat;
+        const char* prov;
+        const char* aid;
+    } kDefaults[kPbrLabMaterialCount] = {
+        {"00_metal_plate",      "Brushed Metal Plate",     "Metal",   "polyhaven", "metal_plate_02"},
+        {"01_corrugated_iron",  "Corrugated Iron",         "Metal",   "polyhaven", "corrugated_iron"},
+        {"02_rusty_metal",      "Rusty Pitted Steel",      "Metal",   "polyhaven", "rusty_metal_02"},
+        {"03_molded_plastic",   "Scratched Molded Plastic","Plastic", "ambientcg", "Plastic018B"},
+        {"04_anti_skid_rubber", "Anti-Skid PVC/Rubber",    "Plastic", "polyhaven", "dashed_anti_skid_tiles"},
+        {"05_walnut_wood",      "American Walnut Grain",   "Wood",    "polyhaven", "american_walnut_veneer"},
+        {"06_weathered_planks", "Weathered Wood Planks",   "Wood",    "polyhaven", "weathered_brown_planks"},
+        {"07_red_brick",        "Weathered Red Brick",     "Stone",   "polyhaven", "red_brick_03"},
+        {"08_marble_mosaic",    "Marble Mosaic Tiles",     "Ceramic", "polyhaven", "marble_mosaic_tiles"},
+        {"09_floral_jacquard",  "Floral Jacquard Weave",   "Fabric",  "polyhaven", "floral_jacquard"},
+        {"10_herringbone_wool", "Herringbone Wool",        "Fabric",  "polyhaven", "poly_wool_herringbone"},
+        {"11_brown_leather",    "Pebbled Brown Leather",   "Leather", "polyhaven", "brown_leather"},
+    };
+    for (const auto& d : kDefaults) {
+        PbrMaterialMeta meta{};
+        meta.slot = d.slot;
+        meta.displayName = d.name;
+        meta.category = d.cat;
+        meta.provider = d.prov;
+        meta.assetId = d.aid;
+        mPbrLabMaterials.push_back(meta);
+    }
+
+    std::vector<uint8_t> raw;
+    if (!FileSystem::ReadBinary("assets/ntc_lab/manifest.json", raw) || raw.empty()) {
+        MNR_LOG_WARN("assets/ntc_lab/manifest.json not found; using default 12-material metadata.");
+        return;
+    }
+    const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+    const size_t matsPos = text.find("\"materials\"");
+    if (matsPos == std::string::npos) return;
+
+    for (auto& meta : mPbrLabMaterials) {
+        const std::string slotNeedle = "\"slot\": \"" + meta.slot + "\"";
+        size_t sp = text.find(slotNeedle, matsPos);
+        if (sp == std::string::npos) continue;
+        size_t nextSp = text.find("\"slot\":", sp + slotNeedle.size());
+        const std::string block = (nextSp == std::string::npos)
+                                      ? text.substr(sp)
+                                      : text.substr(sp, nextSp - sp);
+        auto dn = ExtractJsonStringField(block, "display_name");
+        if (!dn.empty()) meta.displayName = dn;
+        auto cat = ExtractJsonStringField(block, "category");
+        if (!cat.empty()) meta.category = cat;
+
+        auto parseMetricsBlock = [&](const char* key, PbrCompressionMetrics& dst) {
+            size_t kp = block.find(std::string("\"") + key + "\"");
+            if (kp == std::string::npos) return;
+            size_t ob = block.find('{', kp);
+            size_t cb = block.find('}', ob);
+            if (ob == std::string::npos || cb == std::string::npos) return;
+            std::string sub = block.substr(ob, cb - ob + 1);
+            dst.compressedBytes = static_cast<uint32_t>(std::max(0.0f, ExtractJsonFloatField(sub, "bytes")));
+            dst.bppWithMips = ExtractJsonFloatField(sub, "bpp_total_with_mips");
+            dst.albedoPsnrDb = ExtractJsonFloatField(sub, "albedo_psnr_db");
+            dst.normalPsnrDb = ExtractJsonFloatField(sub, "normal_psnr_db");
+            dst.normalAngErrDeg = ExtractJsonFloatField(sub, "normal_ang_err_deg");
+            dst.ormPsnrDb = ExtractJsonFloatField(sub, "orm_psnr_db");
+        };
+        parseMetricsBlock("astc4x4", meta.astc4x4);
+        parseMetricsBlock("astc6x6", meta.astc6x6);
+        parseMetricsBlock("astc8x8", meta.astc8x8);
+    }
+}
+
+bool Scene::EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode) {
+    int slotIdx = static_cast<int>(mode);
+    if (slotIdx < 0 || slotIdx > 3) slotIdx = 0; // Phases 3-4 NTC modes fall back cleanly to Uncompressed until enabled
+    if (mPbrModeSets[slotIdx].valid) return true;
+    if (mPbrLabMaterials.empty()) return false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint32_t layerCount = static_cast<uint32_t>(mPbrLabMaterials.size());
+    const uint32_t targetRes = 1024;
+    const bool isAstc = (slotIdx >= 1 && slotIdx <= 3);
+    const char* modeFolder = (slotIdx == 0) ? "source"
+                             : ((slotIdx == 1) ? "astc4x4"
+                                : ((slotIdx == 2) ? "astc6x6" : "astc8x8"));
+    const uint32_t blockDim = (slotIdx == 1) ? 4 : ((slotIdx == 2) ? 6 : 8);
+
+    PbrTextureArraySet& dst = mPbrModeSets[slotIdx];
+    DestroyPbrArraySet(ctx, dst);
+
+    // Path 1: Native Mobile Hardware ASTC (.mnastc mipmapped blocks -> VK_FORMAT_ASTC_*_BLOCK)
+    if (isAstc && ctx.GetCaps().supportsAstcLdr) {
+        std::vector<std::vector<uint8_t>> albFiles(layerCount), norFiles(layerCount), ormFiles(layerCount);
+        std::vector<std::vector<rhi::AstcMipLevelData>> albMips(layerCount), norMips(layerCount), ormMips(layerCount);
+        uint32_t w = 0, h = 0, bw = 0, bh = 0;
+        bool srgbFlag = false;
+        bool allLoaded = true;
+        size_t totalCompressedBytes = 0;
+
+        for (uint32_t i = 0; i < layerCount; ++i) {
+            const std::string base = std::string("assets/ntc_lab/") + modeFolder + "/" + mPbrLabMaterials[i].slot;
+            if (!FileSystem::ReadBinary(base + "/albedo.mnastc", albFiles[i]) ||
+                !FileSystem::ReadBinary(base + "/normal.mnastc", norFiles[i]) ||
+                !FileSystem::ReadBinary(base + "/orm.mnastc", ormFiles[i])) {
+                allLoaded = false;
+                break;
+            }
+            uint32_t mw = 0, mh = 0, mbw = 0, mbh = 0;
+            if (!ParseMnAstcContainer(albFiles[i], albMips[i], mw, mh, mbw, mbh, srgbFlag) ||
+                !ParseMnAstcContainer(norFiles[i], norMips[i], mw, mh, mbw, mbh, srgbFlag) ||
+                !ParseMnAstcContainer(ormFiles[i], ormMips[i], mw, mh, mbw, mbh, srgbFlag)) {
+                allLoaded = false;
+                break;
+            }
+            if (i == 0) { w = mw; h = mh; bw = mbw; bh = mbh; }
+            for (const auto& m : albMips[i]) totalCompressedBytes += m.byteSize;
+            for (const auto& m : norMips[i]) totalCompressedBytes += m.byteSize;
+            for (const auto& m : ormMips[i]) totalCompressedBytes += m.byteSize;
+        }
+
+        if (allLoaded && w > 0 && h > 0 && bw == blockDim && bh == blockDim) {
+            dst.albedoArray = rhi::CreateTexture2DArrayFromAstc(ctx, albMips, w, h, bw, bh, true, "TexLab_ASTC_Albedo");
+            dst.normalArray = rhi::CreateTexture2DArrayFromAstc(ctx, norMips, w, h, bw, bh, false, "TexLab_ASTC_Normal");
+            dst.ormArray = rhi::CreateTexture2DArrayFromAstc(ctx, ormMips, w, h, bw, bh, false, "TexLab_ASTC_ORM");
+            if (dst.albedoArray.IsValid() && dst.normalArray.IsValid() && dst.ormArray.IsValid()) {
+                dst.layerCount = layerCount;
+                dst.resolution = w;
+                dst.diskBytes = totalCompressedBytes;
+                dst.vramBytes = totalCompressedBytes;
+                dst.nativeHardwareCompressed = true;
+                dst.valid = true;
+                dst.loadTimeMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                MNR_LOG_INFO("TextureLab loaded %u native HW ASTC %ux%u PBR materials (%.2f MB VRAM) in %.1f ms",
+                             layerCount, bw, bh, static_cast<double>(dst.vramBytes) / (1024.0 * 1024.0), dst.loadTimeMs);
+                return true;
+            }
+            DestroyPbrArraySet(ctx, dst);
+        }
+    }
+
+    // Path 2: Uncompressed source PNGs OR Desktop bit-exact Arm-decoded ASTC preview PNGs
+    const std::string folder = isAstc ? (std::string(modeFolder) + "_decoded") : std::string("source");
+    std::vector<std::vector<uint8_t>> albLayers(layerCount), norLayers(layerCount), ormLayers(layerCount);
+    std::vector<const uint8_t*> albPtrs(layerCount), norPtrs(layerCount), ormPtrs(layerCount);
+    uint32_t loadedCount = 0;
+    size_t logicalDiskBytes = 0;
+
+    for (uint32_t i = 0; i < layerCount; ++i) {
+        const std::string base = "assets/ntc_lab/" + folder + "/" + mPbrLabMaterials[i].slot;
+        std::vector<uint8_t> fAlb, fNor, fOrm;
+        bool ok = FileSystem::ReadBinary(base + "/albedo.png", fAlb) &&
+                  FileSystem::ReadBinary(base + "/normal.png", fNor) &&
+                  FileSystem::ReadBinary(base + "/orm.png", fOrm) &&
+                  DecodePngResizedRGBA8(fAlb, targetRes, albLayers[i]) &&
+                  DecodePngResizedRGBA8(fNor, targetRes, norLayers[i]) &&
+                  DecodePngResizedRGBA8(fOrm, targetRes, ormLayers[i]);
+        if (ok) {
+            ++loadedCount;
+        } else {
+            BuildFallbackPbrLayer(i, targetRes, albLayers[i], norLayers[i], ormLayers[i]);
+        }
+        albPtrs[i] = albLayers[i].data();
+        norPtrs[i] = norLayers[i].data();
+        ormPtrs[i] = ormLayers[i].data();
+
+        if (slotIdx == 1 && mPbrLabMaterials[i].astc4x4.compressedBytes > 0) {
+            logicalDiskBytes += mPbrLabMaterials[i].astc4x4.compressedBytes;
+        } else if (slotIdx == 2 && mPbrLabMaterials[i].astc6x6.compressedBytes > 0) {
+            logicalDiskBytes += mPbrLabMaterials[i].astc6x6.compressedBytes;
+        } else if (slotIdx == 3 && mPbrLabMaterials[i].astc8x8.compressedBytes > 0) {
+            logicalDiskBytes += mPbrLabMaterials[i].astc8x8.compressedBytes;
+        } else {
+            logicalDiskBytes += static_cast<size_t>(targetRes) * targetRes * 4 * 3 * 4 / 3;
+        }
+    }
+
+    dst.albedoArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, albPtrs, targetRes, targetRes, true, "TexLab_RGBA_Albedo");
+    dst.normalArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, norPtrs, targetRes, targetRes, false, "TexLab_RGBA_Normal");
+    dst.ormArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, ormPtrs, targetRes, targetRes, false, "TexLab_RGBA_ORM");
+    dst.layerCount = layerCount;
+    dst.resolution = targetRes;
+    dst.diskBytes = logicalDiskBytes;
+    dst.vramBytes = static_cast<size_t>(targetRes) * targetRes * 4 * 3 * layerCount * 4 / 3;
+    dst.nativeHardwareCompressed = false;
+    dst.valid = dst.albedoArray.IsValid() && dst.normalArray.IsValid() && dst.ormArray.IsValid();
+    dst.loadTimeMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    MNR_LOG_INFO("TextureLab loaded %u/%u %s 1K PBR materials (disk %.2f MB, GPU %.2f MB) in %.1f ms",
+                 loadedCount, layerCount, folder.c_str(),
+                 static_cast<double>(dst.diskBytes) / (1024.0 * 1024.0),
+                 static_cast<double>(dst.vramBytes) / (1024.0 * 1024.0), dst.loadTimeMs);
+    return dst.valid;
+}
+
+bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx, TextureCompressionMode mode) {
+    if (mPreset != ScenePreset::TextureCompressionLab || mPbrLabMaterials.empty()) {
+        mActiveTexMode = mode;
+        return false;
+    }
+    TextureCompressionMode clamped = mode;
+    if (clamped == TextureCompressionMode::NtcStreaming || clamped == TextureCompressionMode::NtcInline) {
+        // Phase 2/3 NTC runtime will activate these; stay safely on Uncompressed in Phase 1
+        clamped = TextureCompressionMode::Uncompressed;
+    }
+    if (!EnsurePbrModeLoaded(ctx, clamped)) {
+        return false;
+    }
+    mActiveTexMode = clamped;
+    return true;
 }
 
 uint32_t Scene::UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices) {
@@ -289,6 +657,9 @@ void Scene::LoadPreset(VulkanContext& ctx, ScenePreset preset) {
             break;
         case ScenePreset::MaterialGallery_NTC:
             BuildMaterialGalleryScene(ctx);
+            break;
+        case ScenePreset::TextureCompressionLab:
+            BuildTextureCompressionLabScene(ctx);
             break;
         case ScenePreset::CustomGltf:
         default:
@@ -936,6 +1307,123 @@ void Scene::BuildMaterialGalleryScene(VulkanContext& ctx) {
     MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
 }
 
+void Scene::BuildTextureCompressionLabScene(VulkanContext& ctx) {
+    Destroy(ctx);
+    mPreset = ScenePreset::TextureCompressionLab;
+    mSceneName = "TextureCompressionLab_12xPBR";
+    mLightingProfile = 3.0f; // 100% static calibrated 3-point studio lighting (zero light drift during A/B inspection!)
+    CreateDefaultTextures(ctx);
+    LoadPbrLabManifest();
+
+    // Load ground-truth Reference (Uncompressed) right away so instant A/B Split & Error Heatmap work
+    EnsurePbrModeLoaded(ctx, TextureCompressionMode::Uncompressed);
+    mActiveTexMode = TextureCompressionMode::Uncompressed;
+
+    std::vector<Vertex> v;
+    std::vector<uint32_t> idx;
+
+    // Neutral calibration studio floor
+    MakeBox(v, idx, 22.0f, 0.2f, 16.0f, 8.0f, nullptr, true);
+    uint32_t floorMesh = UploadMesh(ctx, v, idx);
+
+    // Upright PBR Swatch Panel & Plinth box with right-side-up V (flipV=true) and exact OpenGL TBN tangents
+    v.clear(); idx.clear();
+    MakeBox(v, idx, 1.0f, 1.0f, 1.0f, 1.0f, nullptr, true);
+    uint32_t boxUprightMesh = UploadMesh(ctx, v, idx);
+
+    // Grazing-angle pedestal box with 1.5x tiled UVs to stress anisotropic & mipmap transitions
+    v.clear(); idx.clear();
+    MakeBox(v, idx, 1.0f, 1.0f, 1.0f, 1.5f, nullptr, true);
+    uint32_t plinthTiledMesh = UploadMesh(ctx, v, idx);
+
+    // High-tesselation PBR inspection sphere (2x1 UV aspect so equirectangular stretch stays balanced!)
+    v.clear(); idx.clear();
+    MakeSphere(v, idx, 0.42f, 36, 56, nullptr, 2.0f, 1.0f);
+    uint32_t sphereMesh = UploadMesh(ctx, v, idx);
+
+    // Neutral dark calibration studio floor & dark matte rear backdrop
+    {
+        SceneObject fl{};
+        fl.meshIndex = floorMesh;
+        fl.basePos = {0.0f, -0.1f, -1.2f};
+        fl.material = {{0.14f, 0.15f, 0.18f, 1.0f}, 0.78f, 0.04f, 0.0f, 0, -1, 1.0f};
+        mObjects.push_back(fl);
+
+        SceneObject back{};
+        back.meshIndex = boxUprightMesh;
+        back.basePos = {0.0f, 3.0f, -6.2f};
+        back.scale = {20.0f, 6.2f, 0.2f};
+        back.material = {{0.10f, 0.11f, 0.13f, 1.0f}, 0.90f, 0.0f, 0.0f, 0, -1, 1.0f};
+        mObjects.push_back(back);
+    }
+
+    // 12 Multi-Material Look-Dev Stations in a 2-row x 6-column Studio Gallery (all 12 simultaneously visible!)
+    // Row 0 (Back elevated tier, z = -3.8): materials 0..5 (3 Metals, 2 Plastics, 1 Walnut Wood)
+    // Row 1 (Front hero tier,   z = -0.2): materials 6..11 (Planks, Red Brick, Marble Mosaic, Jacquard, Wool, Leather)
+    const uint32_t matCount = static_cast<uint32_t>(mPbrLabMaterials.size());
+    for (uint32_t i = 0; i < matCount; ++i) {
+        const int row = static_cast<int>(i / 6);
+        const int col = static_cast<int>(i % 6);
+        const float x = (-2.5f + static_cast<float>(col)) * 2.25f;
+        const float z = (row == 0) ? -3.65f : 0.15f;
+        const float baseY = (row == 0) ? 1.55f : 0.0f;
+
+        PbrMaterial mat{};
+        mat.baseColor = {1.0f, 1.0f, 1.0f, 1.0f};
+        mat.roughness = 0.5f;
+        mat.metallic = 0.0f;
+        mat.emissive = 0.0f;
+        mat.textureIndex = 0;
+        mat.pbrArrayIndex = static_cast<int32_t>(i);
+        mat.normalStrength = 1.0f;
+
+        // 1. Large Flat Swatch Wall Panel (1.85m x 1.85m) — exposes ASTC block artifacts & fine weave/grain
+        SceneObject panel{};
+        panel.meshIndex = boxUprightMesh;
+        panel.basePos = {x, baseY + 1.55f, z - 0.55f};
+        panel.scale = {1.85f, 1.85f, 0.14f};
+        panel.material = mat;
+        mObjects.push_back(panel);
+
+        // 2. Material Pedestal Plinth (grazing-angle top surface stresses mipmaps & specular normal quality)
+        SceneObject plinth{};
+        plinth.meshIndex = plinthTiledMesh;
+        plinth.basePos = {x, baseY + 0.28f, z + 0.35f};
+        plinth.scale = {1.25f, 0.56f, 1.05f};
+        plinth.material = mat;
+        mObjects.push_back(plinth);
+
+        // 3. Static Curved Hero Sphere (rock-steady for exact pixel-peeping of Normal/Roughness specular response)
+        SceneObject sph{};
+        sph.meshIndex = sphereMesh;
+        sph.basePos = {x, baseY + 1.00f, z + 0.42f};
+        sph.material = mat;
+        sph.animated = false;
+        sph.spinSpeed = 0.0f;
+        mObjects.push_back(sph);
+
+        // Support stage riser beneath back row so it sits physically grounded on the studio floor
+        if (row == 0) {
+            SceneObject riser{};
+            riser.meshIndex = boxUprightMesh;
+            riser.basePos = {x, 0.775f, z - 0.05f};
+            riser.scale = {2.12f, 1.55f, 1.95f};
+            riser.material = {{0.16f, 0.17f, 0.19f, 1.0f}, 0.80f, 0.05f, 0.0f, 0, -1, 1.0f};
+            mObjects.push_back(riser);
+        }
+    }
+
+    mCameraTarget = {0.0f, 1.95f, -1.6f};
+    mCameraDistance = 10.8f;
+    mCameraYawDeg = 0.0f;
+    mCameraPitchDeg = 14.0f;
+    mElapsedTime = 0.0f;
+    UpdateTransforms(false);
+    for (auto& o : mObjects) o.prevModel = o.model;
+    MNR_LOG_INFO("Loaded scene preset: %s (%zu objects, %u high-detail CC0 PBR materials)",
+                 mSceneName.c_str(), mObjects.size(), matCount);
+}
+
 bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
     std::vector<uint8_t> raw;
     if (!FileSystem::ReadBinary(gltfPath, raw) || raw.empty()) {
@@ -962,7 +1450,10 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
     mPreset = ScenePreset::CustomGltf;
     mSceneName = gltfPath;
     mLightingProfile = 0.0f;
-    CreateDefaultTextures(ctx);
+    // Keep slot 0 white texture so custom glTF keeps up to (kMaxTextures - 1) custom texture slots
+    std::vector<uint8_t> white(4 * 4 * 4, 255);
+    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, white.data(), 4, 4, true, "Tex_White"));
+    CreateDummyPbrArraySet(ctx);
 
     std::vector<uint32_t> imgToTexIndex(data->images_count, 0);
     std::string baseDir = gltfPath;
@@ -1196,6 +1687,12 @@ void Scene::Destroy(VulkanContext& ctx) {
         rhi::DestroyImage(ctx, t);
     }
     mTextures.clear();
+    DestroyPbrArraySet(ctx, mDummyPbrSet);
+    for (auto& s : mPbrModeSets) {
+        DestroyPbrArraySet(ctx, s);
+    }
+    mPbrLabMaterials.clear();
+    mActiveTexMode = TextureCompressionMode::Uncompressed;
     mObjects.clear();
     mGiPrimitives.clear();
     mLightmapAtlasRes = 0;

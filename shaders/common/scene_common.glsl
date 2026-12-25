@@ -16,6 +16,7 @@ struct FrameUniforms {
     vec4 shadowTexelSize;    // xy = 1 / shadowExtent, z = normalBias, w = ambientScale (0 when DirectOnly or NeuralGI active)
     vec4 sunColorAndHour;    // xyz = physical direct sun linear HDR radiance, w = effective TOD hour
     vec4 skyColorAndFactor;  // xyz = physical sky zenith linear HDR radiance, w = todEnabled (1/0)
+    vec4 texCompareParams;   // x = texSplitActive (1/0), y = splitPos, z = texErrorHeatmap (1/0), w = normalMapStrength
 };
 
 // ACES Filmic Tonemapping (Narkowicz approximation, matches UE look)

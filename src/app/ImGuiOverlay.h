@@ -22,6 +22,31 @@ struct VirtualJoystickVisual {
     float radiusPx = 85.0f;
 };
 
+struct TexLabMaterialStat {
+    std::string displayName;
+    std::string category;
+    float albedoPsnrDb = 0.0f;
+    float normalAngErrDeg = 0.0f;
+    float ormPsnrDb = 0.0f;
+    float bppWithMips = 0.0f;
+    float sizeKb = 0.0f;
+};
+
+struct TexLabTelemetry {
+    bool active = false;
+    uint32_t materialCount = 0;
+    uint32_t resolution = 0;
+    float diskMb = 0.0f;
+    float vramMb = 0.0f;
+    float avgBppWithMips = 0.0f;
+    float loadTimeMs = 0.0f;
+    float avgAlbedoPsnrDb = 0.0f;
+    float avgNormalAngErrDeg = 0.0f;
+    float avgOrmPsnrDb = 0.0f;
+    bool nativeHardwareCompressed = false;
+    std::vector<TexLabMaterialStat> materials;
+};
+
 struct UiTelemetry {
     float fps = 0.0f;
     float cpuFrameMs = 0.0f;
@@ -38,6 +63,7 @@ struct UiTelemetry {
     uint32_t giLightmapRes = 0;
     bool giUsingInt8Lightmap = false;
     float giLightmapVramKb = 0.0f;
+    TexLabTelemetry texLab;
     std::vector<RuntimeProbeEntry> runtimeProbes;
 };
 

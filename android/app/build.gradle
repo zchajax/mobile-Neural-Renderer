@@ -83,6 +83,10 @@ afterEvaluate {
                 }
             }
             from("${rootDir}/../assets") {
+                // Exclude desktop-only software-decoded ASTC preview PNGs from Android APK (mobile uses native .mnastc blocks!)
+                exclude "**/astc4x4_decoded/**"
+                exclude "**/astc6x6_decoded/**"
+                exclude "**/astc8x8_decoded/**"
                 into "assets"
             }
             into outDir

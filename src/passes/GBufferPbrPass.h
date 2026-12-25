@@ -14,6 +14,7 @@ public:
     void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
     void OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
     void Execute(FrameContext& fc) override;
+    void ExecuteWithMode(FrameContext& fc, bool forceReference);
     void Destroy(VulkanContext& ctx) override;
 
     void UpdateSceneTextures(VulkanContext& ctx, const Scene& scene, VkSampler repeatSampler);
@@ -34,13 +35,15 @@ private:
         glm::vec4 shadowTexelSize;
         glm::vec4 sunColorAndHour;
         glm::vec4 skyColorAndFactor;
+        glm::vec4 texCompareParams; // x=texSplitActive, y=splitPos, z=texErrorHeatmap, w=normalMapStrength
     };
 
     struct ObjectGpuData {
         glm::mat4 model;
         glm::mat4 prevModel;
         glm::vec4 baseColor;
-        glm::vec4 pbrParams; // roughness, metallic, emissive, textureIndex
+        glm::vec4 pbrParams;   // roughness, metallic, emissive, textureIndex
+        glm::vec4 extraParams; // pbrArrayIndex (-1 legacy), normalStrength, 0, 0
     };
 
     void CreateRenderPass(VulkanContext& ctx, const RenderTargets& targets);

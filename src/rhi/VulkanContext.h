@@ -32,6 +32,7 @@ struct HardwareCapabilities {
     bool supportsAndroidHardwareBuffer = false;
     bool supportsExternalMemoryForeign = false;
     bool supportsExternalMemoryHost = false;
+    bool supportsAstcLdr = false;
     bool supportsTimestampQueries = false;
 
     uint32_t subgroupSize = 32;

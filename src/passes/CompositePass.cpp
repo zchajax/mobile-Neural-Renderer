@@ -1,6 +1,7 @@
 #include "passes/CompositePass.h"
 #include "rhi/VulkanPipeline.h"
 #include "scene/Camera.h"
+#include "scene/Scene.h"
 
 namespace mnr {
 
@@ -197,6 +198,10 @@ void CompositePass::Execute(FrameContext& fc) {
         rhi::TransitionImage(fc.cmd, targets.bloomPing, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
+    if (targets.indirectGi.IsValid() && targets.indirectGi.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        rhi::TransitionImage(fc.cmd, targets.indirectGi, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
 
     VkRenderPassBeginInfo rpbi{};
     rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -228,11 +233,19 @@ void CompositePass::Execute(FrameContext& fc) {
         static_cast<float>(targets.displayExtent.width),
         static_cast<float>(targets.displayExtent.height)
     };
+    const bool texCompareActive =
+        fc.scene && fc.scene->HasPbrLabMaterials() &&
+        fc.scene->GetActiveTexCompressionMode() != TextureCompressionMode::Uncompressed &&
+        ((fc.settings->debugView == DebugViewMode::SplitCompare) ||
+         (fc.settings->debugView == DebugViewMode::ErrorHeatmap) ||
+         fc.settings->enableLoupe);
+    const bool giSplitActive = !texCompareActive && fc.settings->giShowBaselineSplit &&
+                               fc.settings->giMode == GiMode::NeuralGi;
     pc.loupeParams = {
         fc.settings->loupeCenterUv.x,
         fc.settings->loupeCenterUv.y,
         fc.settings->enableLoupe ? fc.settings->loupeZoom : 0.0f,
-        (fc.settings->giShowBaselineSplit && fc.settings->giMode == GiMode::NeuralGi) ? 1.0f : 0.0f
+        texCompareActive ? 2.0f : (giSplitActive ? 1.0f : 0.0f)
     };
     pc.postParams = {
         fc.settings->enableBloom ? fc.settings->bloomIntensity : 0.0f,

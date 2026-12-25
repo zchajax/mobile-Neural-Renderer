@@ -106,7 +106,7 @@ void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets
     CreateRenderPass(ctx, targets);
     CreateFramebuffer(ctx, targets);
 
-    VkDescriptorSetLayoutBinding bindings[4]{};
+    VkDescriptorSetLayoutBinding bindings[10]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     bindings[0].descriptorCount = 1;
@@ -127,15 +127,23 @@ void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets
     bindings[3].descriptorCount = 1;
     bindings[3].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
+    // Multi-channel PBR texture arrays (bindings 4..6 = Active mode, 7..9 = Reference Ground Truth)
+    for (uint32_t b = 4; b <= 9; ++b) {
+        bindings[b].binding = b;
+        bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[b].descriptorCount = 1;
+        bindings[b].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+
     VkDescriptorSetLayoutCreateInfo dsl{};
     dsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dsl.bindingCount = 4;
+    dsl.bindingCount = 10;
     dsl.pBindings = bindings;
     MNR_VK_CHECK(vkCreateDescriptorSetLayout(ctx.GetDevice(), &dsl, nullptr, &mDescLayout));
 
     VkDescriptorPoolSize sizes[3] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxFramesInFlight},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFramesInFlight * (Scene::kMaxTextures + 1)},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFramesInFlight * (Scene::kMaxTextures + 7)},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxFramesInFlight}
     };
     VkDescriptorPoolCreateInfo dpci{};
@@ -183,9 +191,9 @@ void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets
     }
 
     VkPushConstantRange pcr{};
-    pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pcr.offset = 0;
-    pcr.size = sizeof(uint32_t);
+    pcr.size = sizeof(uint32_t) * 2; // { objectIndex, forceRef }
     mPipelineLayout = rhi::CreatePipelineLayout(ctx, {mDescLayout}, {pcr});
 
     rhi::GraphicsPipelineDesc pd{};
@@ -234,15 +242,38 @@ void GBufferPbrPass::UpdateSceneTextures(VulkanContext& ctx, const Scene& scene,
         imgInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
 
+    const auto& activePbr = scene.GetActivePbrArraySet();
+    const auto& refPbr = scene.GetReferencePbrArraySet();
+    VkDescriptorImageInfo pbrInfos[6]{};
+    pbrInfos[0] = {repeatSampler, activePbr.albedoArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    pbrInfos[1] = {repeatSampler, activePbr.normalArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    pbrInfos[2] = {repeatSampler, activePbr.ormArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    pbrInfos[3] = {repeatSampler, refPbr.albedoArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    pbrInfos[4] = {repeatSampler, refPbr.normalArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    pbrInfos[5] = {repeatSampler, refPbr.ormArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        VkWriteDescriptorSet w{};
-        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w.dstSet = mDescSets[f];
-        w.dstBinding = 1;
-        w.descriptorCount = Scene::kMaxTextures;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w.pImageInfo = imgInfos;
-        vkUpdateDescriptorSets(ctx.GetDevice(), 1, &w, 0, nullptr);
+        VkWriteDescriptorSet writes[7]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = mDescSets[f];
+        writes[0].dstBinding = 1;
+        writes[0].descriptorCount = Scene::kMaxTextures;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[0].pImageInfo = imgInfos;
+
+        uint32_t writeCount = 1;
+        if (activePbr.valid && refPbr.valid) {
+            for (uint32_t k = 0; k < 6; ++k) {
+                writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[writeCount].dstSet = mDescSets[f];
+                writes[writeCount].dstBinding = 4 + k;
+                writes[writeCount].descriptorCount = 1;
+                writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[writeCount].pImageInfo = &pbrInfos[k];
+                ++writeCount;
+            }
+        }
+        vkUpdateDescriptorSets(ctx.GetDevice(), writeCount, writes, 0, nullptr);
     }
 }
 
@@ -252,6 +283,10 @@ void GBufferPbrPass::OnResize(VulkanContext& ctx, const RenderTargets& targets, 
 }
 
 void GBufferPbrPass::Execute(FrameContext& fc) {
+    ExecuteWithMode(fc, false);
+}
+
+void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
     auto& targets = *fc.targets;
     const uint32_t fi = fc.frameIndex % kMaxFramesInFlight;
 
@@ -300,6 +335,16 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
     ubo.sunColorAndHour = glm::vec4(targets.sunRadiance, targets.effectiveTodHour);
     ubo.skyColorAndFactor = glm::vec4(targets.skyRadiance,
                                       (fc.settings && fc.settings->enableTod) ? 1.0f : 0.0f);
+    const bool inTexLab = fc.scene && fc.scene->HasPbrLabMaterials();
+    const bool texSplitActive = inTexLab && fc.settings && fc.settings->texSplitCompare &&
+                                (fc.settings->debugView == DebugViewMode::SplitCompare);
+    const bool texErrActive = inTexLab && fc.settings &&
+                              (fc.settings->debugView == DebugViewMode::CompressionError);
+    ubo.texCompareParams = glm::vec4(
+        texSplitActive ? 1.0f : 0.0f,
+        fc.settings ? fc.settings->splitPosition : 0.5f,
+        texErrActive ? 1.0f : 0.0f,
+        fc.settings ? fc.settings->normalMapStrength : 1.0f);
     rhi::UpdateBuffer(*fc.ctx, mFrameUbos[fi], &ubo, sizeof(ubo));
 
     // Upload per-object transform & material SSBO
@@ -312,6 +357,8 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
         dstObjs[i].baseColor = objs[i].material.baseColor;
         dstObjs[i].pbrParams = {objs[i].material.roughness, objs[i].material.metallic,
                                 objs[i].material.emissive, static_cast<float>(objs[i].material.textureIndex)};
+        dstObjs[i].extraParams = {static_cast<float>(objs[i].material.pbrArrayIndex),
+                                  objs[i].material.normalStrength, 0.0f, 0.0f};
     }
     vmaFlushAllocation(fc.ctx->GetAllocator(), mObjectSsbos[fi].allocation, 0, sizeof(ObjectGpuData) * objCount);
 
@@ -349,7 +396,10 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
         if (obj.meshIndex >= meshes.size()) continue;
         const auto& mesh = meshes[obj.meshIndex];
 
-        vkCmdPushConstants(fc.cmd, mPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(uint32_t), &i);
+        const uint32_t pushVals[2] = {i, forceReference ? 1u : 0u};
+        vkCmdPushConstants(fc.cmd, mPipelineLayout,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(pushVals), pushVals);
 
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(fc.cmd, 0, 1, &mesh.vertexBuffer.handle, &offset);

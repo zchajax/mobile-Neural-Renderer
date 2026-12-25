@@ -38,6 +38,7 @@ private:
         glm::vec4 shadowTexelSize;
         glm::vec4 sunColorAndHour;
         glm::vec4 skyColorAndFactor;
+        glm::vec4 texCompareParams;
     };
 
     struct ObjectGpuData {

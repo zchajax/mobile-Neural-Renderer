@@ -67,6 +67,24 @@ GpuImage CreateCubemap(VulkanContext& ctx, uint32_t size, uint32_t mipLevels, Vk
 GpuImage CreateTexture2DFromRGBA8(VulkanContext& ctx, const uint8_t* pixels, uint32_t width, uint32_t height,
                                   bool srgb = true, const char* debugName = nullptr);
 
+struct AstcMipLevelData {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    const uint8_t* bytes = nullptr;
+    size_t byteSize = 0;
+};
+
+// Create a mipmapped 2D Texture Array from N layers of RGBA8 pixels (used for multi-channel PBR arrays & NTC cache)
+GpuImage CreateTexture2DArrayFromRGBA8(VulkanContext& ctx, const std::vector<const uint8_t*>& layerPixels,
+                                       uint32_t width, uint32_t height, bool srgb = true,
+                                       const char* debugName = nullptr);
+
+// Create a native hardware-compressed ASTC 4x4 or 6x6 mipmapped 2D Texture Array (mobile Mali/Adreno/Apple)
+GpuImage CreateTexture2DArrayFromAstc(VulkanContext& ctx,
+                                      const std::vector<std::vector<AstcMipLevelData>>& layerMips,
+                                      uint32_t width, uint32_t height, uint32_t blockW, uint32_t blockH,
+                                      bool srgb = true, const char* debugName = nullptr);
+
 // Upload interleaved float32 RGBA data (size = width * height * 4) as compact FP16 (RGBA16F) into an existing 2D image
 void UploadImage2DRGBA16F(VulkanContext& ctx, GpuImage& dst, const float* rgbaFloats);
 

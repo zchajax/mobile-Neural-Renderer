@@ -52,3 +52,12 @@ venv/
 *.pth
 *.onnx
 !assets/weights/default_*.onnx
+
+# External CC0 PBR lab raw/encoded binaries (reproducible via python/fetch_ntc_assets.py)
+assets/ntc_lab/source/
+assets/ntc_lab/astc4x4/
+assets/ntc_lab/astc6x6/
+assets/ntc_lab/astc8x8/
+assets/ntc_lab/astc4x4_decoded/
+assets/ntc_lab/astc6x6_decoded/
+assets/ntc_lab/astc8x8_decoded/

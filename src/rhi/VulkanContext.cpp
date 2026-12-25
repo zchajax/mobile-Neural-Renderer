@@ -81,6 +81,7 @@ std::string HardwareCapabilities::ToJson() const {
         << "  \"supportsAndroidHardwareBuffer\": " << (supportsAndroidHardwareBuffer ? "true" : "false") << ",\n"
         << "  \"supportsExternalMemoryForeign\": " << (supportsExternalMemoryForeign ? "true" : "false") << ",\n"
         << "  \"supportsExternalMemoryHost\": " << (supportsExternalMemoryHost ? "true" : "false") << ",\n"
+        << "  \"supportsAstcLdr\": " << (supportsAstcLdr ? "true" : "false") << ",\n"
         << "  \"subgroupSize\": " << subgroupSize << ",\n"
         << "  \"maxComputeSharedMemorySize\": " << maxComputeSharedMemorySize << ",\n"
         << "  \"maxComputeWorkGroupInvocations\": " << maxComputeWorkGroupInvocations << ",\n"
@@ -101,8 +102,9 @@ void HardwareCapabilities::LogSummary() const {
     MNR_LOG_INFO("Advanced ML Exts  : CoopMatrix=%d CoopVector=%d ARM_Tensors=%d ARM_DataGraph=%d",
                  supportsCooperativeMatrix, supportsCooperativeVector,
                  supportsArmTensors, supportsArmDataGraph);
-    MNR_LOG_INFO("Zero-Copy Interop : AHB=%d ForeignQueue=%d HostExtMem=%d",
-                 supportsAndroidHardwareBuffer, supportsExternalMemoryForeign, supportsExternalMemoryHost);
+    MNR_LOG_INFO("Zero-Copy Interop : AHB=%d ForeignQueue=%d HostExtMem=%d | ASTC_LDR=%d",
+                 supportsAndroidHardwareBuffer, supportsExternalMemoryForeign, supportsExternalMemoryHost,
+                 supportsAstcLdr);
     MNR_LOG_INFO("================================================================");
 }
 
@@ -383,6 +385,7 @@ bool VulkanContext::PickPhysicalDevice() {
     mCaps.supportsInt8 = hasF16Int8Ext && (f16Features.shaderInt8 == VK_TRUE);
     mCaps.supportsStorage16Bit = has16BitStorageExt && (s16Features.storageBuffer16BitAccess == VK_TRUE);
     mCaps.supportsStorage8Bit = has8BitStorageExt && (s8Features.storageBuffer8BitAccess == VK_TRUE);
+    mCaps.supportsAstcLdr = (feats2.features.textureCompressionASTC_LDR == VK_TRUE);
 
     return true;
 }
@@ -426,6 +429,12 @@ bool VulkanContext::CreateDevice() {
     vkGetPhysicalDeviceFeatures(mPhysicalDevice, &supportedFeatures);
     if (supportedFeatures.samplerAnisotropy) {
         enabledFeatures2.features.samplerAnisotropy = VK_TRUE;
+    }
+    if (supportedFeatures.textureCompressionASTC_LDR) {
+        enabledFeatures2.features.textureCompressionASTC_LDR = VK_TRUE;
+        mCaps.supportsAstcLdr = true;
+    } else {
+        mCaps.supportsAstcLdr = false;
     }
 
     void** nextPtr = &enabledFeatures2.pNext;

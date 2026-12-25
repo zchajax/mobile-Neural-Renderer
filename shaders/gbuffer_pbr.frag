@@ -9,25 +9,39 @@ layout(location = 4) in vec4 inCurrClipUnjittered;
 layout(location = 5) in vec4 inPrevClipUnjittered;
 layout(location = 6) flat in uint inObjectIndex;
 layout(location = 7) in vec2 inUv2;
+layout(location = 8) in vec4 inWorldTangent;
 
 struct ObjectData {
     mat4 model;
     mat4 prevModel;
     vec4 baseColor;
-    vec4 pbrParams; // x=roughness, y=metallic, z=emissive, w=textureIndex
+    vec4 pbrParams;   // x=roughness, y=metallic, z=emissive, w=textureIndex
+    vec4 extraParams; // x=pbrArrayIndex (-1 legacy), y=normalStrength, z=0, w=0
 };
 
 layout(set = 0, binding = 0) uniform FrameUBO {
     FrameUniforms uFrame;
 };
 
-layout(set = 0, binding = 1) uniform sampler2D uTextures[15];
+// Strictly 9 + 1 shadow + 3 active PBR arrays + 3 ref PBR arrays = 16 fragment samplers (Vulkan 1.1 floor!)
+layout(set = 0, binding = 1) uniform sampler2D uTextures[9];
 
 layout(std430, set = 0, binding = 2) readonly buffer ObjectSSBO {
     ObjectData uObjects[];
 };
 
 layout(set = 0, binding = 3) uniform sampler2DShadow uShadowMap;
+layout(set = 0, binding = 4) uniform sampler2DArray uPbrAlbedoArray;
+layout(set = 0, binding = 5) uniform sampler2DArray uPbrNormalArray;
+layout(set = 0, binding = 6) uniform sampler2DArray uPbrOrmArray;
+layout(set = 0, binding = 7) uniform sampler2DArray uRefAlbedoArray;
+layout(set = 0, binding = 8) uniform sampler2DArray uRefNormalArray;
+layout(set = 0, binding = 9) uniform sampler2DArray uRefOrmArray;
+
+layout(push_constant) uniform DrawPush {
+    uint objectIndex;
+    uint forceRef;
+} uDraw;
 
 // MRT outputs matching UE-style research G-Buffer
 layout(location = 0) out vec4 outSceneColor;      // Linear HDR lit color
@@ -87,12 +101,6 @@ vec4 SampleTexByIndex(int idx, vec2 uv, float mipBias) {
     if (idx == 6) return texture(uTextures[6], uv, mipBias);
     if (idx == 7) return texture(uTextures[7], uv, mipBias);
     if (idx == 8) return texture(uTextures[8], uv, mipBias);
-    if (idx == 9) return texture(uTextures[9], uv, mipBias);
-    if (idx == 10) return texture(uTextures[10], uv, mipBias);
-    if (idx == 11) return texture(uTextures[11], uv, mipBias);
-    if (idx == 12) return texture(uTextures[12], uv, mipBias);
-    if (idx == 13) return texture(uTextures[13], uv, mipBias);
-    if (idx == 14) return texture(uTextures[14], uv, mipBias);
     return texture(uTextures[0], uv, mipBias);
 }
 
@@ -125,14 +133,69 @@ float SampleShadowPCF(vec3 worldPos, vec3 N, vec3 L) {
 void main() {
     ObjectData obj = uObjects[inObjectIndex];
     int texIdx = int(obj.pbrParams.w + 0.5);
+    int pbrArrayIdx = int(floor(obj.extraParams.x + 0.5));
     float mipBias = uFrame.mipAndSceneParams.x;
-    vec3 texCol = SampleTexByIndex(texIdx, inUv, mipBias).rgb;
-    vec3 albedo = obj.baseColor.rgb * inVertColor.rgb * texCol;
+
+    vec3 N = (dot(inWorldNormal, inWorldNormal) > 1e-8) ? normalize(inWorldNormal) : vec3(0.0, 1.0, 0.0);
+    vec3 albedo = obj.baseColor.rgb * inVertColor.rgb;
     float roughness = clamp(obj.pbrParams.x, 0.05, 1.0);
     float metallic = clamp(obj.pbrParams.y, 0.0, 1.0);
     float emissive = obj.pbrParams.z;
+    float matAo = 1.0;
 
-    vec3 N = (dot(inWorldNormal, inWorldNormal) > 1e-8) ? normalize(inWorldNormal) : vec3(0.0, 1.0, 0.0);
+    bool texErrorView = uFrame.texCompareParams.z > 0.5;
+    vec3 compressionErrHeat = vec3(0.0);
+
+    if (pbrArrayIdx >= 0) {
+        vec3 uvw = vec3(inUv, float(pbrArrayIdx));
+        bool useRef = (uDraw.forceRef != 0u);
+
+        vec3 activeAlb = texture(uPbrAlbedoArray, uvw, mipBias).rgb;
+        vec3 activeNor = texture(uPbrNormalArray, uvw, mipBias).xyz * 2.0 - 1.0;
+        vec3 activeOrm = texture(uPbrOrmArray, uvw, mipBias).rgb;
+
+        vec3 sampleAlb = activeAlb;
+        vec3 sampleNor = activeNor;
+        vec3 sampleOrm = activeOrm;
+
+        if (useRef || texErrorView) {
+            vec3 refAlb = texture(uRefAlbedoArray, uvw, mipBias).rgb;
+            vec3 refNor = texture(uRefNormalArray, uvw, mipBias).xyz * 2.0 - 1.0;
+            vec3 refOrm = texture(uRefOrmArray, uvw, mipBias).rgb;
+            if (useRef) {
+                sampleAlb = refAlb;
+                sampleNor = refNor;
+                sampleOrm = refOrm;
+            }
+            if (texErrorView) {
+                vec3 dAlb = abs(LinearToSrgb(max(activeAlb, vec3(0.0))) - LinearToSrgb(max(refAlb, vec3(0.0))));
+                vec3 na = normalize(vec3(activeNor.xy, max(activeNor.z, 0.05)));
+                vec3 nr = normalize(vec3(refNor.xy, max(refNor.z, 0.05)));
+                float norErr = length(na - nr) * 0.5;
+                float ormErr = length(activeOrm - refOrm);
+                float combined = length(dAlb) + norErr * 0.85 + ormErr * 0.65;
+                compressionErrHeat = HeatColor(combined * 10.0);
+            }
+        }
+
+        albedo *= sampleAlb;
+        matAo = clamp(sampleOrm.r, 0.05, 1.0);
+        roughness = clamp(sampleOrm.g, 0.04, 1.0);
+        metallic = clamp(sampleOrm.b, 0.0, 1.0);
+
+        // Gram-Schmidt orthonormal tangent frame (OpenGL +Y tangent normal map)
+        vec3 T = inWorldTangent.xyz - N * dot(N, inWorldTangent.xyz);
+        if (dot(T, T) > 1e-6) {
+            T = normalize(T);
+            vec3 B = cross(N, T) * inWorldTangent.w;
+            float nStr = max(0.0, obj.extraParams.y * uFrame.texCompareParams.w);
+            vec3 tsN = normalize(vec3(sampleNor.xy * nStr, max(sampleNor.z, 0.05)));
+            N = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
+        }
+    } else {
+        vec3 texCol = SampleTexByIndex(texIdx, inUv, mipBias).rgb;
+        albedo *= texCol;
+    }
     vec3 toCam = uFrame.cameraPosTime.xyz - inWorldPos;
     vec3 V = (dot(toCam, toCam) > 1e-8) ? normalize(toCam) : N;
     float t = uFrame.cameraPosTime.w;
@@ -188,6 +251,29 @@ void main() {
         vec3 skyCol = uFrame.skyColorAndFactor.rgb * 1.35 * mix(0.42, 1.0, atriumMask);
         vec3 groundCol = (vec3(0.06, 0.045, 0.035) + sunRad * 0.042);
         ambient = mix(groundCol, skyCol, N.y * 0.5 + 0.5) * albedo * (1.0 - metallic * 0.7);
+    } else if (lightingProfile == 3) {
+        // Static Calibrated 3-Point Look-Dev Studio Lighting (Texture Compression Lab — ZERO time-varying lights!)
+        vec3 sunDir = normalize(uFrame.sunDirIntensity.xyz);
+        vec3 sunRad = uFrame.sunColorAndHour.rgb * uFrame.sunDirIntensity.w;
+        if (dot(sunRad, sunRad) > 1e-5) {
+            float shadow = SampleShadowPCF(inWorldPos, N, sunDir);
+            Lo = EvalPbrLight(N, V, sunDir, sunRad, albedo, roughness, metallic) * shadow;
+        }
+        // Static warm key-fill (front-right) + static cool rim-fill (front-left)
+        vec3 toL1 = vec3(5.2, 4.0, 4.2) - inWorldPos;
+        float dist1 = length(toL1);
+        Lo += EvalPbrLight(N, V, toL1 / max(dist1, 1e-3), vec3(1.15, 0.98, 0.82) * (16.0 / (dist1 * dist1 + 2.5)), albedo, roughness, metallic);
+
+        vec3 toL2 = vec3(-5.2, 3.6, 4.0) - inWorldPos;
+        float dist2 = length(toL2);
+        Lo += EvalPbrLight(N, V, toL2 / max(dist2, 1e-3), vec3(0.72, 0.88, 1.15) * (14.0 / (dist2 * dist2 + 2.5)), albedo, roughness, metallic);
+
+        vec3 skyCol = uFrame.skyColorAndFactor.rgb;
+        vec3 groundCol = vec3(0.06, 0.06, 0.065) + sunRad * 0.035;
+        vec3 diffuseEnv = mix(groundCol, skyCol, N.y * 0.5 + 0.5);
+        vec3 F0 = mix(vec3(0.04), albedo, metallic);
+        vec3 F = FresnelSchlick(max(dot(N, V), 0.0), F0);
+        ambient = (1.0 - F) * (1.0 - metallic) * diffuseEnv * albedo;
     } else {
         // Default Studio / NSS / Material Gallery PBR lighting + directional shadow map (TOD-aware!)
         vec3 sunDir = normalize(uFrame.sunDirIntensity.xyz);
@@ -217,8 +303,11 @@ void main() {
     }
 
     // Decouple direct vs indirect ambient so NeuralGiPass can inject true multi-bounce GI cleanly
-    ambient *= uFrame.shadowTexelSize.w;
+    ambient *= uFrame.shadowTexelSize.w * matAo;
     vec3 color = ambient + Lo + albedo * emissive;
+    if (texErrorView) {
+        color = (pbrArrayIdx >= 0) ? compressionErrHeat : vec3(0.04, 0.05, 0.08);
+    }
 
     // Exact unjittered screen-space motion vector (prevUV - currUV) with behind-camera w<=0 protection
     vec2 motion = vec2(2.0, 2.0); // Out-of-bounds sentinel rejects invalid history when vertex crosses near plane

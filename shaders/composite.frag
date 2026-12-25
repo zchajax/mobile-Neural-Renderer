@@ -69,9 +69,10 @@ vec3 ApplyPostAndSrgb(vec3 hdr, vec2 uv, bool applyBloomAndVignette) {
 
 vec3 EvalView(vec2 uv, int mode, float splitPos, bool resolvedActive) {
     vec2 lowUv = clamp(uv - uPC.jitterAndScreen.xy, vec2(0.0), vec2(1.0));
-    bool giSplit = uPC.loupeParams.w > 0.5;
+    bool giSplit = (uPC.loupeParams.w > 0.5) && (uPC.loupeParams.w < 1.5);
+    bool texCompare = (uPC.loupeParams.w > 1.5);
     vec3 resolvedHdr = resolvedActive ? texture(uResolvedColor, uv).rgb : texture(uBaselineColor, lowUv).rgb;
-    vec3 baselineHdr = texture(uBaselineColor, lowUv).rgb;
+    vec3 baselineHdr = texCompare ? texture(uIndirectGi, lowUv).rgb : texture(uBaselineColor, lowUv).rgb;
     if (giSplit && (mode == 8 || uv.x < splitPos)) {
         // Exact per-texel albedo-invariant direct-light ratio (evaluated on co-located 0.5x G-Buffer texels
         // before bilinear blending): preserves full-res 1.0x NSS sharpness on brick/banner detail while
@@ -137,6 +138,9 @@ vec3 EvalView(vec2 uv, int mode, float splitPos, bool resolvedActive) {
     } else if (mode == 11) {
         // Isolated Mobile Split-Sum Specular IBL + Specular Occlusion (written into uBaselineColor by IblPass)
         return ApplyPostAndSrgb(texture(uBaselineColor, lowUv).rgb, uv, false);
+    } else if (mode == 12) {
+        // Amplified multi-channel compression error heatmap (already sRGB HeatColor from GBufferPbrPass)
+        return clamp(texture(uBaselineColor, lowUv).rgb, vec3(0.0), vec3(1.0));
     }
     return ApplyPostAndSrgb(resolvedHdr, uv, true);
 }
@@ -152,11 +156,15 @@ void main() {
     if (zoom > 1.01) {
         vec2 screenSz = max(uPC.jitterAndScreen.zw, vec2(1.0));
         vec2 centerUv = clamp(uPC.loupeParams.xy, vec2(0.05), vec2(0.95));
+        bool texCompare = (uPC.loupeParams.w > 1.5);
+        bool giSplit = (uPC.loupeParams.w > 0.5) && (uPC.loupeParams.w < 1.5);
 
-        vec2 boxMin = vec2(0.68, 0.61);
+        // Twin Same-Pixel Loupe: BOTH left pane (Reference) and right pane (Active) zoom the EXACT SAME patch!
+        vec2 boxMin = vec2(0.64, 0.58);
         vec2 boxMax = vec2(0.985, 0.975);
         vec2 boxSize = boxMax - boxMin;
-        vec2 halfSourceUv = (boxSize * 0.5) / zoom;
+        vec2 paneBoxSize = vec2(boxSize.x * 0.5, boxSize.y);
+        vec2 halfSourceUv = (paneBoxSize * 0.5) / zoom;
 
         vec2 dTarget = abs(inUv - centerUv);
         vec2 borderUv = 1.5 / screenSz;
@@ -168,12 +176,40 @@ void main() {
 
         if (inUv.x >= boxMin.x && inUv.x <= boxMax.x && inUv.y >= boxMin.y && inUv.y <= boxMax.y) {
             vec2 local = (inUv - boxMin) / boxSize;
-            vec2 srcUv = clamp(centerUv + (local - 0.5) * (boxSize / zoom), vec2(0.0), vec2(1.0));
+            bool isRightPane = (local.x >= 0.5);
+            vec2 paneLocal = vec2(isRightPane ? (local.x - 0.5) * 2.0 : local.x * 2.0, local.y);
+            vec2 srcUv = clamp(centerUv + (paneLocal - 0.5) * (paneBoxSize / zoom), vec2(0.0), vec2(1.0));
             vec2 srcLowUv = clamp(srcUv - uPC.jitterAndScreen.xy, vec2(0.0), vec2(1.0));
 
-            vec3 baseHdr = texture(uBaselineColor, srcLowUv).rgb;
-            vec3 resHdr = resolvedActive ? texture(uResolvedColor, srcUv).rgb : baseHdr;
-            finalSrgb = ApplyPostAndSrgb((local.x < 0.5) ? baseHdr : resHdr, srcUv, true);
+            // Snap to exact source texels inside the loupe so individual pixels & ASTC 6x6/8x8 blocks stay razor-sharp!
+            vec2 lowTexSz = vec2(textureSize(uBaselineColor, 0));
+            vec2 snapLowUv = (floor(srcLowUv * lowTexSz) + 0.5) / lowTexSz;
+            vec2 resTexSz = vec2(textureSize(uResolvedColor, 0));
+            vec2 snapResUv = (floor(srcUv * resTexSz) + 0.5) / resTexSz;
+
+            vec3 leftHdr;
+            vec3 rightHdr;
+            if (texCompare) {
+                leftHdr = texture(uIndirectGi, snapLowUv).rgb;
+                rightHdr = resolvedActive ? texture(uResolvedColor, snapResUv).rgb : texture(uBaselineColor, snapLowUv).rgb;
+            } else if (giSplit) {
+                ivec2 t = clamp(ivec2(floor(srcLowUv * lowTexSz)), ivec2(0), ivec2(lowTexSz) - ivec2(1));
+                vec3 sc = max(texelFetch(uBaselineColor, t, 0).rgb, vec3(0.0));
+                vec4 albMet = texelFetch(uAlbedo, t, 0);
+                float ao = clamp(texelFetch(uAoBuffer, t, 0).r, 0.04, 1.0);
+                vec3 giW = max(texelFetch(uIndirectGi, t, 0).rgb, vec3(0.0));
+                vec3 mbAo = MultiBounceAO(ao, albMet.rgb);
+                vec3 giAdd = (giW / ao) * mbAo * albMet.rgb * (1.0 - albMet.a);
+                vec3 dirT = max(sc - giAdd, vec3(0.0));
+                vec3 fracT = clamp(dirT / max(sc, vec3(1e-4)), vec3(0.0), vec3(1.0));
+                rightHdr = resolvedActive ? texture(uResolvedColor, snapResUv).rgb : sc;
+                leftHdr = rightHdr * fracT;
+            } else {
+                leftHdr = texture(uBaselineColor, snapLowUv).rgb;
+                rightHdr = resolvedActive ? texture(uResolvedColor, snapResUv).rgb : leftHdr;
+            }
+
+            finalSrgb = ApplyPostAndSrgb(isRightPane ? rightHdr : leftHdr, srcUv, true);
 
             if (abs(local.x - 0.5) * boxSize.x * screenSz.x < 1.25) {
                 finalSrgb = vec3(0.2, 0.95, 1.0);

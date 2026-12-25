@@ -187,10 +187,10 @@ if(MNR_PLATFORM_DESKTOP)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets")
         add_custom_command(TARGET MobileNeuralRenderer POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MobileNeuralRenderer>/assets"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
+            COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
                 "${CMAKE_CURRENT_SOURCE_DIR}/assets"
                 "$<TARGET_FILE_DIR:MobileNeuralRenderer>/assets"
-            COMMENT "Copying neural model assets to output directory"
+            COMMENT "Syncing assets to output directory"
         )
     endif()
     if(MNR_HAS_ONNXRUNTIME AND EXISTS "${MNR_ORT_DIR}/bin")
