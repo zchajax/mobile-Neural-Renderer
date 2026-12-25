@@ -122,7 +122,12 @@ private:
 
     RenderSettings mSettings;
     float mAppliedRenderScale = 0.5f;
+    int mAppliedGiGridScaleMode = 0;
+    bool mAppliedGiInt8Lightmap = false;
     NeuralMode mLastNeuralMode = NeuralMode::TemporalUpscale;
+    GiMode mLastGiMode = GiMode::NeuralGi;
+    bool mLastGtaoEnabled = true;
+    bool mLastShadowsEnabled = true;
     bool mLastTaaEnabled = false;
     bool mLastViewUsedJitter = true;
     bool mIndirectGiHasData = false;

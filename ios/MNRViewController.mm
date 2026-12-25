@@ -44,6 +44,7 @@
     void *_renderer;
     CADisplayLink *_displayLink;
     BOOL _isBackgrounded;
+    int _appliedTargetFps;
 }
 @end
 
@@ -113,9 +114,27 @@
     }
 }
 
+- (void)syncDisplayLinkFps {
+    if (!_renderer || !_displayLink) return;
+    int targetFps = mnr_ios_get_target_fps(_renderer);
+    if (targetFps == _appliedTargetFps) return;
+    _appliedTargetFps = targetFps;
+    if (@available(iOS 15.0, *)) {
+        if (targetFps > 0) {
+            float fps = (float)targetFps;
+            _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(fps, fps, fps);
+        } else {
+            _displayLink.preferredFrameRateRange = CAFrameRateRangeDefault;
+        }
+    } else {
+        _displayLink.preferredFramesPerSecond = (targetFps > 0) ? targetFps : 0;
+    }
+}
+
 - (void)onFrame:(CADisplayLink *)link {
     if (_renderer && !_isBackgrounded) {
         mnr_ios_render_frame(_renderer);
+        [self syncDisplayLinkFps];
     }
 }
 

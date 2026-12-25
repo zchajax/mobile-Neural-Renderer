@@ -36,6 +36,8 @@ struct UiTelemetry {
     bool giSceneSupported = false;
     bool giHasUv2Lightmap = false;
     uint32_t giLightmapRes = 0;
+    bool giUsingInt8Lightmap = false;
+    float giLightmapVramKb = 0.0f;
     std::vector<RuntimeProbeEntry> runtimeProbes;
 };
 

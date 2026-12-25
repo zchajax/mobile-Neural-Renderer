@@ -331,19 +331,54 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
             if (ImGui::BeginTabBar("##MainTabs")) {
                 // ---------------- TAB 1: RENDER (Mobile Pipeline Toggles) ----------------
                 if (ImGui::BeginTabItem("Render")) {
+                    // Mobile Scalability Presets (UE5 Mobile style: Low / Medium / High / Ultra)
+                    auto presetButton = [&](const char* label, MobileQualityPreset p) {
+                        const bool active = (settings.qualityPreset == p);
+                        if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.50f, 0.82f, 1.0f));
+                        if (ImGui::SmallButton(label)) ApplyMobileQualityPreset(settings, p);
+                        if (active) ImGui::PopStyleColor();
+                    };
+                    ImGui::TextDisabled("Mobile Quality Preset:");
+                    presetButton("Low", MobileQualityPreset::Low);
+                    ImGui::SameLine();
+                    presetButton("Medium", MobileQualityPreset::Medium);
+                    ImGui::SameLine();
+                    presetButton("High", MobileQualityPreset::High);
+                    ImGui::SameLine();
+                    presetButton("Ultra", MobileQualityPreset::Ultra);
+
+                    auto fpsButton = [&](const char* label, int cap) {
+                        const bool active = (settings.targetFpsCap == cap);
+                        if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.50f, 0.82f, 1.0f));
+                        if (ImGui::SmallButton(label)) settings.targetFpsCap = cap;
+                        if (active) ImGui::PopStyleColor();
+                    };
+                    ImGui::TextDisabled("FPS Cap:");
+                    ImGui::SameLine();
+                    fpsButton("Max", 0);
+                    ImGui::SameLine();
+                    fpsButton("60", 60);
+                    ImGui::SameLine();
+                    fpsButton("90", 90);
+                    ImGui::SameLine();
+                    fpsButton("120", 120);
+
+                    ImGui::Separator();
                     ImGui::TextDisabled("Internal %ux%u -> Display %ux%u",
                                         t.renderExtent.width, t.renderExtent.height,
                                         t.displayExtent.width, t.displayExtent.height);
-                    ImGui::SliderFloat("Render Scale", &settings.renderScale, 0.25f, 1.0f, "%.2fx");
-                    if (ImGui::SmallButton("0.25x")) settings.renderScale = 0.25f;
+                    if (ImGui::SliderFloat("Render Scale", &settings.renderScale, 0.25f, 1.0f, "%.2fx")) {
+                        settings.qualityPreset = MobileQualityPreset::Custom;
+                    }
+                    if (ImGui::SmallButton("0.25x")) { settings.renderScale = 0.25f; settings.qualityPreset = MobileQualityPreset::Custom; }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("0.33x")) settings.renderScale = 0.33f;
+                    if (ImGui::SmallButton("0.33x")) { settings.renderScale = 0.33f; settings.qualityPreset = MobileQualityPreset::Custom; }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("0.50x")) settings.renderScale = 0.50f;
+                    if (ImGui::SmallButton("0.50x")) { settings.renderScale = 0.50f; settings.qualityPreset = MobileQualityPreset::Custom; }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("0.67x")) settings.renderScale = 0.67f;
+                    if (ImGui::SmallButton("0.67x")) { settings.renderScale = 0.67f; settings.qualityPreset = MobileQualityPreset::Custom; }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("1.00x")) settings.renderScale = 1.00f;
+                    if (ImGui::SmallButton("1.00x")) { settings.renderScale = 1.00f; settings.qualityPreset = MobileQualityPreset::Custom; }
 
                     ImGui::Separator();
                     // Time-Of-Day (TOD) Dynamic Sun, Shadows, Sky & Relightable Neural GI
@@ -351,7 +386,9 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
 
                     ImGui::Separator();
                     // Core feature switches
-                    ImGui::Checkbox("Shadows (D16 PCF)", &settings.enableShadows);
+                    if (ImGui::Checkbox("Shadows (D16 PCF)", &settings.enableShadows)) {
+                        settings.qualityPreset = MobileQualityPreset::Custom;
+                    }
                     if (settings.enableShadows && ImGui::TreeNode("Shadow Settings")) {
                         if (ImGui::SmallButton("512"))  { settings.shadowResolution = 512;  settings.requestShadowResize = true; }
                         ImGui::SameLine();
@@ -364,8 +401,13 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         ImGui::TreePop();
                     }
 
-                    ImGui::Checkbox("Mobile GTAO (Contact AO)", &settings.enableGtao);
+                    if (ImGui::Checkbox("Mobile GTAO (Contact AO)", &settings.enableGtao)) {
+                        settings.qualityPreset = MobileQualityPreset::Custom;
+                    }
                     if (settings.enableGtao && ImGui::TreeNode("GTAO Settings")) {
+                        if (ImGui::Checkbox("Half-Res GTAO (Mobile 1/4 Cost)", &settings.gtaoHalfRes)) {
+                            settings.qualityPreset = MobileQualityPreset::Custom;
+                        }
                         ImGui::SliderFloat("AO Radius (m)", &settings.gtaoRadius, 0.15f, 1.80f, "%.2f");
                         ImGui::SliderFloat("AO Intensity", &settings.gtaoIntensity, 0.25f, 2.50f, "%.2f");
                         ImGui::TreePop();
@@ -416,6 +458,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                         int gMode = static_cast<int>(settings.giMode);
                         if (ImGui::Combo("GI Mode", &gMode, giModes, 3)) {
                             settings.giMode = static_cast<GiMode>(gMode);
+                            settings.qualityPreset = MobileQualityPreset::Custom;
                         }
                         if (settings.giMode == GiMode::NeuralGi) {
                             ImGui::SliderFloat("GI Intensity", &settings.giIntensity, 0.0f, 2.5f, "%.2f");
@@ -429,6 +472,17 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                 "Apple CoreML ANE (iOS)"
                             };
                             ImGui::Combo("GI Backend", &settings.giBackendPref, backendItems, 7);
+                            const char* giScaleItems[] = {
+                                "High (1/2 Res, max 320w)",
+                                "Medium (1/3 Res, max 224w)",
+                                "Low (1/4 Res, max 160w)"
+                            };
+                            if (ImGui::Combo("GI Grid Scale", &settings.giGridScaleMode, giScaleItems, 3)) {
+                                settings.qualityPreset = MobileQualityPreset::Custom;
+                            }
+                            if (ImGui::Checkbox("INT8 UV2 Lightmap (50% VRAM)", &settings.giUseInt8Lightmap)) {
+                                settings.qualityPreset = MobileQualityPreset::Custom;
+                            }
                             ImGui::Checkbox("Async Pipelined NPU", &settings.giAsyncPipelined);
                             ImGui::SameLine();
                             ImGui::Checkbox("A/B: Direct vs GI", &settings.giShowBaselineSplit);
@@ -457,8 +511,10 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                 }
                                 if (t.giHasUv2Lightmap && t.giLightmapRes > 0) {
                                     ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.85f, 1.0f),
-                                                       "Spatial: UV2 Lightmap %ux%u + 3D Probe",
-                                                       t.giLightmapRes, t.giLightmapRes);
+                                                       "Spatial: UV2 %ux%u %s (%.0f KB) + Probe",
+                                                       t.giLightmapRes, t.giLightmapRes,
+                                                       t.giUsingInt8Lightmap ? "INT8" : "FP16",
+                                                       t.giLightmapVramKb);
                                 } else {
                                     ImGui::TextDisabled("Spatial: 3D Tri-Plane 64x64");
                                 }

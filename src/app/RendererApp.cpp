@@ -28,9 +28,19 @@ bool RendererApp::Initialize(const AppConfig& config) {
         mSettings.cameraMode = CameraMode::UEFreeFly;
         mSettings.loupeFollowMouse = false;
         mJoystickVis.showRestingPad = true;
+        // Mobile-optimized High defaults: Half-Res GTAO + 1/3 GI Grid + INT8 UV2 Lightmap (50% VRAM)
+        if (mSettings.qualityPreset == MobileQualityPreset::Custom) {
+            ApplyMobileQualityPreset(mSettings, MobileQualityPreset::High);
+        }
     }
     mAppliedRenderScale = std::clamp(mSettings.renderScale, 0.25f, 1.0f);
+    mAppliedGiGridScaleMode = std::clamp(mSettings.giGridScaleMode, 0, 2);
+    mAppliedGiInt8Lightmap = mSettings.giUseInt8Lightmap;
     mLastNeuralMode = mSettings.neuralMode;
+    mLastGiMode = mSettings.giMode;
+    mLastGtaoEnabled = mSettings.enableGtao;
+    mLastShadowsEnabled = mSettings.enableShadows;
+    mLastTaaEnabled = mSettings.enableTaa;
     mVsync = config.vsync;
     mNativeWindowHandle = config.nativeWindowHandle;
     const uint32_t safeWidth = std::max(1u, config.width);
@@ -106,6 +116,8 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
     mGtaoPass = mGraph.AddPass<GtaoPass>();
     mGiPass = mGraph.AddPass<NeuralGiPass>();
+    mGiPass->SetGridScaleMode(mAppliedGiGridScaleMode);
+    mGiPass->SetUseInt8Lightmap(mCtx, mAppliedGiInt8Lightmap);
     mIblPass = mGraph.AddPass<IblPass>();
     mTranslucentPass = mGraph.AddPass<TranslucentPass>();
     mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
@@ -333,12 +345,32 @@ void RendererApp::HandlePendingResizeOrScaleChange() {
     bool shadowChanged = mSettings.requestShadowResize;
     mSettings.requestShadowResize = false;
 
-    if (!mPendingResize && !scaleChanged && !shadowChanged) return;
+    const int desiredGiGrid = std::clamp(mSettings.giGridScaleMode, 0, 2);
+    const bool giGridChanged = (mGiPass && desiredGiGrid != mAppliedGiGridScaleMode);
+    const bool giInt8Changed = (mGiPass && mSettings.giUseInt8Lightmap != mAppliedGiInt8Lightmap);
+
+    if (giInt8Changed) {
+        mNeuralScheduler.FlushAll();
+        mGiPass->SetUseInt8Lightmap(mCtx, mSettings.giUseInt8Lightmap);
+        mAppliedGiInt8Lightmap = mSettings.giUseInt8Lightmap;
+    }
+
+    if (!mPendingResize && !scaleChanged && !shadowChanged) {
+        if (giGridChanged) {
+            mNeuralScheduler.FlushAll();
+            mCtx.WaitIdle();
+            mGiPass->SetGridScaleMode(desiredGiGrid);
+            VkFormat outFmt = mCtx.IsHeadless() ? VK_FORMAT_R8G8B8A8_UNORM : mSwapchain.GetFormat();
+            mGiPass->OnResize(mCtx, mTargets, outFmt);
+            mAppliedGiGridScaleMode = desiredGiGrid;
+            mTargets.historyValid = false;
+        }
+        return;
+    }
     if (mPendingExtent.width == 0 || mPendingExtent.height == 0) return;
 
     mNeuralScheduler.FlushAll();
     mCtx.WaitIdle();
-    mAppliedRenderScale = desiredScale;
 
     VkExtent2D displayExtent = mTargets.displayExtent;
     VkFormat outFmt = VK_FORMAT_R8G8B8A8_UNORM;
@@ -346,6 +378,9 @@ void RendererApp::HandlePendingResizeOrScaleChange() {
     if (!mCtx.IsHeadless()) {
         if (mPendingResize) {
             if (!mSwapchain.Create(mCtx, mPendingExtent.width, mPendingExtent.height, mVsync)) {
+                if (shadowChanged) {
+                    mSettings.requestShadowResize = true;
+                }
                 return;
             }
             RecreateRenderFinishedSemaphores();
@@ -354,6 +389,12 @@ void RendererApp::HandlePendingResizeOrScaleChange() {
         outFmt = mSwapchain.GetFormat();
     } else if (mPendingResize) {
         displayExtent = mPendingExtent;
+    }
+
+    mAppliedRenderScale = desiredScale;
+    if (giGridChanged) {
+        mGiPass->SetGridScaleMode(desiredGiGrid);
+        mAppliedGiGridScaleMode = desiredGiGrid;
     }
 
     CreateRenderTargets(displayExtent, mAppliedRenderScale);
@@ -414,10 +455,16 @@ void RendererApp::RenderFrame() {
         mStatusBanner = "Reloaded .mnrw / .onnx neural models cleanly.";
     }
 
-    if (mSettings.neuralMode != mLastNeuralMode || mSettings.enableTaa != mLastTaaEnabled) {
+    if (mSettings.neuralMode != mLastNeuralMode || mSettings.enableTaa != mLastTaaEnabled ||
+        mSettings.giMode != mLastGiMode || mSettings.enableGtao != mLastGtaoEnabled ||
+        mSettings.enableShadows != mLastShadowsEnabled) {
         mLastNeuralMode = mSettings.neuralMode;
         mLastTaaEnabled = mSettings.enableTaa;
+        mLastGiMode = mSettings.giMode;
+        mLastGtaoEnabled = mSettings.enableGtao;
+        mLastShadowsEnabled = mSettings.enableShadows;
         mTargets.historyValid = false;
+        mTargets.aoHistoryValid = false;
     }
 
     HandlePendingResizeOrScaleChange();
@@ -505,6 +552,8 @@ void RendererApp::RenderFrame() {
             tel.giSceneSupported = NeuralGiPass::SceneHasGiModel(mScene.GetPreset());
             tel.giHasUv2Lightmap = mGiPass->HasUv2Lightmap();
             tel.giLightmapRes = mGiPass->GetLightmapRes();
+            tel.giUsingInt8Lightmap = mGiPass->IsUsingInt8Lightmap();
+            tel.giLightmapVramKb = mGiPass->GetLightmapVramKb();
         }
         tel.runtimeProbes = mNeuralRuntime.GetProbeReport();
 
@@ -662,10 +711,14 @@ void RendererApp::RenderFrame() {
             std::snprintf(buf, sizeof(buf), " | %s=%.2fms", pt.name.c_str(), pt.gpuMs);
             passSummary += buf;
         }
-        MNR_LOG_INFO("MNR_PERF scene=%s res=%ux%u->%ux%u fps=%.1f cpu=%.2fms gpu=%.2fms%s",
+        MNR_LOG_INFO("MNR_PERF scene=%s res=%ux%u->%ux%u giGrid=%ux%u(%s) gtao=%s fps=%.1f cpu=%.2fms gpu=%.2fms%s",
                      mScene.GetName().c_str(),
                      mTargets.renderExtent.width, mTargets.renderExtent.height,
                      mTargets.displayExtent.width, mTargets.displayExtent.height,
+                     mGiPass ? mGiPass->GetFeatureStats().gridWidth : 0u,
+                     mGiPass ? mGiPass->GetFeatureStats().gridHeight : 0u,
+                     mSettings.giUseInt8Lightmap ? "INT8" : "FP16",
+                     mSettings.gtaoHalfRes ? "half" : "full",
                      mTimer.GetFps(), mTimer.GetAvgFrameMs(), mProfiler.GetTotalGpuMs(),
                      passSummary.c_str());
     }

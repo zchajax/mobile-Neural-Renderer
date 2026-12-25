@@ -12,9 +12,11 @@
 #include <imm.h>
 #endif
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -63,6 +65,11 @@ void PrintHelp() {
         "  --scene <nss|cornell|sponza|materials>  Select built-in benchmark scene\n"
         "  --gi <off|ambient|neural>               Select GI mode (default neural)\n"
         "  --gi-backend <auto|gpu|dml|cpu>         Select Neural GI runtime backend\n"
+        "  --gi-grid-scale <high|medium|low>       Select Neural GI coarse grid scale (1/2, 1/3, 1/4)\n"
+        "  --gi-int8                               Compress UV2 Lightmap to per-channel INT8 (50%% VRAM)\n"
+        "  --gtao-half-res                         Run Mobile Half-Res GTAO with bilateral upsample\n"
+        "  --quality <low|medium|high|ultra>       Apply mobile scalability preset\n"
+        "  --fps-cap <0|60|90|120>                 Target frame-rate cap for thermal pacing\n"
         "  --gi-sync                               Force 0-frame synchronous NPU mode\n"
         "  --gi-split                              A/B split compares Direct vs Neural GI\n"
         "  --no-fp16                               Force FP32 GPU compute shaders instead of FP16 f16vec4\n"
@@ -126,10 +133,26 @@ int main(int argc, char** argv) {
         else if (a == "--loupe") cfg.initialSettings.enableLoupe = true;
         else if (a == "--no-shadows") cfg.initialSettings.enableShadows = false;
         else if (a == "--no-gtao") cfg.initialSettings.enableGtao = false;
+        else if (a == "--gtao-half-res") cfg.initialSettings.gtaoHalfRes = true;
         else if (a == "--no-ibl") cfg.initialSettings.enableIbl = false;
         else if (a == "--no-translucency") cfg.initialSettings.enableTranslucency = false;
         else if (a == "--no-bloom") cfg.initialSettings.enableBloom = false;
         else if (a == "--taa") cfg.initialSettings.enableTaa = true;
+        else if (a == "--gi-int8") cfg.initialSettings.giUseInt8Lightmap = true;
+        else if (a == "--gi-grid-scale") {
+            std::string gs = nextArg();
+            if (gs == "high") cfg.initialSettings.giGridScaleMode = 0;
+            else if (gs == "medium") cfg.initialSettings.giGridScaleMode = 1;
+            else if (gs == "low") cfg.initialSettings.giGridScaleMode = 2;
+        } else if (a == "--quality") {
+            std::string q = nextArg();
+            if (q == "low") mnr::ApplyMobileQualityPreset(cfg.initialSettings, mnr::MobileQualityPreset::Low);
+            else if (q == "medium") mnr::ApplyMobileQualityPreset(cfg.initialSettings, mnr::MobileQualityPreset::Medium);
+            else if (q == "high") mnr::ApplyMobileQualityPreset(cfg.initialSettings, mnr::MobileQualityPreset::High);
+            else if (q == "ultra") mnr::ApplyMobileQualityPreset(cfg.initialSettings, mnr::MobileQualityPreset::Ultra);
+        } else if (a == "--fps-cap") {
+            cfg.initialSettings.targetFpsCap = std::max(0, std::atoi(nextArg().c_str()));
+        }
         else if (a == "--gi") {
             std::string g = nextArg();
             if (g == "off") cfg.initialSettings.giMode = mnr::GiMode::Off;
@@ -399,9 +422,42 @@ int main(int argc, char** argv) {
         app.StartBenchmark(maxFrames > 0 ? maxFrames : 120, benchmarkDir);
     }
 
+    auto nextFrameDeadline = std::chrono::steady_clock::now();
+    bool hasFrameDeadline = false;
     uint32_t renderedFrames = 0;
     while (true) {
         if (window) {
+            const int fpsCap = app.GetSettings().targetFpsCap;
+            if (fpsCap > 0) {
+                const auto framePeriod = std::chrono::microseconds(1000000 / fpsCap);
+                auto now = std::chrono::steady_clock::now();
+                if (!hasFrameDeadline) {
+                    nextFrameDeadline = now;
+                    hasFrameDeadline = true;
+                }
+                while (now < nextFrameDeadline) {
+                    const auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(nextFrameDeadline - now).count();
+                    if (remUs > 1500) {
+                        glfwWaitEventsTimeout(static_cast<double>(remUs - 1000) * 1e-6);
+                    } else {
+                        glfwPollEvents();
+                        std::this_thread::yield();
+                    }
+                    if (glfwWindowShouldClose(window) || glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
+                        break;
+                    }
+                    if (app.GetSettings().targetFpsCap <= 0) {
+                        break;
+                    }
+                    now = std::chrono::steady_clock::now();
+                }
+                nextFrameDeadline = (now > nextFrameDeadline + framePeriod)
+                                        ? (now + framePeriod)
+                                        : (nextFrameDeadline + framePeriod);
+            } else {
+                hasFrameDeadline = false;
+            }
+
             glfwPollEvents();
             if (glfwWindowShouldClose(window)) break;
             if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) break;

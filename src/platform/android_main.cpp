@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
 
@@ -196,10 +197,31 @@ void android_main(android_app* androidApp) {
     androidApp->onAppCmd = HandleAppCmd;
     androidApp->onInputEvent = HandleInputEvent;
 
+    auto nextFrameTime = std::chrono::steady_clock::now();
+    bool hasPaceAnchor = false;
+
     while (true) {
         int events = 0;
         android_poll_source* source = nullptr;
+
+        // Non-blocking event-loop frame pacing via ALooper_pollOnce timeout:
+        // wakes immediately on touch input, resize, or APP_CMD_TERM_WINDOW!
         int timeout = state.initialized ? 0 : -1;
+        if (state.initialized && state.app) {
+            const int fpsCap = state.app->GetSettings().targetFpsCap;
+            if (fpsCap > 0 && hasPaceAnchor) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now < nextFrameTime) {
+                    const auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(nextFrameTime - now).count();
+                    if (remUs > 500) {
+                        timeout = static_cast<int>(std::max<int64_t>(1, remUs / 1000));
+                    }
+                }
+            } else {
+                hasPaceAnchor = false;
+            }
+        }
+
         while (ALooper_pollOnce(timeout, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
             if (source) source->process(androidApp, source);
             if (androidApp->destroyRequested != 0) {
@@ -208,8 +230,32 @@ void android_main(android_app* androidApp) {
             }
             timeout = 0;
         }
+
         if (state.initialized && state.app) {
+            const int preFpsCap = state.app->GetSettings().targetFpsCap;
+            const auto frameStart = std::chrono::steady_clock::now();
+            if (preFpsCap > 0 && hasPaceAnchor && frameStart < nextFrameTime) {
+                const auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(nextFrameTime - frameStart).count();
+                if (remUs > 500) {
+                    // Woke early on an input/lifecycle event; keep servicing ALooper until next frame slot
+                    continue;
+                }
+            }
             state.app->RenderFrame();
+            const int postFpsCap = state.app->GetSettings().targetFpsCap;
+            if (postFpsCap > 0) {
+                const auto period = std::chrono::nanoseconds(1000000000LL / postFpsCap);
+                if (!hasPaceAnchor || frameStart > nextFrameTime + period) {
+                    nextFrameTime = frameStart + period;
+                } else {
+                    nextFrameTime += period;
+                }
+                hasPaceAnchor = true;
+            } else {
+                hasPaceAnchor = false;
+            }
+        } else {
+            hasPaceAnchor = false;
         }
     }
 }

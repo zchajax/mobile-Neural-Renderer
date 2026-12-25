@@ -95,6 +95,11 @@ void mnr_ios_render_frame(void* handle) {
     st->app.RenderFrame();
 }
 
+int mnr_ios_get_target_fps(void* handle) {
+    if (!handle) return 0;
+    return static_cast<IosHostState*>(handle)->app.GetSettings().targetFpsCap;
+}
+
 void mnr_ios_touch_event(void* handle, uint64_t pointerId, int action, float xPx, float yPx) {
     if (!handle || pointerId == 0) return;
     auto* st = static_cast<IosHostState*>(handle);
