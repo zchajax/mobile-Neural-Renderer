@@ -1,12 +1,13 @@
 #version 450
 #include "common/scene_common.glsl"
 
-// Step 3a of NeuralFeaturePass (Ultra-Lean 3D Coplanar Bilateral Upsample — ZERO inline MLP registers!):
-// - For ~97-99% of pixels: reprojects and 3x3 3D-coplanar-bilateral-filters the Async NPU output with
-//   minimal VGPR footprint (maximizes mobile Adreno/Mali GPU occupancy!).
-// - For the ~1-3% newly disoccluded / silhouette / TOD-jump pixels (trust <= 0.995 or out of bounds):
-//   appends packed (px.x, px.y) into uInfill.pixels[] and atomically bumps VkDispatchIndirectCommand.x
-//   so the sparse gi_infill_mlp(_fp16).comp pass evaluates ONLY those pixels!
+// Step 3a of NeuralFeaturePass (Ultra-Lean 3D Coplanar Bilateral Upsample + 4x4 Coplanar Block Infill Coalescing):
+// - For high-confidence reprojected pixels (trust >= 0.85): directly applies 3x3 3D-coplanar bilateral NPU GI
+//   with minimal VGPR footprint (maximizes mobile Adreno/Mali GPU occupancy).
+// - For disoccluded / newly revealed screen-border / silhouette / TOD-jump pixels: uses workgroup shared memory
+//   to partition each 4x4 sub-tile into strictly coplanar clusters (up to 16x fewer GPU MLP evaluations during
+//   rapid camera rotation, with ZERO depth/normal bleeding across silhouettes!) and performs a single batched
+//   atomic append per 8x8 workgroup into uInfill.items[] (uvec2: repPx, 16-bit coverage mask).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -36,16 +37,22 @@ layout(std430, set = 0, binding = 7) readonly buffer InputTensorSSBO {
     float uInTensor[]; // NCHW [1, 32, giH, giW]: ch 0..2 = pTap, ch 3..5 = nTap, ch 24..29 = tap TOD sun
 };
 
-// Unified GPU-driven indirect dispatch header + sparse disocclusion pixel queue
+// Unified GPU-driven indirect dispatch header + coplanar-coalesced infill queue (16-byte header -> 8-byte aligned uvec2[])
 layout(std430, set = 0, binding = 8) buffer InfillQueueSSBO {
-    uint dispatchX;  // VkDispatchIndirectCommand.x = ceil(pixelCount / 64)
+    uint dispatchX;  // VkDispatchIndirectCommand.x = ceil(itemCount / 64)
     uint dispatchY;  // VkDispatchIndirectCommand.y = 1
     uint dispatchZ;  // VkDispatchIndirectCommand.z = 1
-    uint pixelCount; // Number of queued infill pixels
-    uint pixels[];   // Packed (px.x & 0xFFFF) | (px.y << 16)
+    uint itemCount;  // Number of queued coplanar infill items
+    uvec2 items[];   // x = (repPx.x & 0xFFFF) | (repPx.y << 16), y = 16-bit 4x4 sub-tile pixel mask
 } uInfill;
 
 layout(set = 0, binding = 9) uniform sampler2D uAoBuffer;
+
+shared vec4  sPosNeed[64];  // xyz = worldPos, w = needsInfill (1.0 / 0.0)
+shared vec4  sNorm[64];     // xyz = worldNormal
+shared uvec2 sWgItems[64];  // Workgroup-local coalesced infill jobs
+shared uint  sWgCount;
+shared uint  sWgBaseIdx;
 
 vec3 ReadOutRgb(ivec2 gp, int giW, int giH, int stride) {
     ivec2 c = clamp(gp, ivec2(0), ivec2(giW - 1, giH - 1));
@@ -57,153 +64,226 @@ vec3 ReadOutRgb(ivec2 gp, int giW, int giH, int stride) {
     );
 }
 
-void ReadTapGeomAndTod(ivec2 gp, int giW, int giH, int stride,
-                       out vec3 pTap, out vec3 nTap, out vec3 tapSunDir, out vec3 tapSunRad) {
+void ReadTapGeom(ivec2 gp, int giW, int giH, int stride, out vec3 pTap, out vec3 nTap) {
     ivec2 c = clamp(gp, ivec2(0), ivec2(giW - 1, giH - 1));
     int idx = c.y * giW + c.x;
     pTap = vec3(uInTensor[0 * stride + idx], uInTensor[1 * stride + idx], uInTensor[2 * stride + idx]);
     nTap = vec3(uInTensor[3 * stride + idx], uInTensor[4 * stride + idx], uInTensor[5 * stride + idx]);
+}
+
+void ReadTapTod(ivec2 gp, int giW, int giH, int stride, out vec3 tapSunDir, out vec3 tapSunRad) {
+    ivec2 c = clamp(gp, ivec2(0), ivec2(giW - 1, giH - 1));
+    int idx = c.y * giW + c.x;
     tapSunDir = vec3(uInTensor[24 * stride + idx], uInTensor[25 * stride + idx], uInTensor[26 * stride + idx]);
     tapSunRad = vec3(uInTensor[27 * stride + idx], uInTensor[28 * stride + idx], uInTensor[29 * stride + idx]);
 }
 
-void EnqueueInfill(ivec2 px, uint maxPixels) {
-    uint idx = atomicAdd(uInfill.pixelCount, 1u);
-    if (idx < maxPixels) {
-        uInfill.pixels[idx] = (uint(px.x) & 0xFFFFu) | (uint(px.y) << 16u);
-        if ((idx & 63u) == 0u) {
-            atomicAdd(uInfill.dispatchX, 1u);
-        }
-    }
-}
-
 void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint lid = ly * 8u + lx;
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     int rw = int(uGi.gridAndRenderSize.z + 0.5);
     int rh = int(uGi.gridAndRenderSize.w + 0.5);
-    if (px.x >= rw || px.y >= rh) return;
 
-    float depth = texelFetch(uDepth, px, 0).r;
-    if (depth <= 1e-5) {
-        imageStore(uIndirectGi, px, vec4(0.0, 0.0, 0.0, 1.0));
-        return;
+    if (lid == 0u) {
+        sWgCount = 0u;
+        sWgBaseIdx = 0u;
     }
+    sPosNeed[lid] = vec4(0.0);
+    sNorm[lid] = vec4(0.0, 1.0, 0.0, 0.0);
 
-    vec2 uv = (vec2(px) + 0.5) / vec2(float(rw), float(rh));
-    vec4 nr = texelFetch(uNormalRoughness, px, 0);
-    vec3 N = normalize(nr.xyz + vec3(1e-6));
+    // Stage 1: Evaluate 3x3 3D-coplanar bilateral NPU GI per pixel (NO early return before workgroup barriers!)
+    if (px.x < rw && px.y < rh) {
+        float depth = texelFetch(uDepth, px, 0).r;
+        if (depth <= 1e-5) {
+            imageStore(uIndirectGi, px, vec4(0.0, 0.0, 0.0, 1.0));
+        } else {
+            vec2 uv = (vec2(px) + 0.5) / vec2(float(rw), float(rh));
+            vec4 nr = texelFetch(uNormalRoughness, px, 0);
+            vec3 N = normalize(nr.xyz + vec3(1e-6));
 
-    // Exact WorldPos from jittered G-Buffer depth via inverse(viewProjJittered)
-    vec4 clipPos = vec4(uv * 2.0 - 1.0, depth, 1.0);
-    vec4 worldH = uGi.invViewProj * clipPos;
-    vec3 worldPos = worldH.xyz / max(abs(worldH.w), 1e-5) * sign(worldH.w);
-    vec3 pCurr = clamp((worldPos - uGi.sceneCenter.xyz) * uGi.sceneInvHalfExtent.xyz, vec3(-1.0), vec3(1.0));
-    vec3 halfExtent = 1.0 / max(uGi.sceneInvHalfExtent.xyz, vec3(1e-4));
+            // Exact WorldPos from jittered G-Buffer depth via inverse(viewProjJittered)
+            vec4 clipPos = vec4(uv * 2.0 - 1.0, depth, 1.0);
+            vec4 worldH = uGi.invViewProj * clipPos;
+            vec3 worldPos = worldH.xyz / max(abs(worldH.w), 1e-5) * sign(worldH.w);
+            vec3 pCurr = clamp((worldPos - uGi.sceneCenter.xyz) * uGi.sceneInvHalfExtent.xyz, vec3(-1.0), vec3(1.0));
+            vec3 halfExtent = 1.0 / max(uGi.sceneInvHalfExtent.xyz, vec3(1e-4));
 
-    vec4 reprojClip = uGi.reprojViewProj * vec4(worldPos, 1.0);
-    bool inReprojBounds = false;
-    vec2 sampleUv = uv;
-    if (reprojClip.w > 1e-4) {
-        vec2 cand = (reprojClip.xy / reprojClip.w) * 0.5 + 0.5;
-        if (cand.x >= 0.0 && cand.x <= 1.0 && cand.y >= 0.0 && cand.y <= 1.0) {
-            sampleUv = cand;
-            inReprojBounds = true;
-        }
-    }
+            vec4 reprojClip = uGi.reprojViewProj * vec4(worldPos, 1.0);
+            bool inReprojBounds = false;
+            vec2 sampleUv = uv;
+            if (reprojClip.w > 1e-4) {
+                vec2 cand = (reprojClip.xy / reprojClip.w) * 0.5 + 0.5;
+                if (cand.x >= 0.0 && cand.x <= 1.0 && cand.y >= 0.0 && cand.y <= 1.0) {
+                    sampleUv = cand;
+                    inReprojBounds = true;
+                }
+            }
 
-    uint maxPixels = uint(rw) * uint(rh);
+            vec3 giSum = vec3(0.0);
+            float wSum = 0.0;
+            float trust = 0.0;
 
-    if (inReprojBounds) {
-        int giW = int(uGi.gridAndRenderSize.x + 0.5);
-        int giH = int(uGi.gridAndRenderSize.y + 0.5);
-        int stride = giW * giH;
+            if (inReprojBounds) {
+                int giW = int(uGi.gridAndRenderSize.x + 0.5);
+                int giH = int(uGi.gridAndRenderSize.y + 0.5);
+                int stride = giW * giH;
 
-        vec2 gPos = sampleUv * vec2(float(giW), float(giH)) - 0.5;
-        ivec2 centerGp = ivec2(floor(gPos + 0.5));
-        vec2 frac = gPos - vec2(centerGp);
+                vec2 gPos = sampleUv * vec2(float(giW), float(giH)) - 0.5;
+                ivec2 centerGp = ivec2(floor(gPos + 0.5));
+                vec2 frac = gPos - vec2(centerGp);
 
-        // Adapt in-plane tangent decay to the GI-to-render grid ratio (1.0 at 1/2 grid, 1.5 at 1/3, 2.0 at 1/4)
-        // while keeping coplanar planeDist decay razor-tight (160.0) so walls/corners stay leak-free without
-        // spilling flat wall pixels into the sparse infill MLP!
-        float gridRatio = max(float(rw) / max(float(giW), 1.0), float(rh) / max(float(giH), 1.0)) * 0.5;
-        float posDecay = 6.0 / max(gridRatio * gridRatio, 1.0);
+                // Adapt in-plane tangent decay to GI-to-render grid ratio (1.0 at 1/2, 1.5 at 1/3, 2.0 at 1/4)
+                // while keeping coplanar planeDist decay tight (160.0) so corners stay leak-free.
+                float gridRatio = max(float(rw) / max(float(giW), 1.0), float(rh) / max(float(giH), 1.0)) * 0.5;
+                float posDecay = 6.0 / max(gridRatio * gridRatio, 1.0);
 
-        vec3 giSum = vec3(0.0);
-        float wSum = 0.0;
-        float maxGeomScore = 0.0;
-        float todTrust = 1.0;
-        bool todChecked = false;
+                float maxGeomScore = 0.0;
+                float todTrust = 1.0;
+                bool todChecked = false;
 
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                ivec2 gp = centerGp + ivec2(dx, dy);
-                if (gp.x < 0 || gp.x >= giW || gp.y < 0 || gp.y >= giH) continue;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        ivec2 gp = centerGp + ivec2(dx, dy);
+                        if (gp.x < 0 || gp.x >= giW || gp.y < 0 || gp.y >= giH) continue;
 
-                vec3 pTap, nTap, tapSunDir, tapSunRad;
-                ReadTapGeomAndTod(gp, giW, giH, stride, pTap, nTap, tapSunDir, tapSunRad);
-                float nLen = length(nTap);
-                if (nLen < 0.1) continue;
-                nTap /= nLen;
+                        vec3 pTap, nTap;
+                        ReadTapGeom(gp, giW, giH, stride, pTap, nTap);
+                        float nLen = length(nTap);
+                        if (nLen < 0.1) continue;
+                        nTap /= nLen;
 
-                // Evaluate TOD consistency from the center tap if valid, or the first valid neighbor
-                // when the center tap landed on sky/background.
-                if (!todChecked || (dx == 0 && dy == 0)) {
-                    float todDiff = length(uGi.todSunRadSkyB.xyz - tapSunRad) +
-                                    length(uGi.todSunDirSkyR.xyz - tapSunDir) * 0.5;
-                    todTrust = 1.0 - smoothstep(0.04, 0.12, todDiff);
-                    todChecked = true;
+                        if (!todChecked || (dx == 0 && dy == 0)) {
+                            vec3 tapSunDir, tapSunRad;
+                            ReadTapTod(gp, giW, giH, stride, tapSunDir, tapSunRad);
+                            float todDiff = length(uGi.todSunRadSkyB.xyz - tapSunRad) +
+                                            length(uGi.todSunDirSkyR.xyz - tapSunDir) * 0.5;
+                            todTrust = 1.0 - smoothstep(0.04, 0.12, todDiff);
+                            todChecked = true;
+                        }
+
+                        vec3 dWorld = (pCurr - pTap) * halfExtent;
+                        float distSq = dot(dWorld, dWorld);
+                        float planeDist = abs(dot(dWorld, N));
+                        float wPos = exp(-distSq * posDecay) * exp(-planeDist * planeDist * 160.0);
+                        float nDot = max(dot(N, nTap), 0.0);
+                        float wNorm = pow(nDot, 16.0);
+                        float geomScore = wPos * wNorm;
+                        maxGeomScore = max(maxGeomScore, geomScore);
+
+                        vec2 dGrid = vec2(float(dx), float(dy)) - frac;
+                        float wSpatial = exp(-dot(dGrid, dGrid) * 0.72);
+                        float w = wSpatial * geomScore;
+
+                        vec3 tapGi = ReadOutRgb(gp, giW, giH, stride);
+                        if (any(isnan(tapGi)) || any(isinf(tapGi))) tapGi = vec3(0.0);
+                        giSum += clamp(tapGi, vec3(0.0), vec3(32.0)) * w;
+                        wSum += w;
+                    }
                 }
 
-                vec3 dWorld = (pCurr - pTap) * halfExtent;
-                float distSq = dot(dWorld, dWorld);
-                float planeDist = abs(dot(dWorld, N));
-                float wPos = exp(-distSq * posDecay) * exp(-planeDist * planeDist * 160.0);
-                float nDot = max(dot(N, nTap), 0.0);
-                float wNorm = pow(nDot, 16.0);
-                float geomScore = wPos * wNorm;
-                maxGeomScore = max(maxGeomScore, geomScore);
+                trust = smoothstep(0.05, 0.22, maxGeomScore) * smoothstep(0.02, 0.14, wSum) * todTrust;
+            }
 
-                vec2 dGrid = vec2(float(dx), float(dy)) - frac;
-                float wSpatial = exp(-dot(dGrid, dGrid) * 0.72);
-                float w = wSpatial * geomScore;
+            if (inReprojBounds && trust >= 0.85) {
+                float ao = clamp(texelFetch(uAoBuffer, px, 0).r, 0.04, 1.0);
+                vec3 indirectIrradiance = clamp(giSum / max(wSum, 1e-5) * uGi.sceneCenter.w, vec3(0.0), vec3(32.0));
+                imageStore(uIndirectGi, px, vec4(indirectIrradiance * ao, 1.0));
 
-                vec3 tapGi = ReadOutRgb(gp, giW, giH, stride);
-                if (any(isnan(tapGi)) || any(isinf(tapGi))) tapGi = vec3(0.0);
-                giSum += clamp(tapGi, vec3(0.0), vec3(32.0)) * w;
-                wSum += w;
+                vec4 directRgba = imageLoad(uSceneColor, px);
+                if (directRgba.a < 0.5) {
+                    vec4 albMet = texelFetch(uAlbedo, px, 0);
+                    vec3 albedo = albMet.rgb;
+                    float metallic = clamp(albMet.a, 0.0, 1.0);
+
+                    vec3 mbAo = MultiBounceAO(ao, albedo);
+                    vec3 diffuseGi = indirectIrradiance * mbAo * albedo * (1.0 - metallic);
+                    imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi, directRgba.a));
+                }
+            } else {
+                // Defer to sparse coplanar-coalesced infill pass (uSceneColor stays untouched directRgba)
+                vec3 npuGi = (inReprojBounds && wSum > 1e-5) ? (giSum / wSum) : vec3(0.0);
+                float blendTrust = (inReprojBounds && wSum > 1e-5) ? trust : 0.0;
+                imageStore(uIndirectGi, px, vec4(npuGi, blendTrust));
+                sPosNeed[lid] = vec4(worldPos, 1.0);
+                sNorm[lid] = vec4(N, 0.0);
+            }
+        }
+    }
+
+    memoryBarrierShared();
+    barrier();
+
+    // Stage 2: 4 sub-tile leaders partition each 4x4 sub-tile into disjoint coplanar clusters.
+    // Flat newly-revealed borders coalesce 16:1 (1 MLP eval per 4x4 block); silhouettes split cleanly!
+    if ((lx & 3u) == 0u && (ly & 3u) == 0u) {
+        uint rem = 0u;
+        for (uint dy = 0u; dy < 4u; ++dy) {
+            for (uint dx = 0u; dx < 4u; ++dx) {
+                uint tLid = (ly + dy) * 8u + (lx + dx);
+                if (sPosNeed[tLid].w > 0.5) {
+                    rem |= (1u << (dy * 4u + dx));
+                }
             }
         }
 
-        float trust = smoothstep(0.08, 0.30, maxGeomScore) * smoothstep(0.04, 0.20, wSum) * todTrust;
-        if (trust > 0.995) {
-            float ao = clamp(texelFetch(uAoBuffer, px, 0).r, 0.04, 1.0);
-            vec3 indirectIrradiance = clamp(giSum / max(wSum, 1e-5) * uGi.sceneCenter.w, vec3(0.0), vec3(32.0));
-            imageStore(uIndirectGi, px, vec4(indirectIrradiance * ao, 1.0));
+        while (rem != 0u) {
+            // Prefer interior sample (1,1) or (2,2) as representative when active for centered evaluation
+            uint seedBit = ((rem & (1u << 5u)) != 0u)  ? 5u
+                         : ((rem & (1u << 10u)) != 0u) ? 10u
+                                                       : uint(findLSB(rem));
+            uint sdx = seedBit & 3u;
+            uint sdy = seedBit >> 2u;
+            uint seedLid = (ly + sdy) * 8u + (lx + sdx);
+            vec3 seedPos = sPosNeed[seedLid].xyz;
+            vec3 seedN = sNorm[seedLid].xyz;
 
-            vec4 directRgba = imageLoad(uSceneColor, px);
-            // Exempt bright emissive surfaces (lantern bulbs / area lights) from diffuse GI addition
-            if (directRgba.a < 0.5) {
-                vec4 albMet = texelFetch(uAlbedo, px, 0);
-                vec3 albedo = albMet.rgb;
-                float metallic = clamp(albMet.a, 0.0, 1.0);
-
-                // Diffuse Multi-Bounce GI only; indirect specular reflection is provided physically by IblPass!
-                vec3 mbAo = MultiBounceAO(ao, albedo);
-                vec3 diffuseGi = indirectIrradiance * mbAo * albedo * (1.0 - metallic);
-                imageStore(uSceneColor, px, vec4(directRgba.rgb + diffuseGi, directRgba.a));
+            uint groupMask = (1u << seedBit);
+            uint scan = rem & ~groupMask;
+            while (scan != 0u) {
+                uint b = uint(findLSB(scan));
+                scan &= (scan - 1u);
+                uint bLid = (ly + (b >> 2u)) * 8u + (lx + (b & 3u));
+                vec3 dW = sPosNeed[bLid].xyz - seedPos;
+                vec3 bN = sNorm[bLid].xyz;
+                float planeDist = abs(dot(dW, seedN));
+                if (dot(bN, seedN) > 0.90 && planeDist < 0.08 && dot(dW, dW) < 0.64) {
+                    groupMask |= (1u << b);
+                }
             }
-            return;
-        }
 
-        // Low-confidence edge / disocclusion / TOD-jump pixel -> defer to sparse indirect infill pass!
-        // Store preliminary NPU GI & trust in uIndirectGi (sceneColor remains untouched directRgba).
-        vec3 npuGi = (wSum > 1e-5) ? (giSum / wSum) : vec3(0.0);
-        float blendTrust = (wSum > 1e-5) ? trust : 0.0;
-        imageStore(uIndirectGi, px, vec4(npuGi, blendTrust));
-        EnqueueInfill(px, maxPixels);
-    } else {
-        // Screen-border newly revealed pixel -> pure exact infill (trust = 0)
-        imageStore(uIndirectGi, px, vec4(0.0, 0.0, 0.0, 0.0));
-        EnqueueInfill(px, maxPixels);
+            rem &= ~groupMask;
+            uint repX = gl_WorkGroupID.x * 8u + lx + sdx;
+            uint repY = gl_WorkGroupID.y * 8u + ly + sdy;
+            uint slot = atomicAdd(sWgCount, 1u);
+            sWgItems[slot] = uvec2((repX & 0xFFFFu) | (repY << 16u), groupMask);
+        }
+    }
+
+    memoryBarrierShared();
+    barrier();
+
+    // Stage 3: Single batched global atomic per 8x8 workgroup (up to 64x less L2 atomic contention!)
+    uint wgCount = sWgCount;
+    uint maxItems = uint(max(rw, 0)) * uint(max(rh, 0));
+    if (lid == 0u && wgCount > 0u && maxItems > 0u) {
+        uint base = atomicAdd(uInfill.itemCount, wgCount);
+        sWgBaseIdx = base;
+        uint clampedEnd = (base < maxItems) ? min(base + wgCount, maxItems) : maxItems;
+        if (clampedEnd > 0u) {
+            atomicMax(uInfill.dispatchX, (clampedEnd + 63u) >> 6u);
+        }
+    }
+
+    memoryBarrierShared();
+    barrier();
+
+    // Stage 4: Parallel coalesced write of workgroup items into global indirect infill buffer
+    if (lid < wgCount) {
+        uint dstIdx = sWgBaseIdx + lid;
+        if (dstIdx < maxItems) {
+            uInfill.items[dstIdx] = sWgItems[lid];
+        }
     }
 }
