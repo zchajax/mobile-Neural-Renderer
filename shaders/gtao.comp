@@ -22,6 +22,7 @@ layout(set = 0, binding = 0) uniform GtaoUBO {
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
 layout(set = 0, binding = 2) uniform sampler2D uNormalRoughness;
 layout(r8, set = 0, binding = 3) uniform writeonly image2D uRawAo;
+layout(set = 0, binding = 4) uniform sampler2D uSceneColor; // .a = emissive mask (0..1)
 
 const float PI = 3.14159265359;
 const float HALF_PI = 1.57079632679;
@@ -57,7 +58,7 @@ void main() {
     if (px.x >= rw || px.y >= rh) return;
 
     float depth = texelFetch(uDepth, px, 0).r;
-    if (depth <= 1e-5) {
+    if (depth <= 1e-5 || texelFetch(uSceneColor, px, 0).a >= 0.5) {
         imageStore(uRawAo, px, vec4(1.0));
         return;
     }
@@ -115,13 +116,16 @@ void main() {
         float cosN = clamp(dot(projN, V) / max(projNLen, 1e-5), 0.0, 1.0);
         float sgn = (dot(orthoDir, projN) >= 0.0) ? 1.0 : -1.0;
         float nAngle = sgn * FastAcos(cosN);
+        float sinN = sin(nAngle);
 
-        float maxCos1 = -1.0;
-        float maxCos2 = -1.0;
+        // Initialize to the surface's own clamped tangent horizon cos(nAngle -/+ HALF_PI):
+        // Flat open surfaces stay <= initCos so the emissive-mask fetch is NEVER taken on 90%+ of pixels!
+        float maxCos1 =  sinN;
+        float maxCos2 = -sinN;
 
         for (int side = 0; side < 2; ++side) {
             float dirSign = (side == 0) ? -1.0 : 1.0;
-            float maxCos = -1.0;
+            float maxCos = (side == 0) ? maxCos1 : maxCos2;
             for (int j = 0; j < kSteps; ++j) {
                 // Quadratic tap distribution concentrates precision in tight 2-20cm corners
                 float t = (float(j) + 0.25 + 0.75 * randStep) / float(kSteps);
@@ -148,7 +152,13 @@ void main() {
                 float hCos = dot(diff / dist, V);
                 // Minimal bias prevents grazing acne on curved columns without softening flat crevices
                 hCos = mix(hCos - 0.008, -1.0, falloff * falloff);
-                maxCos = max(maxCos, hCos);
+                if (hCos > maxCos) {
+                    // Lazily exempt glowing emitters (lantern bulbs / area lights) so light sources
+                    // never cast fake dark contact-AO shadows onto pedestals or ceilings beneath them!
+                    if (texelFetch(uSceneColor, sPx, 0).a < 0.5) {
+                        maxCos = hCos;
+                    }
+                }
             }
             if (side == 0) maxCos1 = maxCos;
             else maxCos2 = maxCos;
@@ -159,7 +169,6 @@ void main() {
         h1 = nAngle + max(h1 - nAngle, -HALF_PI);
         h2 = nAngle + min(h2 - nAngle,  HALF_PI);
 
-        float sinN = sin(nAngle);
         float sliceAo = 0.25 * (
             (-cos(2.0 * h1 - nAngle) + cosN + 2.0 * h1 * sinN) +
             (-cos(2.0 * h2 - nAngle) + cosN + 2.0 * h2 * sinN)

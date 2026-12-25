@@ -284,6 +284,7 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
     mTargets.historyIndex = 0;
     mTargets.historyValid = false;
     mTargets.aoHistoryValid = false;
+    mIndirectGiHasData = false;
 }
 
 void RendererApp::DestroyRenderTargets() {
@@ -534,6 +535,22 @@ void RendererApp::RenderFrame() {
         MNR_VK_CHECK(vkResetCommandBuffer(cmd, 0));
         MNR_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
     };
+
+    // Clear stale indirectGi once whenever NeuralGiPass becomes inactive (e.g. switching from Sponza -> Studio NSS
+    // or toggling GI Mode to Off/Ambient) so Indirect GI debug view never displays a frozen previous-scene frame.
+    const bool giActive = mGiPass && mGiPass->IsEnabled(fc);
+    if (giActive) {
+        mIndirectGiHasData = true;
+    } else if (mIndirectGiHasData) {
+        rhi::TransitionImage(cmd, mTargets.indirectGi, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 1.0f}};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, mTargets.indirectGi.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+        rhi::TransitionImage(cmd, mTargets.indirectGi, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        mIndirectGiHasData = false;
+    }
 
     mGraph.ExecuteAll(fc, mProfiler);
 

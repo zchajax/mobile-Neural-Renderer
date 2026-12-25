@@ -120,6 +120,7 @@ private:
     NeuralMode mLastNeuralMode = NeuralMode::TemporalUpscale;
     bool mLastTaaEnabled = false;
     bool mLastViewUsedJitter = true;
+    bool mIndirectGiHasData = false;
     VkExtent2D mPendingExtent{1280, 720};
     bool mPendingResize = false;
     bool mVsync = true;

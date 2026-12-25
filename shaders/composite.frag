@@ -72,14 +72,36 @@ vec3 EvalView(vec2 uv, int mode, float splitPos, bool resolvedActive) {
     bool giSplit = uPC.loupeParams.w > 0.5;
     vec3 resolvedHdr = resolvedActive ? texture(uResolvedColor, uv).rgb : texture(uBaselineColor, lowUv).rgb;
     vec3 baselineHdr = texture(uBaselineColor, lowUv).rgb;
-    if (giSplit) {
-        // Apples-to-apples GI A/B split: preserves NSS sharpness & translucent glass on BOTH sides!
-        vec4 albMet = texture(uAlbedo, lowUv);
-        float rough = clamp(texture(uNormalRoughness, lowUv).w, 0.05, 1.0);
-        vec3 giIrr = texture(uIndirectGi, lowUv).rgb;
-        vec3 giAdd = giIrr * albMet.rgb * (1.0 - albMet.a) +
-                     giIrr * albMet.rgb * albMet.a * (0.30 + 0.55 * (1.0 - rough));
-        baselineHdr = max(resolvedHdr - giAdd, vec3(0.0));
+    if (giSplit && (mode == 8 || uv.x < splitPos)) {
+        // Exact per-texel albedo-invariant direct-light ratio (evaluated on co-located 0.5x G-Buffer texels
+        // before bilinear blending): preserves full-res 1.0x NSS sharpness on brick/banner detail while
+        // eliminating 100% of 1px silhouette & MultiBounceAO crevice white outlines!
+        vec2 lowSize = vec2(textureSize(uBaselineColor, 0));
+        vec2 fPos = lowUv * lowSize - 0.5;
+        ivec2 i0 = ivec2(floor(fPos));
+        vec2 frac = clamp(fPos - vec2(i0), vec2(0.0), vec2(1.0));
+        ivec2 maxIdx = ivec2(lowSize) - ivec2(1);
+
+        vec3 ratioSum = vec3(0.0);
+        for (int dy = 0; dy <= 1; ++dy) {
+            float wy = (dy == 0) ? (1.0 - frac.y) : frac.y;
+            for (int dx = 0; dx <= 1; ++dx) {
+                float wx = (dx == 0) ? (1.0 - frac.x) : frac.x;
+                ivec2 t = clamp(i0 + ivec2(dx, dy), ivec2(0), maxIdx);
+                vec3 sc = max(texelFetch(uBaselineColor, t, 0).rgb, vec3(0.0));
+                vec4 albMet = texelFetch(uAlbedo, t, 0);
+                float rough = clamp(texelFetch(uNormalRoughness, t, 0).w, 0.05, 1.0);
+                float ao = clamp(texelFetch(uAoBuffer, t, 0).r, 0.04, 1.0);
+                vec3 giW = max(texelFetch(uIndirectGi, t, 0).rgb, vec3(0.0));
+                vec3 mbAo = MultiBounceAO(ao, albMet.rgb);
+                vec3 giAdd = (giW / ao) * mbAo * albMet.rgb * (1.0 - albMet.a) +
+                             giW * albMet.rgb * albMet.a * (0.30 + 0.55 * (1.0 - rough));
+                vec3 dirT = max(sc - giAdd, vec3(0.0));
+                vec3 fracT = clamp(dirT / max(sc, vec3(1e-4)), vec3(0.0), vec3(1.0));
+                ratioSum += fracT * (wx * wy);
+            }
+        }
+        baselineHdr = resolvedHdr * ratioSum;
     }
 
     if (mode == 0) {

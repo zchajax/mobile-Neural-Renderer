@@ -230,7 +230,10 @@ void main() {
         motion = prevUv - currUv;
     }
 
-    outSceneColor = vec4(color, 1.0);
+    // Pack emissive mask in unused sceneColor.a (preserves strict 4-MRT mobile G-Buffer) so
+    // Mobile GTAO skips glowing light sources (prevents fake dark AO rings beneath emitters).
+    float emissiveMask = clamp(emissive * 0.5, 0.0, 1.0);
+    outSceneColor = vec4(color, emissiveMask);
     outAlbedo = vec4(albedo, metallic);
     outNormalRoughness = vec4(N, roughness);
     outMotionVector = vec4(motion, inUv2);
