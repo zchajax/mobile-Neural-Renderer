@@ -80,16 +80,7 @@ NeuralModelPackage NeuralGiPass::BuildModelPackage(const FrameContext* fc) const
 
 NeuralBackendKind NeuralGiPass::GetRequestedBackend(const FrameContext& fc) const {
     if (!fc.settings) return NeuralBackendKind::Auto;
-    int pref = fc.settings->giBackendPref;
-    switch (pref) {
-        case 1: return NeuralBackendKind::VulkanComputeFallback;
-        case 2: return NeuralBackendKind::OnnxRuntimeDirectML;
-        case 3: return NeuralBackendKind::OnnxRuntimeCpu;
-        case 4: return NeuralBackendKind::QualcommQnnHtp;
-        case 5: return NeuralBackendKind::MediaTekNeuroPilot;
-        case 6: return NeuralBackendKind::AppleCoreMlAne;
-        default: return NeuralBackendKind::Auto;
-    }
+    return BackendPrefIndexToKind(fc.settings->giBackendPref);
 }
 
 NeuralExecMode NeuralGiPass::GetRequestedExecMode(const FrameContext& fc) const {
@@ -100,7 +91,8 @@ NeuralExecMode NeuralGiPass::GetRequestedExecMode(const FrameContext& fc) const 
 void NeuralGiPass::RecreateInfillQueueBuffer(VulkanContext& ctx, VkExtent2D renderExtent) {
     const VkDeviceSize maxPixels = static_cast<VkDeviceSize>(std::max(1u, renderExtent.width)) *
                                    static_cast<VkDeviceSize>(std::max(1u, renderExtent.height));
-    const VkDeviceSize totalBytes = 16 + maxPixels * sizeof(uint32_t);
+    // 16-byte VkDispatchIndirectCommand + itemCount header, followed by uvec2 (repPx, 4x4 coplanar bitmask) items
+    const VkDeviceSize totalBytes = 16 + maxPixels * sizeof(uint32_t) * 2;
     for (uint32_t s = 0; s < kSlotCount; ++s) {
         rhi::DestroyBuffer(ctx, mInfillQueueBufs[s]);
         mInfillQueueBufs[s] = rhi::CreateBuffer(
@@ -637,7 +629,7 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
     const GiParamsUbo ubo = BuildGiParamsUbo(fc, gridExtent, tensorViewProj);
     rhi::UpdateBuffer(*fc.ctx, mApplyUbos[slotIdx], &ubo, sizeof(ubo));
 
-    // Reset this slot's dedicated GPU-driven indirect dispatch header: {dispatchX=0, dispatchY=1, dispatchZ=1, pixelCount=0}
+    // Reset this slot's dedicated GPU-driven indirect dispatch header: {dispatchX=0, dispatchY=1, dispatchZ=1, itemCount=0}
     GpuBuffer& queueBuf = mInfillQueueBufs[slotIdx];
     const uint32_t initHeader[4] = {0u, 1u, 1u, 0u};
     vkCmdUpdateBuffer(fc.cmd, queueBuf.handle, 0, sizeof(initHeader), initHeader);
@@ -645,13 +637,14 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
     VkBufferMemoryBarrier initBar{};
     initBar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     initBar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    initBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    initBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     initBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     initBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     initBar.buffer = queueBuf.handle;
     initBar.offset = 0;
     initBar.size = 16;
-    vkCmdPipelineBarrier(fc.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    vkCmdPipelineBarrier(fc.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                          0, 0, nullptr, 1, &initBar, 0, nullptr);
 
     // Transition SceneColor (RW) and IndirectGi (RW) -> GENERAL

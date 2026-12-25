@@ -1,4 +1,5 @@
 #include "neural/MobileNpuBackends.h"
+#include "neural/AndroidNnapiRuntime.h"
 #include "neural/OnnxRuntimeBackend.h"
 #include "core/Log.h"
 
@@ -108,6 +109,8 @@ std::unique_ptr<INeuralRuntime> NeuralRuntimeManager::TryInstantiate(NeuralBacke
             return std::make_unique<MediaTekNeuroPilotRuntime>();
         case NeuralBackendKind::AppleCoreMlAne:
             return std::make_unique<AppleCoreMlAneRuntime>();
+        case NeuralBackendKind::AndroidNnapiNpu:
+            return std::make_unique<AndroidNnapiRuntime>();
         case NeuralBackendKind::OnnxRuntimeDirectML:
             return std::make_unique<OnnxRuntimeBackend>(true);
         case NeuralBackendKind::OnnxRuntimeCpu:
@@ -125,6 +128,7 @@ void NeuralRuntimeManager::Initialize() {
         NeuralBackendKind::QualcommQnnHtp,
         NeuralBackendKind::MediaTekNeuroPilot,
         NeuralBackendKind::AppleCoreMlAne,
+        NeuralBackendKind::AndroidNnapiNpu,
         NeuralBackendKind::OnnxRuntimeDirectML,
         NeuralBackendKind::OnnxRuntimeCpu
     };
@@ -137,7 +141,7 @@ void NeuralRuntimeManager::Initialize() {
         e.kind = k;
         e.name = rt->GetName();
         e.available = rt->IsAvailable();
-        e.detail = e.available ? "Ready" : rt->GetUnavailableReason();
+        e.detail = e.available ? rt->GetAvailableDetail() : rt->GetUnavailableReason();
         mProbes.push_back(e);
         MNR_LOG_INFO("  %-32s : %s (%s)", e.name.c_str(), e.available ? "AVAILABLE" : "unavailable", e.detail.c_str());
     }
@@ -178,11 +182,12 @@ std::unique_ptr<INeuralRuntime> NeuralRuntimeManager::CreateRuntimeForPackage(
 
     std::vector<NeuralBackendKind> order;
     if (preference == NeuralBackendKind::Auto) {
-        // Priority: Mobile hardware NPUs -> Desktop DirectML NPU/GPU -> Desktop CPU ORT -> (nullptr = GPU fallback)
+        // Priority: Mobile hardware NPUs (vendor SDK -> NNAPI) -> Desktop ONNX -> (nullptr = GPU fallback)
         order = {
             NeuralBackendKind::QualcommQnnHtp,
             NeuralBackendKind::MediaTekNeuroPilot,
             NeuralBackendKind::AppleCoreMlAne,
+            NeuralBackendKind::AndroidNnapiNpu,
             NeuralBackendKind::OnnxRuntimeDirectML,
             NeuralBackendKind::OnnxRuntimeCpu
         };

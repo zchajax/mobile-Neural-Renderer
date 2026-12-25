@@ -18,7 +18,8 @@ enum class NeuralBackendKind : uint32_t {
     MediaTekNeuroPilot = 5,    // Android MediaTek APU (NeuroPilot / Neuron + AHardwareBuffer)
     AppleCoreMlAne = 6,        // iOS Apple Neural Engine (CoreML + IOSurface zero-copy)
     VulkanCooperativeVector = 7,
-    ArmVulkanDataGraph = 8
+    ArmVulkanDataGraph = 8,
+    AndroidNnapiNpu = 9        // Universal Android Hardware NPU via NNAPI (Dimensity NPU 890 / QTI HTP)
 };
 
 enum class NeuralExecMode : int {
@@ -43,6 +44,7 @@ inline const char* NeuralBackendName(NeuralBackendKind kind) {
         case NeuralBackendKind::AppleCoreMlAne: return "Apple CoreML (ANE)";
         case NeuralBackendKind::VulkanCooperativeVector: return "Vulkan Cooperative Vectors";
         case NeuralBackendKind::ArmVulkanDataGraph: return "Arm Vulkan Data Graph (VGF)";
+        case NeuralBackendKind::AndroidNnapiNpu: return "Android NNAPI (Hardware NPU)";
         default: return "Unknown";
     }
 }
@@ -51,8 +53,23 @@ inline bool IsHardwareNpuKind(NeuralBackendKind kind) {
     return kind == NeuralBackendKind::QualcommQnnHtp ||
            kind == NeuralBackendKind::MediaTekNeuroPilot ||
            kind == NeuralBackendKind::AppleCoreMlAne ||
+           kind == NeuralBackendKind::AndroidNnapiNpu ||
            kind == NeuralBackendKind::OnnxRuntimeDirectML ||
            kind == NeuralBackendKind::OnnxRuntimeCpu;
+}
+
+// Single source of truth mapping UI/CLI giBackendPref index -> NeuralBackendKind
+inline NeuralBackendKind BackendPrefIndexToKind(int pref) {
+    switch (pref) {
+        case 1: return NeuralBackendKind::VulkanComputeFallback;
+        case 2: return NeuralBackendKind::OnnxRuntimeDirectML;
+        case 3: return NeuralBackendKind::OnnxRuntimeCpu;
+        case 4: return NeuralBackendKind::QualcommQnnHtp;
+        case 5: return NeuralBackendKind::MediaTekNeuroPilot;
+        case 6: return NeuralBackendKind::AppleCoreMlAne;
+        case 7: return NeuralBackendKind::AndroidNnapiNpu;
+        default: return NeuralBackendKind::Auto;
+    }
 }
 
 struct NeuralTensorDesc {
@@ -111,6 +128,7 @@ struct NeuralFeatureStats {
     float lastInferMs = 0.0f;
     float avgInferMs = 0.0f;
     std::string modelSource = "None";
+    std::string activeDeviceDetail;
     std::string fallbackReason;
 };
 

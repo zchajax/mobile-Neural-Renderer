@@ -450,7 +450,7 @@ void RendererApp::RenderFrame() {
         mWeights.Reload(mCtx);
         if (mGiPass) {
             mGiPass->ReloadRuntime(mCtx, &mNeuralRuntime, &mNeuralScheduler,
-                                   static_cast<NeuralBackendKind>(mSettings.giBackendPref));
+                                   BackendPrefIndexToKind(mSettings.giBackendPref));
         }
         mStatusBanner = "Reloaded .mnrw / .onnx neural models cleanly.";
     }
@@ -711,13 +711,17 @@ void RendererApp::RenderFrame() {
             std::snprintf(buf, sizeof(buf), " | %s=%.2fms", pt.name.c_str(), pt.gpuMs);
             passSummary += buf;
         }
-        MNR_LOG_INFO("MNR_PERF scene=%s res=%ux%u->%ux%u giGrid=%ux%u(%s) gtao=%s fps=%.1f cpu=%.2fms gpu=%.2fms%s",
+        const NeuralFeatureStats giSt = mGiPass ? mGiPass->GetFeatureStats() : NeuralFeatureStats{};
+        const std::string giBackendStr = giSt.usingNpuPath
+            ? (!giSt.activeDeviceDetail.empty() ? giSt.activeDeviceDetail : NeuralBackendName(giSt.activeBackend))
+            : std::string("GPU_FP16");
+        MNR_LOG_INFO("MNR_PERF scene=%s res=%ux%u->%ux%u giGrid=%ux%u(%s) giBackend=[%s] npuMs=%.2f gtao=%s fps=%.1f cpu=%.2fms gpu=%.2fms%s",
                      mScene.GetName().c_str(),
                      mTargets.renderExtent.width, mTargets.renderExtent.height,
                      mTargets.displayExtent.width, mTargets.displayExtent.height,
-                     mGiPass ? mGiPass->GetFeatureStats().gridWidth : 0u,
-                     mGiPass ? mGiPass->GetFeatureStats().gridHeight : 0u,
+                     giSt.gridWidth, giSt.gridHeight,
                      mSettings.giUseInt8Lightmap ? "INT8" : "FP16",
+                     giBackendStr.c_str(), giSt.avgInferMs,
                      mSettings.gtaoHalfRes ? "half" : "full",
                      mTimer.GetFps(), mTimer.GetAvgFrameMs(), mProfiler.GetTotalGpuMs(),
                      passSummary.c_str());

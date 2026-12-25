@@ -64,7 +64,7 @@ void PrintHelp() {
         "  --gltf <path>           Load custom glTF 2.0 / .glb scene\n"
         "  --scene <nss|cornell|sponza|materials>  Select built-in benchmark scene\n"
         "  --gi <off|ambient|neural>               Select GI mode (default neural)\n"
-        "  --gi-backend <auto|gpu|dml|cpu>         Select Neural GI runtime backend\n"
+        "  --gi-backend <auto|gpu|dml|cpu|nnapi>   Select Neural GI runtime backend\n"
         "  --gi-grid-scale <high|medium|low>       Select Neural GI coarse grid scale (1/2, 1/3, 1/4)\n"
         "  --gi-int8                               Compress UV2 Lightmap to per-channel INT8 (50%% VRAM)\n"
         "  --gtao-half-res                         Run Mobile Half-Res GTAO with bilateral upsample\n"
@@ -164,6 +164,7 @@ int main(int argc, char** argv) {
             else if (b == "gpu") cfg.initialSettings.giBackendPref = 1;
             else if (b == "dml") cfg.initialSettings.giBackendPref = 2;
             else if (b == "cpu") cfg.initialSettings.giBackendPref = 3;
+            else if (b == "nnapi") cfg.initialSettings.giBackendPref = 7;
         } else if (a == "--gi-sync") {
             cfg.initialSettings.giAsyncPipelined = false;
         } else if (a == "--gi-split") {

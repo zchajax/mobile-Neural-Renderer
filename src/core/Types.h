@@ -112,7 +112,7 @@ struct RenderSettings {
     // Neural GI (NPU-first with automatic Vulkan Compute fallback)
     GiMode giMode = GiMode::NeuralGi;
     float giIntensity = 1.0f;
-    int giBackendPref = 0;       // 0=Auto(NPU->GPU), 1=GPU Fallback, 2=ONNX DirectML, 3=ONNX CPU, 4=QNN, 5=MTK, 6=CoreML
+    int giBackendPref = 0;       // 0=Auto(NPU->GPU), 1=GPU Fallback, 2=ONNX DirectML, 3=ONNX CPU, 4=QNN, 5=MTK, 6=CoreML, 7=Android NNAPI
     bool giAsyncPipelined = true;// True: zero-bubble 3-slot GPU/NPU overlap; False: 0-frame Sync mode
     bool giShowBaselineSplit = false; // When SplitCompare is active, compare Direct/Ambient vs Neural GI
     int giGridScaleMode = 0;     // 0=High (320w / 1/2), 1=Medium (224w / 1/3), 2=Low (160w / 1/4)

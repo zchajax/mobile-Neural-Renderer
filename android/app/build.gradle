@@ -50,7 +50,7 @@ android {
     packagingOptions {
         jniLibs {
             // Never package NDK system stubs into the APK (must resolve from /system/lib64 at runtime)
-            excludes += ['**/libandroid.so', '**/liblog.so']
+            excludes += ['**/libandroid.so', '**/liblog.so', '**/libdl.so']
         }
     }
 

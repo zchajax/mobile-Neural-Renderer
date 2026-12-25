@@ -41,6 +41,7 @@ set(MNR_CORE_SOURCES
     src/neural/NeuralWeightBank.cpp
     src/neural/NeuralJobScheduler.cpp
     src/neural/OnnxRuntimeBackend.cpp
+    src/neural/AndroidNnapiRuntime.cpp
     src/neural/MobileNpuBackends.cpp
     src/passes/ShadowMapPass.cpp
     src/passes/GBufferPbrPass.cpp
@@ -119,8 +120,8 @@ if(MNR_PLATFORM_DESKTOP)
         message(STATUS "MNR: ONNX Runtime SDK not found in ${MNR_ORT_DIR}; Desktop uses Vulkan Compute Fallback")
     endif()
 elseif(MNR_PLATFORM_ANDROID)
-    # Link Android system libraries by short name (-landroid -llog) so AGP never bundles NDK stub .so files
-    target_link_libraries(mnr_core PUBLIC android log)
+    # Link Android system libraries by short name (-landroid -llog -ldl) so AGP never bundles NDK stub .so files
+    target_link_libraries(mnr_core PUBLIC android log dl)
 elseif(MNR_PLATFORM_IOS)
     # MoltenVK is linked at the iOS app target level (ios/CMakeLists.txt)
     target_compile_definitions(mnr_core PUBLIC VK_USE_PLATFORM_IOS_MVK=1 VK_USE_PLATFORM_METAL_EXT=1)

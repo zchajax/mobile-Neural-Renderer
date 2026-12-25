@@ -19,6 +19,8 @@ public:
     virtual const char* GetName() const = 0;
     virtual bool IsAvailable() const = 0;
     virtual std::string GetUnavailableReason() const { return {}; }
+    virtual std::string GetAvailableDetail() const { return "Ready"; }
+    virtual std::string GetActiveDeviceDetail() const { return {}; }
 
     // Load a model artifact from the package; return false to trigger automatic fallback
     virtual bool LoadModel(const NeuralModelPackage& pkg, std::string& outError) = 0;

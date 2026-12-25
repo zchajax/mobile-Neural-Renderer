@@ -109,6 +109,9 @@ NeuralFeatureStats NeuralFeaturePass::GetFeatureStats() const {
     NeuralFeatureStats s = mStats;
     s.lastInferMs = mAtomicLastInferMs.load(std::memory_order_relaxed);
     s.avgInferMs = mAtomicAvgInferMs.load(std::memory_order_relaxed);
+    if (mRuntime) {
+        s.activeDeviceDetail = mRuntime->GetActiveDeviceDetail();
+    }
     return s;
 }
 
@@ -148,11 +151,13 @@ void NeuralFeaturePass::ApplyRuntimePackage(VulkanContext& ctx,
     if (mRuntime && mRuntime->IsModelLoaded()) {
         mStats.activeBackend = mRuntime->GetKind();
         mStats.usingNpuPath = true;
+        mStats.activeDeviceDetail = mRuntime->GetActiveDeviceDetail();
         mStats.fallbackReason.clear();
     } else {
         mRuntime.reset();
         mStats.activeBackend = NeuralBackendKind::VulkanComputeFallback;
         mStats.usingNpuPath = false;
+        mStats.activeDeviceDetail.clear();
         mStats.fallbackReason = fallbackReason;
     }
     mRuntimeInitialized = true;
@@ -191,6 +196,7 @@ void NeuralFeaturePass::EnsureRuntimeMatchesRequest(FrameContext& fc) {
         }
         mStats.activeBackend = NeuralBackendKind::VulkanComputeFallback;
         mStats.usingNpuPath = false;
+        mStats.activeDeviceDetail.clear();
         mStats.fallbackReason = "Runtime error -> GPU Fallback: " + errCopy;
         return;
     }
@@ -330,6 +336,7 @@ void NeuralFeaturePass::ExecuteHostSync(FrameContext& fc) {
         mUseGpuFallbackThisFrame = true;
         mStats.activeBackend = NeuralBackendKind::VulkanComputeFallback;
         mStats.usingNpuPath = false;
+        mStats.activeDeviceDetail.clear();
         mStats.fallbackReason = err;
     } else {
         mAtomicLastInferMs.store(ms, std::memory_order_relaxed);

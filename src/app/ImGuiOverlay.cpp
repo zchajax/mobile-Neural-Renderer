@@ -469,9 +469,10 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                 "ONNX CPU (PC Reference)",
                                 "Qualcomm QNN HTP (Android)",
                                 "MediaTek NeuroPilot (Android)",
-                                "Apple CoreML ANE (iOS)"
+                                "Apple CoreML ANE (iOS)",
+                                "Android NNAPI (Hardware NPU)"
                             };
-                            ImGui::Combo("GI Backend", &settings.giBackendPref, backendItems, 7);
+                            ImGui::Combo("GI Backend", &settings.giBackendPref, backendItems, 8);
                             const char* giScaleItems[] = {
                                 "High (1/2 Res, max 320w)",
                                 "Medium (1/3 Res, max 224w)",
@@ -502,6 +503,11 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                                       ? ImVec4(0.35f, 0.95f, 0.55f, 1.0f)
                                                       : ImVec4(0.45f, 0.80f, 1.00f, 1.0f);
                                 ImGui::TextColored(badgeCol, "Active: %s", NeuralBackendName(t.giStats.activeBackend));
+                                if (!t.giStats.activeDeviceDetail.empty()) {
+                                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.98f, 0.72f, 1.0f));
+                                    ImGui::TextWrapped("NPU: %s", t.giStats.activeDeviceDetail.c_str());
+                                    ImGui::PopStyleColor();
+                                }
                                 if (t.giStats.usingNpuPath) {
                                     ImGui::Text("NPU Infer: %.2f ms (avg %.2f ms) | Grid %ux%u",
                                                 t.giStats.lastInferMs, t.giStats.avgInferMs,
