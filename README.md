@@ -2,7 +2,7 @@
 
 面向**移动端游戏图形与神经渲染（Neural Rendering）研究**的跨平台 Vulkan 1.1 实验底座（Desktop Windows/Linux/macOS + Android Qualcomm/MediaTek + iOS MoltenVK）。
 
-设计目标：**先把实验性渲染与神经渲染特性在轻量透明的底座上跑通、完成 PyTorch 训练与真机性能验证，再以最小摩擦移植进 Unreal Engine 5（RDG）或 Unity 真实游戏项目。**
+设计目标：**先把实验性渲染与神经渲染特性在轻量透明的底座上跑通、完成 PyTorch 训练与真机性能验证，再以最小摩擦移植进 Unreal Engine 5（RDG/NNE）或 Unity 真实游戏项目。**
 
 ---
 
@@ -10,22 +10,21 @@
 
 1. **跨主流平台统一 Vulkan 1.1 基线**
    - **Windows / Linux Desktop**：GLFW + ImGui 实时调试面板，支持 RenderDoc / NVIDIA Nsight 调试标记（`VK_EXT_debug_utils`）。
-   - **Android（高通 Adreno + 联发科 Mali/Immortalis）**：`arm64-v8a` NativeActivity 工程，严格遵守移动端 128B Push Constant 约束与无动态非一致纹理索引规则。
-   - **iOS（Apple GPU via MoltenVK）**：自动启用 `VK_KHR_portability_enumeration` / `VK_KHR_portability_subset`，附带 `CAMetalLayer` Objective-C++ 宿主与 Xcode CMake 工程。
-2. **开机硬件与神经扩展能力探测（`HardwareCapabilities`）**
-   - 自动识别 GPU 架构（TBDR 标志）、`FP16/INT8`、`16BitStorage`、`Subgroup`、`VK_KHR_cooperative_matrix`、`VK_NV/KHR_cooperative_vector`、`VK_ARM_tensors`、`VK_ARM_data_graph`（兼容桌面端 Arm ML Emulation Layer `VK_LAYER_ARM_NG`），并导出 `hardware_caps.json`。
-3. **类 UE5 RDG 的可插拔 Render Graph + 每 Pass GPU 计时**
-   - 所有特性实现为独立 `IRenderPass`，内置 `VkQueryPool` GPU Timestamp 逐 Pass 毫秒级 profiling。
-   - 默认管线直接匹配 UE5 约定：**Reversed-Z 深度**、**Halton(2,3) 亚像素抖动**、**无抖动精确屏幕空间 Motion Vectors**、**可变内部渲染倍率（Render Scale 0.33x~1.0x）**。
-4. **非侵入式 NPU 神经执行底座 + 自动回退（`INeuralRuntime` + `NeuralFeaturePass`）与内置神经特性**
-   - **`NeuralGiPass`（NPU 加速动态 TOD 混合三平面神经全局光照 + GPU 自动回退）**：采用 **GPU 硬件双线性 PRT 三平面（3×64×64 FP16 = 96 KB）+ NPU 32 通道对齐的 `32 -> 64 -> 64 -> 64 -> 3` Residual `Conv1x1` 解码网络（42.8 KB）**，单套权重支持 **05:00~20:00 连续 TOD 太阳动态重光照**（日出→正午→黄昏→夜晚灯笼火光），支持 **3-Slot 异步零气泡并行模式**（3D 共面双边重投影 + 解遮挡/TOD 跳时按需精确补全）和 **0-Frame 同步调试模式**；无 NPU 机型自动无感降级到 `VulkanComputeFallback`（同源 `.mnrw` 权重，`MAE < 0.05/255` 对齐）。
-   - **可扩展多端后端链**：Android 高通 `QNN HTP` / 联发科 `NeuroPilot` / iOS `CoreML ANE` 插件槽位 + Windows PC 端 **ONNX Runtime DirectML / CPU** 实时预览 + 全平台 `VulkanComputeFallback`。
-   - **`NeuralUpscalePass (NSS)`** 与 **`NeuralMaterialMlpPass`**：极轻量时域超分 MLP 与逐像素内联 MLP 模板，支持 UI 一键热重载 `.onnx` / `.mnrw`。
-   - 配套 `python/train_neural_gi.py`（PyTorch CUDA 向量化 4 弹射路径追踪器 + 训练 + FP32/FP16/INT8 量化评估 + 双格式 `.onnx`/`.mnrw` 导出）。
-5. **研究专用工具链**
-   - 实时 **A/B 分屏滑块**、G-Buffer 各通道可视化（Albedo / Normal / Roughness / Motion Vectors / Reversed-Z Depth）与 **误差热力图**。
-   - 一键 **Dump PyTorch 训练数据集**（无损 Float32 `.pfm` HDR Color/Normal/Motion/Depth + `.png` 预览 + `meta.json`）。
-   - **无头（Headless）确定性相机 Benchmark 模式**：同一条相机与动画轨迹可在 RTX、骁龙、天玑、iPhone 上公平复现并导出 `benchmark_frames.csv` 与 `benchmark_summary.json`。
+   - **Android（高通 Adreno + 联发科 Mali/Immortalis）**：`arm64-v8a` NativeActivity 工程，严格遵守移动端 128B Push Constant、16-Sampler 片元基线与无动态非一致纹理索引规则。
+   - **iOS（Apple GPU via MoltenVK）**：自动启用 `VK_KHR_portability_enumeration` / `VK_KHR_portability_subset`，附带 `CAMetalLayer` / `CoreML ANE + IOSurface` 宿主与 Xcode CMake 工程。
+2. **完整移动端 PBR 渲染管线 + 类 UE5 RDG Render Graph**
+   - 内置 `ShadowMapPass (D16 PCF)`、`GBufferPbrPass`（Reversed-Z + 无抖动 Motion Vectors + UV2）、`GtaoPass`（支持半分辨率 LDS 联合双边上采样）、`NeuralGiPass`、`IblPass`（Split-Sum 镜面 IBL + 盒式反射探针）、`TranslucentPass`、`BloomPass` 与 `CompositePass`（ACES/Neutral/Reinhard、A/B 分屏、4× 同像素放大镜、误差热力图）。
+   - 默认关闭神经超分（走标准硬件上采样，以尊重旗舰机原生 MetalFX / GSR / ASR），同时保留 `--mode upscale`（NSS）与 `--mode mlp` 供研究对比。
+3. **NPU 神经执行底座 + 混合 UV2 Neural GI（`NeuralFeaturePass` + `NeuralGiPass`）**
+   - **空间表示**：静态结构采用无串色 **UV2 Lightmap Atlas**（Sponza `3×256²` / Cornell `3×128²`，支持 FP16 或 `--gi-int8` 减半显存），动态物体回退至 **3D Tri-Plane Probe**（`3×64² FP16 = 96 KiB`），共用 32 通道对齐的 `32 → 64 → 64 → 64 → 3` Residual `Conv1x1` 解码器（约 `20.8 KiB` FP16 净参数）。
+   - **分辨率解耦管线**：低分辨率网格推理（High `320w` / Medium `224w` / Low `160w`）→ `GridToTex`（含太阳+天空 R/B 联合 `todTrust` 校验与离散跳时版本号）→ 封顶 `≤ 960×540` 的 `2×2` L2 双边解析 + `4×4` LDS 共面簇稀疏补洞 → 全分辨率轻量上采样合成。
+   - **多端异构运行时**：Android `NNAPI + AHardwareBuffer Zero-Copy`（天玑 NPU 890 已实测）、高通 `QNN HTP` / 联发科 `NeuroPilot` / iOS `CoreML ANE + IOSurface` 插件槽位、Windows `ONNX Runtime DirectML / CPU` 预览，以及全平台 `Vulkan Compute (FP16/FP32)` 自动回退；输出结构化 `MNR_EXEC_TRACE` 取证日志（明确区分物理硬件 NPU、外部运行时与回退次数）。
+4. **统一资产移动端神经纹理压缩实验室（`TextureCompressionLab` — Mobile NTC vs ASTC）**
+   - 12 套 1K CC0 多材质 PBR 资产（金属、塑料、木纹、红砖、大理石、织物、皮革），统一 `.mntc` 资产（12 套共 **`7.17 MiB / 4.78 bpp`**，比 ASTC 8×8 小 40.3%），同一资产支持三种运行路径：
+     - **`NTC-Streaming`**：NPU / GPU 预解码至未压缩 `2D_ARRAY` 缓存（Mip0 `160 MiB` / Mip1 `40 MiB` / Mip2 `10 MiB`）。
+     - **`NTC-Transcode`（移动端推荐）**：单材质 `1-Layer` 临时图解码 + GPU 在线块压缩为原生硬件格式（移动端 `ETC2_SRGB + EAC_R11G11`，PC 端 `BC1_SRGB + BC5_RG`；Mip0 **`32 MiB`** / Mip1 **`8 MiB`** / Mip2 **`2 MiB`**），内置 Vulkan GPU Timestamp 分段计时（Decode / MipGen / BlockEncode+Copy）。
+     - **`NTC-Inline`（零缓存片元内联）**：无解码贴图缓存、无预解码阶段（约 `7.17 MiB` 活动 Latent + 权重），支持 64 宽（`10,752 MACs/px`）与 **Fast 32 宽**（`2,304 MACs/px`，**`4.67×` 更低 MAC**）。
+   - 支持 **生产预算模式（`--tex-budget` / `tex_budget=1`）**：不预载 `192 MiB` Raw 参考图（开分屏/热力图/放大镜时按需懒加载、关闭即释），并在 `NTC-Transcode` 烘焙后自动释放 `.mntc`/权重/NPU 临时资源，实现真正的零残留显存测量。
 
 ---
 
@@ -37,54 +36,62 @@
 # 一键编译（自动使用系统或 .tools/ 便携版 CMake + Visual Studio MSVC）
 .\scripts\build_windows.ps1 -Config Release
 
-# 交互模式运行（内置 4 套经典图形学测试场，可按 1-4 键或面板下拉切换）
+# 交互模式运行（按 1-5 切换 5 个内置测试场）
 .\build\windows\Release\MobileNeuralRenderer.exe
 
-# 指定经典测试场运行（nss / cornell / sponza / materials）并体验 TOD 动态 NPU Neural GI
-.\build\windows\Release\MobileNeuralRenderer.exe --scene sponza --gi neural --tod
+# 体验 Sponza 动态 TOD Neural GI（支持 DirectML 预览 / GPU FP16 / 同步对照）
 .\build\windows\Release\MobileNeuralRenderer.exe --scene sponza --gi neural --tod-hour 17.4 --gi-backend dml
 .\build\windows\Release\MobileNeuralRenderer.exe --scene cornell --gi neural --gi-split
 
-# 加载自定义 glTF 2.0 / .glb 场景（如 Khronos Sponza / Bistro / DamagedHelmet）
-.\build\windows\Release\MobileNeuralRenderer.exe --gltf path\to\Sponza.glb --scale 0.5
+# 体验 Texture Compression Lab（ASTC vs NTC-Streaming / NTC-Transcode / NTC-Inline）
+.\build\windows\Release\MobileNeuralRenderer.exe --scene texlab --scale 1.0 --tex-mode ntc_transcode --tex-split
+.\build\windows\Release\MobileNeuralRenderer.exe --scene texlab --scale 1.0 --tex-mode ntc_transcode --tex-budget
+.\build\windows\Release\MobileNeuralRenderer.exe --scene texlab --scale 1.0 --tex-mode ntc_inline --ntc-inline-fast --tex-budget
 
-# 无头确定性基准测试 + 对比 ONNX DirectML (NPU预览) vs Vulkan Compute (GPU回退)
-.\build\windows\Release\MobileNeuralRenderer.exe --headless --width 1280 --height 720 --scale 0.5 `
-    --scene cornell --gi neural --gi-backend dml --gi-split --frames 12 --screenshot outputs\cornell_gi_split.png
+# 自动化回归测试（画质、闪烁、GI-01 同进程跳时、SYS-01 后端命中/回退、NTC-01/02 预算与时间戳 + 4K 预算）
+.\.venv\Scripts\python.exe python\verify_renderer.py --full
 ```
 
-交互快捷键（UE5 Viewport 风格）：鼠标右键/左键拖拽原地旋转视角、`WASD`+`QE` 3D 飞行（`Shift` 加速）、**右键+滚轮**调飞行速度、`Alt+左键` 绕焦点公转、`Alt+右键` 平滑缩放、中键平移、**`F` 聚焦重置视角**、**`1-4` 切换经典测试场景**、**`V` 开关 A/B 分屏**、**`Z` 开关 4× 对比放大镜**、**`H` 隐藏/显示面板**、`ESC` 退出。
+交互快捷键（UE5 Viewport 风格）：鼠标右键/左键拖拽原地旋转、`WASD`+`QE` 3D 飞行（`Shift` 加速）、**右键+滚轮**调飞行速度、`Alt+左键` 绕焦点公转、`Alt+右键` 缩放、中键平移、**`F` 重置视角**、**`1-5` 切换内置场景**、**`V` A/B 分屏**、**`Z` 4× 对比放大镜**、**`H` 隐藏/显示面板**、`ESC` 退出。
 
-### 2. PyTorch CUDA 路径追踪真值 → 导出 `.onnx` + `.mnrw` → 实时推理闭环
+### 2. PyTorch 训练、离线评测与资产导出
 
 ```powershell
-# 使用 RTX GPU 4 弹射路径追踪采样本 + 训练 Neural GI + 量化评测 + 同源导出 .onnx / .mnrw
-.\.venv\Scripts\python.exe python\train_neural_gi.py --scene all --samples 160000 --spp 512 --epochs 100
+# Neural GI：从当前渲染器导出精确 UV2 布局 -> 4 弹射路径追踪采样 -> 训练并导出 .onnx / .mnrw
+.\.venv\Scripts\python.exe python\train_neural_gi.py --scene all --pools 24 --spp 512 --val-spp 512 --epochs 120
 
-# 启动渲染器（自动加载 assets/weights/default_*_gi.onnx 与 .mnrw），或在 Neural 面板一键热重载
-.\build\windows\Release\MobileNeuralRenderer.exe --scene cornell --gi neural
+# Mobile NTC：下载/编码 CC0 PBR 与 ASTC 基线 -> 训练统一 .mntc + 64 宽解码器 + 自动蒸馏 Fast32
+.\.venv\Scripts\python.exe python\fetch_ntc_assets.py
+.\.venv\Scripts\python.exe python\train_ntc.py
+
+# 仅评估全路径离线指标矩阵（ASTC 10x10 + NTC-64 Mip0/1/2 + Fast32 Mip0/1/2）并写入 manifest.json
+.\.venv\Scripts\python.exe python\eval_ntc_matrix.py
 ```
 
-### 3. Android 真机编译（高通 Adreno / 联发科 Mali）
+### 3. Android 真机编译与测试（天玑 / 骁龙）
 
-1. 用 **Android Studio** 打开 `android/` 目录（要求 Android SDK 31+、NDK r21+、CMake 3.20+）。
-2. 连接骁龙或天玑真机，点击 **Run** 即可自动编译 `arm64-v8a` 并打包 SPIR-V 着色器到 APK。
-3. 可通过 `.\scripts\build_android.ps1 -PushWeights assets\weights\upscaler.mnrw` 推送新训练权重到手机热加载。
+```powershell
+# 构建 arm64-v8a Debug APK（使用隔离工具链，不修改全局环境变量）
+.\scripts\build_and_run_android.ps1 -NoLaunch
 
-### 4. iOS 真机编译（Apple GPU via MoltenVK）
+# 通过 Intent 参数直启 TexLab 生产预算模式（NTC-Transcode NPU 890 -> HW ETC2/EAC）
+adb shell am start -S -n com.mnr.renderer/android.app.NativeActivity `
+  --es scene texlab --es tex_mode ntc_transcode --es ntc_backend npu --es ntc_mip 0 `
+  --es tex_budget 1 --es scale 1.0 --es show_ui 0 --es view final
+```
 
-在 macOS 上安装 Xcode 与 LunarG Vulkan SDK（含 `MoltenVK.xcframework`）：
+天玑 9400 历史真机基线与复现记录见 [docs/benchmarks/d9400_ntc_fbeb8bb.md](docs/benchmarks/d9400_ntc_fbeb8bb.md)。
+
+### 4. iOS 真机编译（Apple GPU via MoltenVK + CoreML ANE）
 
 ```bash
 MOLTENVK_XCFRAMEWORK=/path/to/MoltenVK.xcframework ./scripts/build_ios.sh
-# 打开生成的 build/ios/MNRiOSApp.xcodeproj，配置签名后部署到 iPhone
 ```
 
 ---
 
-## 如何扩展一个新的实验性 Pass（面向后续移植到 UE5 RDG）
+## 扩展新 Pass（面向 UE5 RDG / NNE 移植）
 
-1. 在 `src/passes/` 下新建类继承 `mnr::IRenderPass`（参考 `NeuralMaterialMlpPass.h/.cpp`）。
-2. 在 `shaders/` 下编写对应的 `.comp` / `.vert` / `.frag`，CMake 会自动编译为 SPIR-V 并打包到桌面/Android/iOS。
-3. 在 `RendererApp::Initialize()` 中调用 `mGraph.AddPass<MyExperimentalPass>()` 注册即可自动接入 RenderDoc 标记与 GPU Timestamp 计时。
-4. 详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 中的 **UE5 RDG 移植对照表**。
+1. 在 `src/passes/` 下继承 `mnr::IRenderPass`（或 `mnr::NeuralFeaturePass` 接入多端 NPU 底座）。
+2. 在 `shaders/` 下编写 `.comp` / `.vert` / `.frag`，CMake 自动编译并校验 SPIR-V 1.1。
+3. 在 `RendererApp::Initialize()` 注册 `mGraph.AddPass<MyPass>()` 即可自动接入 RenderDoc 标记与 GPU Timestamp 计时，详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。

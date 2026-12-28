@@ -34,10 +34,10 @@ ios/build/
 DerivedData/
 
 # Research outputs & dumps (keep repo lean)
-dumps/
-benchmarks/
-outputs/
-captures/
+/dumps/
+/benchmarks/
+/outputs/
+/captures/
 *.pfm
 *.exr
 *.mnrw
