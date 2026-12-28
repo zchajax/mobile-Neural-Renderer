@@ -190,7 +190,7 @@ def main() -> int:
 
         sheet_path = work_dir / "contact_sheet.png"
         build_contact_sheet(tiles, sheet_path, cols=4)
-        print(f"  Saved 4x5 visual contact sheet -> {sheet_path}")
+        print(f"  Saved 4x6 visual contact sheet -> {sheet_path}")
 
         print("\n=== 2. Quantitative Visual & AO/GI Sanity Gates ===")
         for fname, arr in imgs.items():
@@ -443,6 +443,82 @@ def main() -> int:
             failures, "TexLab: NTC Low-End Mip1 (512px) direct decode",
             psnr_ntc_m1_raw >= 30.0,
             f"Mip1(512px) vs Raw={psnr_ntc_m1_raw:.2f} dB (need >= 30 dB)",
+        )
+
+        # 4f. Route 2 (NTC-Transcode -> HW BC1/BC5 32 MB / 8 MB) & Route 1 (NTC-Inline -> Zero-Cache 7.17 MB)!
+        tl_tr_gpu_p = work_dir / "texlab_cu_ntc_transcode.png"
+        tl_tr_npu_p = work_dir / "texlab_cu_ntc_transcode_npu.png"
+        tl_tr_m1_p = work_dir / "texlab_cu_ntc_transcode_mip1.png"
+        tl_in64_p = work_dir / "texlab_cu_ntc_inline64.png"
+        tl_in64_f32_p = work_dir / "texlab_cu_ntc_inline64_fp32.png"
+        tl_in32_p = work_dir / "texlab_cu_ntc_inline32.png"
+        tl_in64_err_p = work_dir / "texlab_cu_ntc_inline64_err.png"
+        tl_in64_split_p = work_dir / "texlab_cu_ntc_inline64_split.png"
+        run_capture(exe, tl_tr_gpu_p, ["--scene", "texlab", "--tex-mode", "ntc_transcode", "--ntc-backend", "gpu", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_tr_npu_p, ["--scene", "texlab", "--tex-mode", "ntc_transcode", "--ntc-backend", "npu", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_tr_m1_p, ["--scene", "texlab", "--tex-mode", "ntc_transcode", "--ntc-backend", "gpu", "--ntc-mip", "1", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_in64_p, ["--scene", "texlab", "--tex-mode", "ntc_inline", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_in64_f32_p, ["--scene", "texlab", "--tex-mode", "ntc_inline", "--no-fp16", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_in32_p, ["--scene", "texlab", "--tex-mode", "ntc_inline", "--ntc-inline-fast", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_in64_err_p, ["--scene", "texlab", "--tex-mode", "ntc_inline", "--cam", texlab_cam, "--view", "texerr"], scale=1.0, frames=6)
+        run_capture(exe, tl_in64_split_p, ["--scene", "texlab", "--tex-mode", "ntc_inline", "--tex-split", "--cam", texlab_cam], scale=1.0, frames=6)
+        tr_gpu = load_rgb01(tl_tr_gpu_p)
+        tr_npu = load_rgb01(tl_tr_npu_p)
+        tr_m1 = load_rgb01(tl_tr_m1_p)
+        in64 = load_rgb01(tl_in64_p)
+        in64_f32 = load_rgb01(tl_in64_f32_p)
+        in32 = load_rgb01(tl_in32_p)
+        in64_err = load_rgb01(tl_in64_err_p)
+        in64_split = load_rgb01(tl_in64_split_p)
+        psnr_tr_raw = compute_psnr(raw_t, tr_gpu)
+        psnr_tr_vs_stream = compute_psnr(ntc_gpu, tr_gpu)
+        psnr_tr_npu_par = compute_psnr(tr_gpu, tr_npu)
+        psnr_tr_m1_raw = compute_psnr(raw_t, tr_m1)
+        psnr_in64_raw = compute_psnr(raw_t, in64)
+        psnr_in64_vs_stream = compute_psnr(ntc_gpu, in64)
+        psnr_in64_fp16_par = compute_psnr(in64, in64_f32)
+        psnr_in32_raw = compute_psnr(raw_t, in32)
+        in64_heat_delta = float((in64_err[:, :, 0] + in64_err[:, :, 1]).mean() - (err_raw[:, :, 0] + err_raw[:, :, 1]).mean())
+        w_half = in64_split.shape[1] // 2
+        in64_split_left_psnr = compute_psnr(raw_t[:, :w_half - 4], in64_split[:, :w_half - 4])
+        check_gate(
+            failures, "TexLab: NTC-Transcode (HW BC1/BC5 32MB) shaded quality",
+            psnr_tr_raw >= 33.0 and psnr_tr_vs_stream >= 38.0 and psnr_tr_npu_par >= 48.0,
+            f"vs Raw={psnr_tr_raw:.2f} dB, vs Streaming={psnr_tr_vs_stream:.2f} dB, NPUvsGPU={psnr_tr_npu_par:.2f} dB",
+        )
+        check_gate(
+            failures, "TexLab: NTC-Inline A/B split left matches Raw GT",
+            in64_split_left_psnr >= 45.0,
+            f"left_half PSNR={in64_split_left_psnr:.2f} dB (need >= 45 dB)",
+        )
+        check_gate(
+            failures, "TexLab: NTC-Transcode Mip1 (8MB HW) quality",
+            psnr_tr_m1_raw >= 29.0,
+            f"Mip1 HW vs Raw={psnr_tr_m1_raw:.2f} dB (need >= 29 dB)",
+        )
+        def box3(x: np.ndarray) -> np.ndarray:
+            return (
+                x[0:-2, 0:-2] + x[0:-2, 1:-1] + x[0:-2, 2:]
+                + x[1:-1, 0:-2] + x[1:-1, 1:-1] + x[1:-1, 2:]
+                + x[2:, 0:-2] + x[2:, 1:-1] + x[2:, 2:]
+            ) / 9.0
+
+        psnr_in64_box_st = compute_psnr(box3(ntc_gpu), box3(in64))
+        psnr_in32_box_raw = compute_psnr(box3(raw_t), box3(in32))
+        check_gate(
+            failures, "TexLab: NTC-Inline 64-Wide (Zero-Cache 7.17MB) quality & parity",
+            psnr_in64_raw >= 29.0 and psnr_in64_box_st >= 35.0 and psnr_in64_fp16_par >= 55.0,
+            f"px vs Raw={psnr_in64_raw:.2f} dB, box3 vs Streaming={psnr_in64_box_st:.2f} dB (nearest vs trilinear), FP16vsFP32={psnr_in64_fp16_par:.2f} dB",
+        )
+        check_gate(
+            failures, "TexLab: NTC-Inline Fast 32-Wide (4.75x Lighter) quality",
+            psnr_in32_raw >= 28.0 and psnr_in32_box_raw >= 33.5,
+            f"px vs Raw={psnr_in32_raw:.2f} dB, box3 vs Raw={psnr_in32_box_raw:.2f} dB",
+        )
+        check_gate(
+            failures, "TexLab: NTC-Inline compression error heatmap active",
+            in64_heat_delta > 0.08,
+            f"warm_delta={in64_heat_delta:+.4f} (need > +0.08)",
         )
 
         if args.full:

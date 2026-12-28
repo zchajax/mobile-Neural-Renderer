@@ -388,11 +388,126 @@ def export_shared_decoder(mlp: NtcSharedDecoder) -> None:
     print(f"[Export] Shared decoder ONNX ({onnx_path.stat().st_size/1024:.1f} KB) -> {onnx_path}")
 
 
+def read_mntc_file(path: Path, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Read a quantized INT4 .mntc file back into dequantized FP32 grids + affine vectors."""
+    blob = path.read_bytes()
+    if len(blob) < 128 or blob[:4] != MNTC_MAGIC:
+        raise ValueError(f"Invalid MNTC header in {path}")
+    hdr = struct.unpack("<15I8f8f", blob[4:128])
+    scale = torch.tensor(hdr[15:23], dtype=torch.float32, device=device)
+    bias = torch.tensor(hdr[23:31], dtype=torch.float32, device=device)
+    g0_bytes = G0_RES * G0_RES * G0_CH // 2
+    g1_bytes = G1_RES * G1_RES * G1_CH // 2
+    g2_bytes = G2_RES * G2_RES * G2_CH // 2
+    raw = np.frombuffer(blob[128 : 128 + g0_bytes + g1_bytes + g2_bytes], dtype=np.uint8)
+
+    def unpack(arr: np.ndarray, res: int, ch: int) -> torch.Tensor:
+        lo = (arr & 0x0F).astype(np.float32)
+        hi = ((arr >> 4) & 0x0F).astype(np.float32)
+        q = np.empty(arr.size * 2, dtype=np.float32)
+        q[0::2] = lo
+        q[1::2] = hi
+        vals = (q / 15.0) * 2.0 - 1.0
+        return torch.from_numpy(vals.reshape(res, res, ch).transpose(2, 0, 1).copy()).to(device)
+
+    g0 = unpack(raw[:g0_bytes], G0_RES, G0_CH)
+    g1 = unpack(raw[g0_bytes : g0_bytes + g1_bytes], G1_RES, G1_CH)
+    g2 = unpack(raw[g0_bytes + g1_bytes :], G2_RES, G2_CH)
+    return g0, g1, g2, scale, bias
+
+
+class NtcFast32Decoder(nn.Module):
+    """Distilled 32-wide Residual MLP (32->32->32->8, 2304 MACs/px = 4.75x lighter than 64-wide)
+    operating on the EXACT SAME unified .mntc INT4 latents for zero-cache mobile NTC-Inline shading."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.l1 = nn.Linear(32, 32)
+        self.l2 = nn.Linear(32, 32)
+        self.l3 = nn.Linear(32, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h1 = F.relu(self.l1(x))
+        h2 = F.relu(self.l2(h1) + h1)
+        return self.l3(h2)
+
+
+def distill_fast32_decoder(slots: List[str], device: torch.device, steps: int = 2400) -> Path:
+    """Distill the 32-wide mobile inline MLP directly against existing frozen .mntc latents + ground truth."""
+    print(f"\n=== Distilling Fast 32-Wide Mobile Inline Decoder ({steps} steps, 4.75x fewer MACs/px) ===")
+    w_ch = torch.tensor([5.0, 5.0, 5.0, 1.5, 1.5, 1.4, 1.8, 1.1], device=device)
+    data = {}
+    for s in slots:
+        g0, g1, g2, std_y, mean_y = read_mntc_file(NTC_DIR / f"{s}.mntc", device)
+        mips, ref_nor = load_material_mips(s, device)
+        data[s] = (g0, g1, g2, std_y, mean_y, mips, ref_nor)
+
+    fast = NtcFast32Decoder().to(device)
+    opt = torch.optim.Adam(fast.parameters(), lr=8e-3)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=2e-4)
+    t0 = time.time()
+    for step in range(steps):
+        opt.zero_grad(set_to_none=True)
+        batch = [slots[(step * 4 + k) % len(slots)] for k in range(4)]
+        tot = 0.0
+        for s in batch:
+            g0, g1, g2, std_y, mean_y, mips, _ = data[s]
+            y0 = torch.randint(0, 1024, (32768,), device=device)
+            x0 = torch.randint(0, 1024, (32768,), device=device)
+            f0 = gather_ntc_features(g0, g1, g2, y0, x0, mip_level=0, qmode="eval")
+            d0 = (fast(f0) * std_y + mean_y) - mips[0][y0, x0]
+            l0 = ((d0 * d0) * w_ch).mean() + 0.04 * (d0.abs() * w_ch).mean()
+
+            y1 = torch.randint(0, 512, (6144,), device=device)
+            x1 = torch.randint(0, 512, (6144,), device=device)
+            f1 = gather_ntc_features(g0, g1, g2, y1, x1, mip_level=1, qmode="eval")
+            d1 = (fast(f1) * std_y + mean_y) - mips[1][y1, x1]
+            l1 = ((d1 * d1) * w_ch).mean() + 0.04 * (d1.abs() * w_ch).mean()
+
+            y2 = torch.randint(0, 256, (1536,), device=device)
+            x2 = torch.randint(0, 256, (1536,), device=device)
+            f2 = gather_ntc_features(g0, g1, g2, y2, x2, mip_level=2, qmode="eval")
+            d2 = (fast(f2) * std_y + mean_y) - mips[2][y2, x2]
+            l2 = ((d2 * d2) * w_ch).mean() + 0.04 * (d2.abs() * w_ch).mean()
+            tot = tot + (l0 + 0.25 * l1 + 0.08 * l2)
+        (tot / len(batch)).backward()
+        opt.step()
+        sched.step()
+        if (step + 1) % 600 == 0 or step == steps - 1:
+            print(f"  fast32 step {step+1:4d}/{steps} | loss={tot.item()/len(batch):.5f} | elapsed={time.time()-t0:.1f}s")
+
+    tensors = [
+        ("W1", fast.l1.weight.detach().float().cpu().numpy().reshape(-1).tolist()),  # [32, 32]
+        ("b1", fast.l1.bias.detach().float().cpu().numpy().reshape(-1).tolist()),    # [32]
+        ("W2", fast.l2.weight.detach().float().cpu().numpy().reshape(-1).tolist()),  # [32, 32]
+        ("b2", fast.l2.bias.detach().float().cpu().numpy().reshape(-1).tolist()),    # [32]
+        ("W3", fast.l3.weight.detach().float().cpu().numpy().reshape(-1).tolist()),  # [8, 32]
+        ("b3", fast.l3.bias.detach().float().cpu().numpy().reshape(-1).tolist()),    # [8]
+    ]
+    out_path = NTC_DIR / "ntc_shared_decoder_fast32.mnrw"
+    save_mnrw(str(out_path), tensors)
+
+    fast.eval()
+    albs, nors, orms = [], [], []
+    for s in slots:
+        g0, g1, g2, std_y, mean_y, mips, ref_nor = data[s]
+        met, _ = evaluate_material(g0, g1, g2, fast, mips, ref_nor, std_y, mean_y, device)
+        albs.append(met["albedo_psnr_db"])
+        nors.append(met["normal_ang_err_deg"])
+        orms.append(met["orm_psnr_db"])
+    print(f"[Export] Fast32 MNRW ({out_path.stat().st_size/1024:.2f} KB) -> {out_path} | "
+          f"Avg Alb={np.mean(albs):.2f} dB, Nor={np.mean(nors):.2f} deg, ORM={np.mean(orms):.2f} dB")
+    return out_path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train Unified Mobile NTC (.mntc) + Single-Graph NPU Decoder.")
     parser.add_argument("--joint-steps", type=int, default=2600, help="Joint shared-decoder training steps (default 2600)")
     parser.add_argument("--refine-steps", type=int, default=1600, help="Per-material frozen-decoder INT4 refine steps (default 1600)")
     parser.add_argument("--encode-slot", type=str, default="", help="Encode a single new material slot against existing frozen decoder")
+    parser.add_argument("--distill-fast32", action="store_true", help="Distill 32-wide mobile inline weights from existing .mntc files and exit")
+    parser.add_argument("--skip-fast32", action="store_true", help="Skip automatic fast32 mobile inline distillation after full retrain")
+    parser.add_argument("--fast32-steps", type=int, default=2400, help="Distillation steps for --distill-fast32 (default 2400)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -404,6 +519,9 @@ def main() -> int:
     slots = [m["slot"] for m in manifest.get("materials", [])]
     if not args.encode_slot and not slots:
         raise FileNotFoundError(f"Missing or empty manifest: {manifest_path}")
+    if args.distill_fast32:
+        distill_fast32_decoder(slots, device, steps=args.fast32_steps)
+        return 0
 
     # Balanced perceptual channel weights (remember Normal XY is [-1,1] = 2x range -> 4x MSE scale!)
     W_CH = torch.tensor([5.0, 5.0, 5.0, 1.5, 1.5, 1.4, 1.8, 1.1], device=device)
@@ -614,6 +732,8 @@ def main() -> int:
               f"Alb={s_ntc['avg_albedo_psnr_db']:5.2f} dB, Nor={s_ntc['avg_normal_ang_err_deg']:.2f} deg, ORM={s_ntc['avg_orm_psnr_db']:5.2f} dB "
               f"(Mip1 Alb={s_ntc['avg_mip1_albedo_psnr_db']:.2f} dB)")
         print(f"Total encoding time for 12 materials: {time.time()-t0:.1f}s")
+        if not args.skip_fast32:
+            distill_fast32_decoder(slots, device, steps=args.fast32_steps)
     return 0
 
 
