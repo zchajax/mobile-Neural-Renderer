@@ -129,6 +129,7 @@ private:
     TextureCompressionMode mLastTexCompressionMode = TextureCompressionMode::Uncompressed;
     int mLastNtcBackendPref = 0;
     int mLastNtcTargetMip = 0;
+    bool mLastNtcInlineFast32 = false;
     bool mLastUseFp16Hint = true;
     bool mLastGtaoEnabled = true;
     bool mLastShadowsEnabled = true;

@@ -185,6 +185,14 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
             else if (texMode == "astc6x6") s.texCompressionMode = mnr::TextureCompressionMode::Astc6x6;
             else if (texMode == "astc8x8") s.texCompressionMode = mnr::TextureCompressionMode::Astc8x8;
             else if (texMode == "ntc" || texMode == "ntc_streaming") s.texCompressionMode = mnr::TextureCompressionMode::NtcStreaming;
+            else if (texMode == "ntc_transcode" || texMode == "transcode") s.texCompressionMode = mnr::TextureCompressionMode::NtcTranscode;
+            else if (texMode == "ntc_inline" || texMode == "inline") s.texCompressionMode = mnr::TextureCompressionMode::NtcInline;
+
+            const std::string inlineFast = readExtra(intent, midGetStr, "ntc_inline_fast");
+            if (inlineFast == "1" || inlineFast == "true") s.ntcInlineFast32 = true;
+
+            const std::string fp16Str = readExtra(intent, midGetStr, "fp16");
+            if (fp16Str == "0" || fp16Str == "false") s.useFp16Hint = false;
 
             const std::string ntcBe = readExtra(intent, midGetStr, "ntc_backend");
             if (ntcBe == "auto") s.ntcBackendPref = 0;
@@ -241,9 +249,9 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
                     outCam.camPitch = v[5];
                 }
             }
-            if (!scene.empty() || !texMode.empty() || !ntcBe.empty() || !ntcMip.empty()) {
-                MNR_LOG_INFO("Android Intent overrides: scene='%s' tex_mode='%s' ntc_backend='%s' ntc_mip='%s' scale='%s' split='%s' loupe='%s'",
-                             scene.c_str(), texMode.c_str(), ntcBe.c_str(), ntcMip.c_str(),
+            if (!scene.empty() || !texMode.empty() || !ntcBe.empty() || !ntcMip.empty() || !inlineFast.empty()) {
+                MNR_LOG_INFO("Android Intent overrides: scene='%s' tex_mode='%s' ntc_backend='%s' ntc_mip='%s' inline_fast='%s' scale='%s' split='%s' loupe='%s'",
+                             scene.c_str(), texMode.c_str(), ntcBe.c_str(), ntcMip.c_str(), inlineFast.c_str(),
                              scale.c_str(), split.c_str(), loupe.c_str());
             }
         }

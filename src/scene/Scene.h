@@ -67,7 +67,8 @@ public:
                                   int ntcBackendPref = 0,
                                   int ntcTargetMip = 0,
                                   bool allowFp16Compute = true,
-                                  bool forceNtcRedecode = false);
+                                  bool forceNtcRedecode = false,
+                                  bool ntcInlineFast32 = false);
 
     // Reloads .mntc / shared NTC decoder weights from disk (used by Hot-Reload button)
     bool ReloadNtcAssets(VulkanContext& ctx,
@@ -75,7 +76,8 @@ public:
                          NeuralJobScheduler* scheduler,
                          int ntcBackendPref,
                          int ntcTargetMip,
-                         bool allowFp16Compute);
+                         bool allowFp16Compute,
+                         bool ntcInlineFast32 = false);
 
     void Update(float dt, bool animate);
     void SetDeterministicTime(float timeSec);
@@ -88,6 +90,7 @@ public:
     const PbrTextureArraySet& GetReferencePbrArraySet() const;
     const std::vector<PbrMaterialMeta>& GetPbrLabMaterials() const { return mPbrLabMaterials; }
     TextureCompressionMode GetActiveTexCompressionMode() const { return mActiveTexMode; }
+    const NtcDecoder& GetNtcDecoder() const { return mNtcDecoder; }
     const NtcDecodeStats& GetNtcDecodeStats() const { return mNtcDecoder.GetStats(); }
     bool HasPbrLabMaterials() const { return !mPbrLabMaterials.empty(); }
     const std::string& GetName() const { return mSceneName; }
@@ -133,6 +136,8 @@ private:
     int mLastNtcBackendPref = -1;
     int mLastNtcTargetMip = -1;
     bool mLastNtcAllowFp16 = true;
+    bool mLastNtcInlineFast32 = false;
+    TextureCompressionMode mLastNtcDecodedMode = TextureCompressionMode::Uncompressed;
     TextureCompressionMode mActiveTexMode = TextureCompressionMode::Uncompressed;
     std::vector<PbrMaterialMeta> mPbrLabMaterials;
     std::vector<GiPrimitiveLayout> mGiPrimitives;

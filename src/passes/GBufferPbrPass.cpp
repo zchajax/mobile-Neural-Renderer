@@ -1,4 +1,5 @@
 #include "passes/GBufferPbrPass.h"
+#include "core/FileSystem.h"
 #include "rhi/VulkanPipeline.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
@@ -141,14 +142,28 @@ void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets
     dsl.pBindings = bindings;
     MNR_VK_CHECK(vkCreateDescriptorSetLayout(ctx.GetDevice(), &dsl, nullptr, &mDescLayout));
 
+    // Set 1 layout for Zero-Cache NTC-Inline fragment decoder (0 extra samplers — stays at Vulkan 1.1 16-sampler floor!)
+    VkDescriptorSetLayoutBinding ntcB[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        ntcB[i].binding = i;
+        ntcB[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        ntcB[i].descriptorCount = 1;
+        ntcB[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo ntcDsl{};
+    ntcDsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    ntcDsl.bindingCount = 3;
+    ntcDsl.pBindings = ntcB;
+    MNR_VK_CHECK(vkCreateDescriptorSetLayout(ctx.GetDevice(), &ntcDsl, nullptr, &mNtcInlineDescLayout));
+
     VkDescriptorPoolSize sizes[3] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxFramesInFlight},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFramesInFlight * (Scene::kMaxTextures + 7)},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxFramesInFlight}
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxFramesInFlight + 6}
     };
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = kMaxFramesInFlight;
+    dpci.maxSets = kMaxFramesInFlight + 2;
     dpci.poolSizeCount = 3;
     dpci.pPoolSizes = sizes;
     MNR_VK_CHECK(vkCreateDescriptorPool(ctx.GetDevice(), &dpci, nullptr, &mDescPool));
@@ -160,6 +175,17 @@ void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets
     dsai.descriptorSetCount = kMaxFramesInFlight;
     dsai.pSetLayouts = layouts;
     MNR_VK_CHECK(vkAllocateDescriptorSets(ctx.GetDevice(), &dsai, mDescSets));
+
+    VkDescriptorSetLayout ntcLayouts[2] = {mNtcInlineDescLayout, mNtcInlineDescLayout};
+    VkDescriptorSet ntcSets[2]{};
+    VkDescriptorSetAllocateInfo ntcAi{};
+    ntcAi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ntcAi.descriptorPool = mDescPool;
+    ntcAi.descriptorSetCount = 2;
+    ntcAi.pSetLayouts = ntcLayouts;
+    MNR_VK_CHECK(vkAllocateDescriptorSets(ctx.GetDevice(), &ntcAi, ntcSets));
+    mNtcInlineDescSetQuality = ntcSets[0];
+    mNtcInlineDescSetFast32 = ntcSets[1];
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         mFrameUbos[i] = rhi::CreateBuffer(ctx, sizeof(FrameUniformsGpu),
@@ -195,6 +221,7 @@ void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets
     pcr.offset = 0;
     pcr.size = sizeof(uint32_t) * 2; // { objectIndex, forceRef }
     mPipelineLayout = rhi::CreatePipelineLayout(ctx, {mDescLayout}, {pcr});
+    mNtcInlinePipelineLayout = rhi::CreatePipelineLayout(ctx, {mDescLayout, mNtcInlineDescLayout}, {pcr});
 
     rhi::GraphicsPipelineDesc pd{};
     pd.vertSpvPath = "shaders/gbuffer_pbr.vert.spv";
@@ -208,6 +235,24 @@ void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets
     pd.vertexBindings = {Vertex::GetBindingDesc()};
     pd.vertexAttributes = Vertex::GetAttributeDescs();
     mPipeline = rhi::CreateGraphicsPipeline(ctx, pd);
+
+    std::vector<uint8_t> spvProbe;
+    rhi::GraphicsPipelineDesc ntcPd = pd;
+    ntcPd.layout = mNtcInlinePipelineLayout;
+    if (FileSystem::ReadBinary("shaders/gbuffer_pbr_ntc_inline.frag.spv", spvProbe)) {
+        ntcPd.fragSpvPath = "shaders/gbuffer_pbr_ntc_inline.frag.spv";
+        mNtcInlineFp32Pipeline = rhi::CreateGraphicsPipeline(ctx, ntcPd);
+    }
+    if (ctx.GetCaps().supportsFloat16 &&
+        FileSystem::ReadBinary("shaders/gbuffer_pbr_ntc_inline_fp16.frag.spv", spvProbe)) {
+        ntcPd.fragSpvPath = "shaders/gbuffer_pbr_ntc_inline_fp16.frag.spv";
+        mNtcInlineFp16Pipeline = rhi::CreateGraphicsPipeline(ctx, ntcPd);
+    }
+    if (ctx.GetCaps().supportsFloat16 &&
+        FileSystem::ReadBinary("shaders/gbuffer_pbr_ntc_inline_fast32_fp16.frag.spv", spvProbe)) {
+        ntcPd.fragSpvPath = "shaders/gbuffer_pbr_ntc_inline_fast32_fp16.frag.spv";
+        mNtcInlineFast32Fp16Pipeline = rhi::CreateGraphicsPipeline(ctx, ntcPd);
+    }
     UpdateShadowDescriptor(ctx, targets);
 }
 
@@ -274,6 +319,35 @@ void GBufferPbrPass::UpdateSceneTextures(VulkanContext& ctx, const Scene& scene,
             }
         }
         vkUpdateDescriptorSets(ctx.GetDevice(), writeCount, writes, 0, nullptr);
+    }
+
+    // Bind Zero-Cache NTC-Inline Set 1 buffers whenever NtcDecoder is initialized
+    mNtcInlineQualityBound = false;
+    mNtcInlineFast32Bound = false;
+    const NtcDecoder& dec = scene.GetNtcDecoder();
+    if (dec.IsInitialized() && dec.GetAllLatentsBuffer().IsValid() &&
+        dec.GetSharedWeightsBuffer().IsValid() && dec.GetMatMetaBuffer().IsValid()) {
+        VkDescriptorBufferInfo biLat{dec.GetAllLatentsBuffer().handle, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo biW64{dec.GetSharedWeightsBuffer().handle, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo biMeta{dec.GetMatMetaBuffer().handle, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet qw[3] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetQuality, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biLat, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetQuality, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biW64, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetQuality, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biMeta, nullptr},
+        };
+        vkUpdateDescriptorSets(ctx.GetDevice(), 3, qw, 0, nullptr);
+        mNtcInlineQualityBound = true;
+
+        if (dec.HasFastWeights()) {
+            VkDescriptorBufferInfo biW32{dec.GetFastWeightsBuffer().handle, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet fw[3] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetFast32, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biLat, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetFast32, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biW32, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetFast32, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biMeta, nullptr},
+            };
+            vkUpdateDescriptorSets(ctx.GetDevice(), 3, fw, 0, nullptr);
+            mNtcInlineFast32Bound = true;
+        }
     }
 }
 
@@ -385,8 +459,38 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
     vkCmdSetViewport(fc.cmd, 0, 1, &vp);
     vkCmdSetScissor(fc.cmd, 0, 1, &scissor);
 
-    vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mPipeline);
-    vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mPipelineLayout, 0, 1, &mDescSets[fi], 0, nullptr);
+    VkPipeline activePipe = mPipeline;
+    VkPipelineLayout activeLayout = mPipelineLayout;
+    VkDescriptorSet inlineSet = VK_NULL_HANDLE;
+    const bool wantNtcInline =
+        !forceReference && fc.scene && fc.scene->HasPbrLabMaterials() &&
+        fc.scene->GetActiveTexCompressionMode() == TextureCompressionMode::NtcInline &&
+        mNtcInlineQualityBound;
+    if (wantNtcInline) {
+        const bool allowFp16 = !fc.settings || fc.settings->useFp16Hint;
+        const bool wantFast32 = fc.settings && fc.settings->ntcInlineFast32 &&
+                                mNtcInlineFast32Bound && allowFp16 &&
+                                (mNtcInlineFast32Fp16Pipeline != VK_NULL_HANDLE);
+        if (wantFast32) {
+            activePipe = mNtcInlineFast32Fp16Pipeline;
+            activeLayout = mNtcInlinePipelineLayout;
+            inlineSet = mNtcInlineDescSetFast32;
+        } else if (allowFp16 && mNtcInlineFp16Pipeline != VK_NULL_HANDLE) {
+            activePipe = mNtcInlineFp16Pipeline;
+            activeLayout = mNtcInlinePipelineLayout;
+            inlineSet = mNtcInlineDescSetQuality;
+        } else if (mNtcInlineFp32Pipeline != VK_NULL_HANDLE) {
+            activePipe = mNtcInlineFp32Pipeline;
+            activeLayout = mNtcInlinePipelineLayout;
+            inlineSet = mNtcInlineDescSetQuality;
+        }
+    }
+
+    vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipe);
+    vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, 0, 1, &mDescSets[fi], 0, nullptr);
+    if (inlineSet != VK_NULL_HANDLE) {
+        vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, 1, 1, &inlineSet, 0, nullptr);
+    }
 
     const auto& meshes = fc.scene->GetMeshes();
     for (uint32_t i = 0; i < objCount; ++i) {
@@ -397,7 +501,7 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
         const auto& mesh = meshes[obj.meshIndex];
 
         const uint32_t pushVals[2] = {i, forceReference ? 1u : 0u};
-        vkCmdPushConstants(fc.cmd, mPipelineLayout,
+        vkCmdPushConstants(fc.cmd, activeLayout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(pushVals), pushVals);
 
@@ -419,11 +523,20 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
 void GBufferPbrPass::Destroy(VulkanContext& ctx) {
     VkDevice dev = ctx.GetDevice();
     if (mPipeline) { vkDestroyPipeline(dev, mPipeline, nullptr); mPipeline = VK_NULL_HANDLE; }
+    if (mNtcInlineFp32Pipeline) { vkDestroyPipeline(dev, mNtcInlineFp32Pipeline, nullptr); mNtcInlineFp32Pipeline = VK_NULL_HANDLE; }
+    if (mNtcInlineFp16Pipeline) { vkDestroyPipeline(dev, mNtcInlineFp16Pipeline, nullptr); mNtcInlineFp16Pipeline = VK_NULL_HANDLE; }
+    if (mNtcInlineFast32Fp16Pipeline) { vkDestroyPipeline(dev, mNtcInlineFast32Fp16Pipeline, nullptr); mNtcInlineFast32Fp16Pipeline = VK_NULL_HANDLE; }
     if (mPipelineLayout) { vkDestroyPipelineLayout(dev, mPipelineLayout, nullptr); mPipelineLayout = VK_NULL_HANDLE; }
+    if (mNtcInlinePipelineLayout) { vkDestroyPipelineLayout(dev, mNtcInlinePipelineLayout, nullptr); mNtcInlinePipelineLayout = VK_NULL_HANDLE; }
     if (mFramebuffer) { vkDestroyFramebuffer(dev, mFramebuffer, nullptr); mFramebuffer = VK_NULL_HANDLE; }
     if (mRenderPass) { vkDestroyRenderPass(dev, mRenderPass, nullptr); mRenderPass = VK_NULL_HANDLE; }
     if (mDescPool) { vkDestroyDescriptorPool(dev, mDescPool, nullptr); mDescPool = VK_NULL_HANDLE; }
     if (mDescLayout) { vkDestroyDescriptorSetLayout(dev, mDescLayout, nullptr); mDescLayout = VK_NULL_HANDLE; }
+    if (mNtcInlineDescLayout) { vkDestroyDescriptorSetLayout(dev, mNtcInlineDescLayout, nullptr); mNtcInlineDescLayout = VK_NULL_HANDLE; }
+    mNtcInlineDescSetQuality = VK_NULL_HANDLE;
+    mNtcInlineDescSetFast32 = VK_NULL_HANDLE;
+    mNtcInlineQualityBound = false;
+    mNtcInlineFast32Bound = false;
     for (auto& u : mFrameUbos) rhi::DestroyBuffer(ctx, u);
     for (auto& s : mObjectSsbos) rhi::DestroyBuffer(ctx, s);
 }

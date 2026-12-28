@@ -1,0 +1,289 @@
+#version 450
+// Mobile NTC -> Native Mobile Hardware Block Transcoder (ETC2 RGB8 + EAC R11G11)
+// Runs on Mali / Adreno / Apple Vulkan 1.1 GPUs right after NPU 890 / GPU NTC decode,
+// compressing one mip level directly into native Khronos 4x4 hardware-compressed blocks:
+//   - Albedo : VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK  (8 bytes / 4x4 = 4 bpp, big-endian)
+//   - Normal : VK_FORMAT_EAC_R11G11_UNORM_BLOCK  (16 bytes / 4x4 = 8 bpp, 11-bit XY, big-endian)
+//   - ORM    : VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK (8 bytes / 4x4 = 4 bpp, big-endian)
+// Total compressed VRAM = 16 bpp (32 MB for 12x 1K PBR with full mipchain = 5x smaller than 160 MB!).
+// Register-optimized for Mali/Adreno: sequential per-channel scopes + on-the-fly 3-bit EAC packing.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform TranscodeUbo {
+    uvec4 mipInfo; // x = mipW, y = mipH, z = blocksX, w = blocksY
+    uvec4 offsets; // x = mipLevel, y = albBlockOff (in uvec2), z = norBlockOff (in uvec4), w = ormBlockOff (in uvec2)
+} uTrans;
+
+// uSrcAlbedo uses an R8G8B8A8_UNORM sampled view so texelFetch returns raw sRGB [0..1] directly!
+layout(set = 0, binding = 1) uniform sampler2DArray uSrcAlbedo;
+layout(set = 0, binding = 2) uniform sampler2DArray uSrcNormal;
+layout(set = 0, binding = 3) uniform sampler2DArray uSrcOrm;
+
+layout(std430, set = 0, binding = 4) writeonly buffer OutAlbedoBlocks { uvec2 uAlbBlocks[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer OutNormalBlocks { uvec4 uNorBlocks[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer OutOrmBlocks    { uvec2 uOrmBlocks[]; };
+
+uint BSwap32(uint v) {
+    return ((v & 0x000000FFu) << 24u) |
+           ((v & 0x0000FF00u) <<  8u) |
+           ((v & 0x00FF0000u) >>  8u) |
+           ((v & 0xFF000000u) >> 24u);
+}
+
+// Official Khronos ETC1/ETC2 8 Modifier Tables (Section 15.1, Table C.17):
+// (msb, lsb) -> (0,0)=+small, (0,1)=+large, (1,0)=-small, (1,1)=-large
+const int kEtcMod[8][4] = int[8][4](
+    int[4](  2,   8,  -2,   -8),
+    int[4](  5,  17,  -5,  -17),
+    int[4](  9,  29,  -9,  -29),
+    int[4]( 13,  42, -13,  -42),
+    int[4]( 18,  60, -18,  -60),
+    int[4]( 24,  80, -24,  -80),
+    int[4]( 33, 106, -33, -106),
+    int[4]( 47, 183, -47, -183)
+);
+
+// Official Khronos EAC Alpha/R11 Modifier Tables (OpenGL ES 3.0 Spec Table C.21):
+// Rows 0..3 cover high-dynamic-range ramps; Row 13 includes exact modifier 0 for smooth normal patches!
+const uint kEacTblId[5] = uint[5](0u, 1u, 2u, 3u, 13u);
+const int kEacMod[5][8] = int[5][8](
+    int[8](-3, -6,  -9, -15, 2, 5, 8, 14), // Table 0
+    int[8](-3, -7, -10, -13, 2, 6, 9, 12), // Table 1
+    int[8](-2, -5,  -8, -13, 1, 4, 7, 12), // Table 2
+    int[8](-2, -4,  -6, -13, 1, 3, 5, 12), // Table 3
+    int[8](-1, -2,  -3, -10, 0, 1, 2,  9)  // Table 13 (zero-inclusive smooth precision!)
+);
+
+// Evaluates best ETC modifier table (0..7) for an 8-pixel subblock (indices in column-major etcIdx = x*4+y)
+void FitEtcSubblock(vec3 subPx[8], uint subEtcIdx[8], vec3 baseRgb,
+                    out uint outCw, out uint outLsbMask, out uint outMsbMask, out float outErr) {
+    outErr = 1e20;
+    outCw = 0u;
+    outLsbMask = 0u;
+    outMsbMask = 0u;
+
+    for (uint cw = 0u; cw < 8u; ++cw) {
+        float err = 0.0;
+        uint lsbM = 0u;
+        uint msbM = 0u;
+        for (int p = 0; p < 8; ++p) {
+            vec3 target = subPx[p];
+            float bestPE = 1e12;
+            uint bestK = 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                vec3 cand = clamp(baseRgb + vec3(float(kEtcMod[cw][k])), vec3(0.0), vec3(255.0));
+                vec3 d = target - cand;
+                float pe = dot(d, d);
+                if (pe < bestPE) {
+                    bestPE = pe;
+                    bestK = k;
+                }
+            }
+            err += bestPE;
+            uint bitPos = subEtcIdx[p];
+            if ((bestK & 1u) != 0u) lsbM |= (1u << bitPos);
+            if ((bestK & 2u) != 0u) msbM |= (1u << bitPos);
+        }
+        if (err < outErr) {
+            outErr = err;
+            outCw = cw;
+            outLsbMask = lsbM;
+            outMsbMask = msbM;
+        }
+    }
+}
+
+// High-quality real-time ETC2 RGB8 block encoder (tests BOTH flip=0 vertical 2x4 and flip=1 horizontal 4x2,
+// choosing Differential 5:5:5 whenever delta is strictly in [-4..+3] else Individual 4:4:4 -> 100% spec compliant!)
+uvec2 EncodeEtc2Rgb(vec3 px255[16]) {
+    float bestTotalErr = 1e20;
+    uint bestHigh = 0u;
+    uint bestLow = 0u;
+
+    for (uint flip = 0u; flip < 2u; ++flip) {
+        vec3 s0[8]; uint idx0[8]; vec3 avg0 = vec3(0.0);
+        vec3 s1[8]; uint idx1[8]; vec3 avg1 = vec3(0.0);
+        int n0 = 0, n1 = 0;
+        for (uint y = 0u; y < 4u; ++y) {
+            for (uint x = 0u; x < 4u; ++x) {
+                vec3 c = px255[y * 4u + x];
+                uint etcIdx = x * 4u + y; // Khronos ETC2 pixel index is COLUMN-MAJOR!
+                bool inFirst = (flip == 0u) ? (x < 2u) : (y < 2u);
+                if (inFirst) {
+                    s0[n0] = c; idx0[n0] = etcIdx; avg0 += c; ++n0;
+                } else {
+                    s1[n1] = c; idx1[n1] = etcIdx; avg1 += c; ++n1;
+                }
+            }
+        }
+        avg0 *= 0.125;
+        avg1 *= 0.125;
+
+        ivec3 c0_5 = clamp(ivec3(round(avg0 * (31.0 / 255.0))), ivec3(0), ivec3(31));
+        ivec3 c1_5 = clamp(ivec3(round(avg1 * (31.0 / 255.0))), ivec3(0), ivec3(31));
+        ivec3 d5 = c1_5 - c0_5;
+        bool useDiff = all(greaterThanEqual(d5, ivec3(-4))) && all(lessThanEqual(d5, ivec3(3)));
+
+        vec3 base0, base1;
+        uint colorBits = 0u;
+        if (useDiff) {
+            // 5:5:5 Differential mode (c0_5 + d5 == c1_5 strictly in [0..31], never triggers T/H/Planar!)
+            base0 = vec3((c0_5 << 3) | (c0_5 >> 2));
+            base1 = vec3((c1_5 << 3) | (c1_5 >> 2));
+            uint rByte = (uint(c0_5.r) << 3u) | (uint(d5.r) & 7u);
+            uint gByte = (uint(c0_5.g) << 3u) | (uint(d5.g) & 7u);
+            uint bByte = (uint(c0_5.b) << 3u) | (uint(d5.b) & 7u);
+            colorBits = (rByte << 24u) | (gByte << 16u) | (bByte << 8u);
+        } else {
+            // 4:4:4 Individual mode
+            ivec3 c0_4 = clamp(ivec3(round(avg0 * (15.0 / 255.0))), ivec3(0), ivec3(15));
+            ivec3 c1_4 = clamp(ivec3(round(avg1 * (15.0 / 255.0))), ivec3(0), ivec3(15));
+            base0 = vec3((c0_4 << 4) | c0_4);
+            base1 = vec3((c1_4 << 4) | c1_4);
+            uint rByte = (uint(c0_4.r) << 4u) | uint(c1_4.r);
+            uint gByte = (uint(c0_4.g) << 4u) | uint(c1_4.g);
+            uint bByte = (uint(c0_4.b) << 4u) | uint(c1_4.b);
+            colorBits = (rByte << 24u) | (gByte << 16u) | (bByte << 8u);
+        }
+
+        uint cw0, lsb0, msb0; float err0;
+        uint cw1, lsb1, msb1; float err1;
+        FitEtcSubblock(s0, idx0, base0, cw0, lsb0, msb0, err0);
+        FitEtcSubblock(s1, idx1, base1, cw1, lsb1, msb1, err1);
+
+        if (err0 + err1 < bestTotalErr) {
+            bestTotalErr = err0 + err1;
+            bestHigh = colorBits | (cw0 << 5u) | (cw1 << 2u) | (useDiff ? 2u : 0u) | flip;
+            bestLow = ((msb0 | msb1) << 16u) | (lsb0 | lsb1);
+        }
+    }
+    return uvec2(BSwap32(bestHigh), BSwap32(bestLow));
+}
+
+// High-precision 11-bit EAC R11 UNORM single-channel encoder (big-endian Khronos spec Section 15.2).
+// Expects v11[] already in column-major order (etcIdx = x*4 + y) scaled to [0..2047].
+// Packs 16 x 3-bit indices directly into (curHi, curLo) to eliminate 32 scalar registers on mobile!
+uvec2 EncodeEacR11ColMajor(float v11[16], float minV, float maxV) {
+    uint baseCode = uint(clamp(round(((minV + maxV) * 0.5 - 4.0) * 0.125), 0.0, 255.0));
+    float baseCenter = float(baseCode) * 8.0 + 4.0;
+    float maxDev = max(maxV - baseCenter, baseCenter - minV);
+
+    float bestErr = 1e20;
+    uint bestHigh32 = (baseCode << 24u);
+    uint bestLow32 = 0u;
+
+    for (uint tbl = 0u; tbl < 5u; ++tbl) {
+        float maxMod = float(-kEacMod[tbl][3]); // 15, 13, 13, 13, 10
+        int estMult = int(clamp(round(maxDev / (maxMod * 8.0)), 0.0, 15.0));
+        int mStart = max(0, estMult - 1);
+        int mEnd = min(15, estMult + 1);
+        uint specTblId = kEacTblId[tbl];
+        for (int mult = mStart; mult <= mEnd; ++mult) {
+            float step = (mult == 0) ? 1.0 : float(mult * 8);
+            float cand[8];
+            for (int k = 0; k < 8; ++k) {
+                cand[k] = clamp(baseCenter + float(kEacMod[tbl][k]) * step, 0.0, 2047.0);
+            }
+            float err = 0.0;
+            uint curHi = (baseCode << 24u) | (uint(mult) << 20u) | (specTblId << 16u);
+            uint curLo = 0u;
+            for (uint p = 0u; p < 16u; ++p) {
+                float vp = v11[p];
+                float bpe = 1e12;
+                uint bk = 0u;
+                for (uint k = 0u; k < 8u; ++k) {
+                    float d = vp - cand[k];
+                    float e = d * d;
+                    if (e < bpe) {
+                        bpe = e;
+                        bk = k;
+                    }
+                }
+                err += bpe;
+                // Pixel p (0..15, column-major) occupies bits [47 - 3*p .. 45 - 3*p] of the big-endian 64-bit word!
+                uint bitLo = 45u - p * 3u;
+                if (bitLo >= 32u) {
+                    curHi |= (bk << (bitLo - 32u));
+                } else if (bitLo + 3u > 32u) {
+                    curLo |= (bk << bitLo);
+                    curHi |= (bk >> (32u - bitLo));
+                } else {
+                    curLo |= (bk << bitLo);
+                }
+            }
+            if (err < bestErr) {
+                bestErr = err;
+                bestHigh32 = curHi;
+                bestLow32 = curLo;
+            }
+        }
+    }
+    return uvec2(BSwap32(bestHigh32), BSwap32(bestLow32));
+}
+
+void main() {
+    uvec2 blk = gl_GlobalInvocationID.xy;
+    if (blk.x >= uTrans.mipInfo.z || blk.y >= uTrans.mipInfo.w) return;
+
+    int mip = int(uTrans.offsets.x);
+    ivec2 maxCoord = ivec2(int(uTrans.mipInfo.x) - 1, int(uTrans.mipInfo.y) - 1);
+    ivec2 basePx = ivec2(blk * 4u);
+    uint bIdx = blk.y * uTrans.mipInfo.z + blk.x;
+
+    // Separate scopes slash live register usage on Mali-G925 / Adreno TBDR GPUs (zero spill!)
+    {
+        vec3 albPx[16];
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                ivec2 tc = min(basePx + ivec2(x, y), maxCoord);
+                albPx[y * 4 + x] = clamp(texelFetch(uSrcAlbedo, ivec3(tc, 0), mip).rgb, vec3(0.0), vec3(1.0)) * 255.0;
+            }
+        }
+        uAlbBlocks[uTrans.offsets.y + bIdx] = EncodeEtc2Rgb(albPx);
+    }
+
+    uvec2 eacX;
+    {
+        float v11[16];
+        float minV = 2047.0, maxV = 0.0;
+        for (uint y = 0u; y < 4u; ++y) {
+            for (uint x = 0u; x < 4u; ++x) {
+                ivec2 tc = min(basePx + ivec2(int(x), int(y)), maxCoord);
+                float v = clamp(texelFetch(uSrcNormal, ivec3(tc, 0), mip).x, 0.0, 1.0) * 2047.0;
+                v11[x * 4u + y] = v;
+                minV = min(minV, v);
+                maxV = max(maxV, v);
+            }
+        }
+        eacX = EncodeEacR11ColMajor(v11, minV, maxV);
+    }
+
+    uvec2 eacY;
+    {
+        float v11[16];
+        float minV = 2047.0, maxV = 0.0;
+        for (uint y = 0u; y < 4u; ++y) {
+            for (uint x = 0u; x < 4u; ++x) {
+                ivec2 tc = min(basePx + ivec2(int(x), int(y)), maxCoord);
+                float v = clamp(texelFetch(uSrcNormal, ivec3(tc, 0), mip).y, 0.0, 1.0) * 2047.0;
+                v11[x * 4u + y] = v;
+                minV = min(minV, v);
+                maxV = max(maxV, v);
+            }
+        }
+        eacY = EncodeEacR11ColMajor(v11, minV, maxV);
+    }
+    uNorBlocks[uTrans.offsets.z + bIdx] = uvec4(eacX.x, eacX.y, eacY.x, eacY.y);
+
+    {
+        vec3 ormPx[16];
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                ivec2 tc = min(basePx + ivec2(x, y), maxCoord);
+                ormPx[y * 4 + x] = clamp(texelFetch(uSrcOrm, ivec3(tc, 0), mip).rgb, vec3(0.0), vec3(1.0)) * 255.0;
+            }
+        }
+        uOrmBlocks[uTrans.offsets.w + bIdx] = EncodeEtc2Rgb(ormPx);
+    }
+}

@@ -150,10 +150,15 @@ void main() {
         vec3 uvw = vec3(inUv, float(pbrArrayIdx));
         bool useRef = (uDraw.forceRef != 0u);
 
-        vec3 activeAlb = texture(uPbrAlbedoArray, uvw, mipBias).rgb;
-        vec2 activeNorXy = texture(uPbrNormalArray, uvw, mipBias).xy * 2.0 - 1.0;
-        vec3 activeNor = vec3(activeNorXy, sqrt(max(1.0 - dot(activeNorXy, activeNorXy), 0.0025)));
-        vec3 activeOrm = texture(uPbrOrmArray, uvw, mipBias).rgb;
+        vec3 activeAlb = vec3(1.0);
+        vec3 activeNor = vec3(0.0, 0.0, 1.0);
+        vec3 activeOrm = vec3(1.0, 0.5, 0.0);
+        if (!useRef || texErrorView) {
+            activeAlb = texture(uPbrAlbedoArray, uvw, mipBias).rgb;
+            vec2 activeNorXy = texture(uPbrNormalArray, uvw, mipBias).xy * 2.0 - 1.0;
+            activeNor = vec3(activeNorXy, sqrt(max(1.0 - dot(activeNorXy, activeNorXy), 0.0025)));
+            activeOrm = texture(uPbrOrmArray, uvw, mipBias).rgb;
+        }
 
         vec3 sampleAlb = activeAlb;
         vec3 sampleNor = activeNor;

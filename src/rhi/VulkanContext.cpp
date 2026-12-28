@@ -82,6 +82,8 @@ std::string HardwareCapabilities::ToJson() const {
         << "  \"supportsExternalMemoryForeign\": " << (supportsExternalMemoryForeign ? "true" : "false") << ",\n"
         << "  \"supportsExternalMemoryHost\": " << (supportsExternalMemoryHost ? "true" : "false") << ",\n"
         << "  \"supportsAstcLdr\": " << (supportsAstcLdr ? "true" : "false") << ",\n"
+        << "  \"supportsEtc2\": " << (supportsEtc2 ? "true" : "false") << ",\n"
+        << "  \"supportsBc\": " << (supportsBc ? "true" : "false") << ",\n"
         << "  \"subgroupSize\": " << subgroupSize << ",\n"
         << "  \"maxComputeSharedMemorySize\": " << maxComputeSharedMemorySize << ",\n"
         << "  \"maxComputeWorkGroupInvocations\": " << maxComputeWorkGroupInvocations << ",\n"
@@ -102,9 +104,9 @@ void HardwareCapabilities::LogSummary() const {
     MNR_LOG_INFO("Advanced ML Exts  : CoopMatrix=%d CoopVector=%d ARM_Tensors=%d ARM_DataGraph=%d",
                  supportsCooperativeMatrix, supportsCooperativeVector,
                  supportsArmTensors, supportsArmDataGraph);
-    MNR_LOG_INFO("Zero-Copy Interop : AHB=%d ForeignQueue=%d HostExtMem=%d | ASTC_LDR=%d",
+    MNR_LOG_INFO("Zero-Copy Interop : AHB=%d ForeignQueue=%d HostExtMem=%d | ASTC=%d ETC2=%d BC=%d",
                  supportsAndroidHardwareBuffer, supportsExternalMemoryForeign, supportsExternalMemoryHost,
-                 supportsAstcLdr);
+                 supportsAstcLdr, supportsEtc2, supportsBc);
     MNR_LOG_INFO("================================================================");
 }
 
@@ -386,6 +388,8 @@ bool VulkanContext::PickPhysicalDevice() {
     mCaps.supportsStorage16Bit = has16BitStorageExt && (s16Features.storageBuffer16BitAccess == VK_TRUE);
     mCaps.supportsStorage8Bit = has8BitStorageExt && (s8Features.storageBuffer8BitAccess == VK_TRUE);
     mCaps.supportsAstcLdr = (feats2.features.textureCompressionASTC_LDR == VK_TRUE);
+    mCaps.supportsEtc2 = (feats2.features.textureCompressionETC2 == VK_TRUE);
+    mCaps.supportsBc = (feats2.features.textureCompressionBC == VK_TRUE);
 
     return true;
 }
@@ -435,6 +439,18 @@ bool VulkanContext::CreateDevice() {
         mCaps.supportsAstcLdr = true;
     } else {
         mCaps.supportsAstcLdr = false;
+    }
+    if (supportedFeatures.textureCompressionETC2) {
+        enabledFeatures2.features.textureCompressionETC2 = VK_TRUE;
+        mCaps.supportsEtc2 = true;
+    } else {
+        mCaps.supportsEtc2 = false;
+    }
+    if (supportedFeatures.textureCompressionBC) {
+        enabledFeatures2.features.textureCompressionBC = VK_TRUE;
+        mCaps.supportsBc = true;
+    } else {
+        mCaps.supportsBc = false;
     }
     if (supportedFeatures.shaderStorageImageExtendedFormats) {
         enabledFeatures2.features.shaderStorageImageExtendedFormats = VK_TRUE;
