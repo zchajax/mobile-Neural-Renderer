@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
-Evaluate exact per-path offline metrics for all 12 TexLab materials without retraining:
-  - ASTC 10x10 (near-bitrate control vs NTC-64: ~7.82 MiB / 5.21 bpp vs 7.17 MiB / 4.78 bpp)
-  - NTC-64 (Mip0 / Mip1 / Mip2 across Albedo, Normal deg, ORM + AO/Rough/Met)
-  - NTC-Fast32 (Mip0 / Mip1 / Mip2 across Albedo, Normal deg, ORM)
+Evaluate exact per-path offline metrics for all 12 TexLab materials across ALL Wave 2 bitrate tiers:
+  - ASTC 6x6 / 8x8 / 10x10 (including per-channel AO / Roughness / Metallic PSNR!)
+  - NTC-High   (9.50 bpp INT8, 512/256/128) Mip 0 / 1 / 2
+  - NTC-Medium (4.75 bpp INT4, 512/256/128) Mip 0 / 1 / 2 (64-wide & Fast32)
+  - NTC-Low    (2.38 bpp INT8, 256/128/64)  Mip 0 / 1 / 2
 
 Writes per-material and summary metrics cleanly into assets/ntc_lab/manifest.json
-so the renderer UI and automated tests never reuse 64-wide Mip0 metrics for Fast32 or Mip2.
+so the renderer UI and automated tests always display exact path- and tier-indexed quality.
 """
+
+from __future__ import annotations
 
 import json
 import math
@@ -30,12 +33,21 @@ from train_ntc import (
     LAB_DIR,
     NTC_DIR,
     TEX_RES,
+    TIER_PRESETS,
     NtcFast32Decoder,
     NtcSharedDecoder,
     gather_ntc_features,
+    get_tier_dir,
     load_material_mips,
     read_mntc_file,
 )
+
+
+def compute_orm_channel_psnr(ref_u8: np.ndarray, dec_u8: np.ndarray) -> Dict[str, float]:
+    out = {}
+    for idx, key in ((0, "ao_psnr_db"), (1, "roughness_psnr_db"), (2, "metallic_psnr_db")):
+        out[key] = round(compute_psnr(ref_u8[:, :, idx], dec_u8[:, :, idx]), 2)
+    return out
 
 
 def eval_decoder_all_mips(
@@ -48,6 +60,7 @@ def eval_decoder_all_mips(
     scale: torch.Tensor,
     bias: torch.Tensor,
     device: torch.device,
+    quant_bits: int,
 ) -> Dict[int, dict]:
     mlp.eval()
     per_mip: Dict[int, dict] = {}
@@ -61,7 +74,10 @@ def eval_decoder_all_mips(
                     torch.arange(sz, device=device),
                     indexing="ij",
                 )
-                feat = gather_ntc_features(g0, g1, g2, ys.reshape(-1), xs.reshape(-1), mip_level=lvl, qmode="eval")
+                feat = gather_ntc_features(
+                    g0, g1, g2, ys.reshape(-1), xs.reshape(-1),
+                    mip_level=lvl, qmode="eval", quant_bits=quant_bits,
+                )
                 out = mlp(feat) * scale + bias
                 rows.append(out.reshape(-1, sz, 8))
             pred = torch.cat(rows, dim=0).cpu().numpy()
@@ -114,20 +130,10 @@ def main() -> int:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     materials = manifest["materials"]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"=== Evaluating Full Per-Path NTC & ASTC 10x10 Matrix ({len(materials)} mats, {device}) ===")
+    print(f"=== Evaluating Full Multi-Tier NTC & ASTC Matrix ({len(materials)} mats, {device}) ===")
 
-    # 1. Load frozen 64-wide and Fast32 shared decoders
     mlp64 = NtcSharedDecoder(32, 64, 8).to(device)
-    w64 = load_mnrw(str(NTC_DIR / "ntc_shared_decoder.mnrw"))
-    with torch.no_grad():
-        mlp64.l1.weight.copy_(torch.tensor(w64["W1"], dtype=torch.float32, device=device).reshape(64, 32))
-        mlp64.l1.bias.copy_(torch.tensor(w64["b1"], dtype=torch.float32, device=device).reshape(64))
-        mlp64.l2.weight.copy_(torch.tensor(w64["W2"], dtype=torch.float32, device=device).reshape(64, 64))
-        mlp64.l2.bias.copy_(torch.tensor(w64["b2"], dtype=torch.float32, device=device).reshape(64))
-        mlp64.l3.weight.copy_(torch.tensor(w64["W3"], dtype=torch.float32, device=device).reshape(64, 64))
-        mlp64.l3.bias.copy_(torch.tensor(w64["b3"], dtype=torch.float32, device=device).reshape(64))
-        mlp64.l4.weight.copy_(torch.tensor(w64["W4"], dtype=torch.float32, device=device).reshape(8, 64))
-        mlp64.l4.bias.copy_(torch.tensor(w64["b4"], dtype=torch.float32, device=device).reshape(8))
+    mlp64.load_from_mnrw(NTC_DIR / "ntc_shared_decoder.mnrw", device)
 
     fast32_path = NTC_DIR / "ntc_shared_decoder_fast32.mnrw"
     mlp32 = NtcFast32Decoder().to(device)
@@ -144,16 +150,15 @@ def main() -> int:
     w64_bytes = (NTC_DIR / "ntc_shared_decoder.mnrw").stat().st_size
     w32_bytes = fast32_path.stat().st_size
 
-    agg: Dict[str, List[dict]] = {
-        "astc10x10": [],
-        "ntc64_mip0": [],
-        "ntc64_mip1": [],
-        "ntc64_mip2": [],
-        "ntc_fast32_mip0": [],
-        "ntc_fast32_mip1": [],
-        "ntc_fast32_mip2": [],
-    }
-    total_mntc_bytes = 0
+    available_tiers = [t for t in ("high", "medium", "low") if all((get_tier_dir(t) / f"{m['slot']}.mntc").exists() for m in materials)]
+    print(f"Detected NTC tiers: {available_tiers}")
+
+    agg: Dict[str, List[dict]] = {"astc6x6": [], "astc8x8": [], "astc10x10": []}
+    tier_total_bytes: Dict[str, int] = {t: 0 for t in available_tiers}
+    for t in available_tiers:
+        for lvl in (0, 1, 2):
+            agg[f"ntc_{t}_mip{lvl}"] = []
+            agg[f"ntc_{t}_fast32_mip{lvl}"] = []
     total_astc10_bytes = 0
 
     with tempfile.TemporaryDirectory(prefix="mnr_astc10_") as tmp:
@@ -165,7 +170,15 @@ def main() -> int:
             ref_nor = np.asarray(Image.open(src_dir / "normal.png").convert("RGB"), dtype=np.uint8)
             ref_orm = np.asarray(Image.open(src_dir / "orm.png").convert("RGB"), dtype=np.uint8)
 
-            # Near-bitrate ASTC 10x10 control
+            # Enrich ASTC 6x6 & 8x8 with per-channel AO/Roughness/Metallic PSNR from decoded PNGs
+            for akey, dec_dir in (("astc6x6", "astc6x6_decoded"), ("astc8x8", "astc8x8_decoded")):
+                p_orm = LAB_DIR / dec_dir / slot / "orm.png"
+                if p_orm.exists() and akey in m["metrics"]:
+                    dec_orm = np.asarray(Image.open(p_orm).convert("RGB"), dtype=np.uint8)
+                    m["metrics"][akey].update(compute_orm_channel_psnr(ref_orm, dec_orm))
+                    agg[akey].append(m["metrics"][akey])
+
+            # Near-bitrate ASTC 10x10 control (with per-channel ORM breakdown)
             a10_bytes = 0
             dec10 = {}
             for mname, srgb in (("albedo", True), ("normal", False), ("orm", False)):
@@ -188,44 +201,51 @@ def main() -> int:
                 "normal_psnr_db": round(compute_psnr(ref_nor, dec10["normal"]), 2),
                 "normal_ang_err_deg": round(compute_normal_angular_error_deg(ref_nor, dec10["normal"]), 3),
                 "orm_psnr_db": round(compute_psnr(ref_orm, dec10["orm"]), 2),
+                **compute_orm_channel_psnr(ref_orm, dec10["orm"]),
             }
             m["metrics"]["astc10x10"] = a10_met
             agg["astc10x10"].append(a10_met)
 
-            # Exact NTC-64 & NTC-Fast32 across Mip 0 / 1 / 2
-            mntc_p = NTC_DIR / f"{slot}.mntc"
-            mntc_bytes = mntc_p.stat().st_size
-            total_mntc_bytes += mntc_bytes
-            g0, g1, g2, std_y, mean_y = read_mntc_file(mntc_p, device)
             mips, ref_nor_m0 = load_material_mips(slot, device)
-            r64 = eval_decoder_all_mips(g0, g1, g2, mlp64, mips, ref_nor_m0, std_y, mean_y, device)
-            r32 = eval_decoder_all_mips(g0, g1, g2, mlp32, mips, ref_nor_m0, std_y, mean_y, device)
-
-            bpp_mat = round((mntc_bytes * 8.0) / (TEX_RES * TEX_RES), 2)
-            for lvl in (0, 1, 2):
-                k64 = f"ntc64_mip{lvl}"
-                k32 = f"ntc_fast32_mip{lvl}"
-                e64 = {"bytes": mntc_bytes, "bpp_total_with_mips": bpp_mat, **r64[lvl]}
-                e32 = {"bytes": mntc_bytes, "bpp_total_with_mips": bpp_mat, **r32[lvl]}
-                m["metrics"][k64] = e64
-                m["metrics"][k32] = e32
-                agg[k64].append(e64)
-                agg[k32].append(e32)
-
-            # Keep legacy `ntc` key synchronized with exact Mip0/Mip1 fields
-            m["metrics"]["ntc"]["albedo_psnr_db"] = r64[0]["albedo_psnr_db"]
-            m["metrics"]["ntc"]["normal_psnr_db"] = r64[0]["normal_psnr_db"]
-            m["metrics"]["ntc"]["normal_ang_err_deg"] = r64[0]["normal_ang_err_deg"]
-            m["metrics"]["ntc"]["orm_psnr_db"] = r64[0]["orm_psnr_db"]
-            m["metrics"]["ntc"]["mip1_albedo_psnr_db"] = r64[1]["albedo_psnr_db"]
-            m["metrics"]["ntc"]["mip1_normal_ang_err_deg"] = r64[1]["normal_ang_err_deg"]
-            m["metrics"]["ntc"]["mip1_orm_psnr_db"] = r64[1]["orm_psnr_db"]
-
-            print(
-                f"  {slot:20s} | ASTC10 Alb={a10_met['albedo_psnr_db']:5.2f} Nor={a10_met['normal_ang_err_deg']:.3f} ORM={a10_met['orm_psnr_db']:5.2f}"
-                f" | NTC64(m0/m1/m2)={r64[0]['albedo_psnr_db']:5.2f}/{r64[1]['albedo_psnr_db']:5.2f}/{r64[2]['albedo_psnr_db']:5.2f}"
-                f" | Fast32(m0) Alb={r32[0]['albedo_psnr_db']:5.2f} Nor={r32[0]['normal_ang_err_deg']:.3f} ORM={r32[0]['orm_psnr_db']:5.2f}"
-            )
+            tier_line = []
+            for t in available_tiers:
+                mntc_p = get_tier_dir(t) / f"{slot}.mntc"
+                mntc_bytes = mntc_p.stat().st_size
+                tier_total_bytes[t] += mntc_bytes
+                g0, g1, g2, std_y, mean_y, qbits = read_mntc_file(mntc_p, device)
+                r64 = eval_decoder_all_mips(g0, g1, g2, mlp64, mips, ref_nor_m0, std_y, mean_y, device, qbits)
+                r32 = eval_decoder_all_mips(g0, g1, g2, mlp32, mips, ref_nor_m0, std_y, mean_y, device, qbits)
+                bpp_mat = round((mntc_bytes * 8.0) / (TEX_RES * TEX_RES), 2)
+                for lvl in (0, 1, 2):
+                    e64 = {"bytes": mntc_bytes, "bpp_total_with_mips": bpp_mat, **r64[lvl]}
+                    e32 = {"bytes": mntc_bytes, "bpp_total_with_mips": bpp_mat, **r32[lvl]}
+                    m["metrics"][f"ntc_{t}_mip{lvl}"] = e64
+                    m["metrics"][f"ntc_{t}_fast32_mip{lvl}"] = e32
+                    agg[f"ntc_{t}_mip{lvl}"].append(e64)
+                    agg[f"ntc_{t}_fast32_mip{lvl}"].append(e32)
+                    if t == "medium":
+                        # Maintain backward-compatible Wave 1 keys
+                        m["metrics"][f"ntc64_mip{lvl}"] = e64
+                        m["metrics"][f"ntc_fast32_mip{lvl}"] = e32
+                if t == "medium":
+                    m["metrics"]["ntc"] = {
+                        "bytes": mntc_bytes,
+                        "bpp_total_with_mips": bpp_mat,
+                        "albedo_psnr_db": r64[0]["albedo_psnr_db"],
+                        "normal_psnr_db": r64[0]["normal_psnr_db"],
+                        "normal_ang_err_deg": r64[0]["normal_ang_err_deg"],
+                        "orm_psnr_db": r64[0]["orm_psnr_db"],
+                        "ao_psnr_db": r64[0]["ao_psnr_db"],
+                        "roughness_psnr_db": r64[0]["roughness_psnr_db"],
+                        "metallic_psnr_db": r64[0]["metallic_psnr_db"],
+                        "mip1_albedo_psnr_db": r64[1]["albedo_psnr_db"],
+                        "mip1_normal_ang_err_deg": r64[1]["normal_ang_err_deg"],
+                        "mip1_orm_psnr_db": r64[1]["orm_psnr_db"],
+                    }
+                tier_line.append(
+                    f"{t[0].upper()}=({r64[0]['albedo_psnr_db']:4.1f}/{r64[0]['normal_ang_err_deg']:.2f}/{r64[0]['orm_psnr_db']:4.1f})"
+                )
+            print(f"  {slot:20s} | ASTC10=({a10_met['albedo_psnr_db']:4.1f}/{a10_met['normal_ang_err_deg']:.2f}/{a10_met['orm_psnr_db']:4.1f}) | " + " | ".join(tier_line))
 
     def summarize(items: List[dict], tot_bytes: int, extra: dict = None) -> dict:
         n = len(items)
@@ -238,30 +258,53 @@ def main() -> int:
             "avg_normal_ang_err_deg": round(float(np.mean([x["normal_ang_err_deg"] for x in items])), 3),
             "avg_orm_psnr_db": round(float(np.mean([x["orm_psnr_db"] for x in items])), 2),
         }
+        if all("ao_psnr_db" in x for x in items):
+            out["avg_ao_psnr_db"] = round(float(np.mean([x["ao_psnr_db"] for x in items])), 2)
+            out["avg_roughness_psnr_db"] = round(float(np.mean([x["roughness_psnr_db"] for x in items])), 2)
+            out["avg_metallic_psnr_db"] = round(float(np.mean([x["metallic_psnr_db"] for x in items])), 2)
         if extra:
             out.update(extra)
         return out
 
+    for akey in ("astc6x6", "astc8x8"):
+        if agg[akey] and akey in manifest.get("summary", {}):
+            manifest["summary"][akey]["avg_ao_psnr_db"] = round(float(np.mean([x["ao_psnr_db"] for x in agg[akey]])), 2)
+            manifest["summary"][akey]["avg_roughness_psnr_db"] = round(float(np.mean([x["roughness_psnr_db"] for x in agg[akey]])), 2)
+            manifest["summary"][akey]["avg_metallic_psnr_db"] = round(float(np.mean([x["metallic_psnr_db"] for x in agg[akey]])), 2)
+
     manifest["summary"]["astc10x10"] = summarize(agg["astc10x10"], total_astc10_bytes)
-    for lvl in (0, 1, 2):
-        manifest["summary"][f"ntc64_mip{lvl}"] = summarize(
-            agg[f"ntc64_mip{lvl}"],
-            total_mntc_bytes + w64_bytes,
-            {"shared_decoder_bytes": w64_bytes},
-        )
-        manifest["summary"][f"ntc_fast32_mip{lvl}"] = summarize(
-            agg[f"ntc_fast32_mip{lvl}"],
-            total_mntc_bytes + w32_bytes,
-            {"shared_decoder_bytes": w32_bytes},
-        )
+    for t in available_tiers:
+        for lvl in (0, 1, 2):
+            s64 = summarize(agg[f"ntc_{t}_mip{lvl}"], tier_total_bytes[t] + w64_bytes, {"shared_decoder_bytes": w64_bytes})
+            s32 = summarize(agg[f"ntc_{t}_fast32_mip{lvl}"], tier_total_bytes[t] + w32_bytes, {"shared_decoder_bytes": w32_bytes})
+            manifest["summary"][f"ntc_{t}_mip{lvl}"] = s64
+            manifest["summary"][f"ntc_{t}_fast32_mip{lvl}"] = s32
+            if t == "medium":
+                manifest["summary"][f"ntc64_mip{lvl}"] = s64
+                manifest["summary"][f"ntc_fast32_mip{lvl}"] = s32
+        if t == "medium":
+            manifest["summary"]["ntc"] = {
+                **manifest["summary"]["ntc_medium_mip0"],
+                "avg_mip1_albedo_psnr_db": manifest["summary"]["ntc_medium_mip1"]["avg_albedo_psnr_db"],
+            }
 
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print("\n=== Updated manifest.json Summary ===")
-    for k in ("astc8x8", "astc10x10", "ntc64_mip0", "ntc64_mip1", "ntc64_mip2", "ntc_fast32_mip0", "ntc_fast32_mip1"):
+    print("\n=== Updated manifest.json Multi-Tier Summary ===")
+    keys = ["astc6x6", "astc8x8", "astc10x10"]
+    for t in available_tiers:
+        keys.append(f"ntc_{t}_mip0")
+    keys.extend(["ntc64_mip1", "ntc64_mip2", "ntc_fast32_mip0"])
+    for k in keys:
+        if k not in manifest["summary"]:
+            continue
         s = manifest["summary"][k]
+        ch_s = ""
+        if "avg_ao_psnr_db" in s:
+            ch_s = f" (AO={s['avg_ao_psnr_db']:.2f} R={s['avg_roughness_psnr_db']:.2f} M={s['avg_metallic_psnr_db']:.2f})"
         print(
-            f"  {k:16s} | {s['total_mb']:5.2f} MiB ({s['avg_bpp_with_mips']:5.2f} bpp) | "
-            f"Alb={s['avg_albedo_psnr_db']:5.2f} dB | Nor={s['avg_normal_ang_err_deg']:.3f} deg | ORM={s['avg_orm_psnr_db']:5.2f} dB"
+            f"  {k:18s}: {s['total_mb']:5.2f} MiB ({s['avg_bpp_with_mips']:5.2f} bpp) | "
+            f"Alb={s['avg_albedo_psnr_db']:5.2f} dB | Nor={s['avg_normal_ang_err_deg']:.3f} deg | "
+            f"ORM={s['avg_orm_psnr_db']:5.2f} dB{ch_s}"
         )
     return 0
 
