@@ -499,21 +499,29 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                 ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f),
                                                    "Scene uses Studio IBL (switch to Cornell / Sponza for Neural GI)");
                             } else {
-                                ImVec4 badgeCol = t.giStats.usingNpuPath
+                                ImVec4 badgeCol = t.giStats.usingHardwareNpu
                                                       ? ImVec4(0.35f, 0.95f, 0.55f, 1.0f)
-                                                      : ImVec4(0.45f, 0.80f, 1.00f, 1.0f);
-                                ImGui::TextColored(badgeCol, "Active: %s", NeuralBackendName(t.giStats.activeBackend));
+                                                      : (t.giStats.usingExternalRuntime
+                                                             ? ImVec4(0.95f, 0.85f, 0.40f, 1.0f)
+                                                             : ImVec4(0.45f, 0.80f, 1.00f, 1.0f));
+                                ImGui::TextColored(badgeCol, "Active: %s%s",
+                                                   NeuralBackendName(t.giStats.activeBackend),
+                                                   t.giStats.usingHardwareNpu ? " [HW NPU]" : (t.giStats.usingExternalRuntime ? " [Ext RT]" : ""));
                                 if (!t.giStats.activeDeviceDetail.empty()) {
                                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.98f, 0.72f, 1.0f));
-                                    ImGui::TextWrapped("NPU: %s", t.giStats.activeDeviceDetail.c_str());
+                                    ImGui::TextWrapped("Device: %s", t.giStats.activeDeviceDetail.c_str());
                                     ImGui::PopStyleColor();
                                 }
-                                if (t.giStats.usingNpuPath) {
-                                    ImGui::Text("NPU Infer: %.2f ms (avg %.2f ms) | Grid %ux%u",
+                                if (t.giStats.usingExternalRuntime) {
+                                    ImGui::Text("Ext Infer: %.2f ms (avg %.2f ms) | Grid %ux%u | Ver %llu",
                                                 t.giStats.lastInferMs, t.giStats.avgInferMs,
-                                                t.giStats.gridWidth, t.giStats.gridHeight);
+                                                t.giStats.gridWidth, t.giStats.gridHeight,
+                                                static_cast<unsigned long long>(t.giStats.lightingVersion));
                                 } else {
-                                    ImGui::Text("GPU Fallback Grid %ux%u", t.giStats.gridWidth, t.giStats.gridHeight);
+                                    ImGui::Text("GPU %s Grid %ux%u | Ver %llu",
+                                                t.giStats.usingFp16Compute ? "FP16" : "FP32",
+                                                t.giStats.gridWidth, t.giStats.gridHeight,
+                                                static_cast<unsigned long long>(t.giStats.lightingVersion));
                                 }
                                 if (!t.giStats.tensorMemoryPath.empty()) {
                                     ImVec4 memCol = t.giStats.usingZeroCopy
@@ -525,7 +533,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                 }
                                 if (t.giHasUv2Lightmap && t.giLightmapRes > 0) {
                                     ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.85f, 1.0f),
-                                                       "Spatial: UV2 %ux%u %s (%.0f KB) + Probe",
+                                                       "Spatial: UV2 %ux%u %s (%.0f KiB) + Probe",
                                                        t.giLightmapRes, t.giLightmapRes,
                                                        t.giUsingInt8Lightmap ? "INT8" : "FP16",
                                                        t.giLightmapVramKb);
@@ -554,14 +562,15 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                 "ASTC 4x4 (HW Mobile | 32.0 bpp)",
                                 "ASTC 6x6 (HW Mobile | 14.3 bpp)",
                                 "ASTC 8x8 (HW Mobile | 8.0 bpp)",
-                                "NTC-Streaming (Raw Cache | 160 MB VRAM)",
-                                "NTC-Transcode (HW ETC2/BC | 32 MB VRAM)",
-                                "NTC-Inline (Zero-Cache | 7.17 MB VRAM)"
+                                "NTC-Streaming (Raw Cache | 160 MiB)",
+                                "NTC-Transcode (HW ETC2/BC | 32 MiB)",
+                                "NTC-Inline (Zero-Cache | 7.17 MiB Act)"
                             };
                             int tmIdx = std::clamp(static_cast<int>(settings.texCompressionMode), 0, 6);
                             if (ImGui::Combo("Tex Mode", &tmIdx, texModes, 7)) {
                                 settings.texCompressionMode = static_cast<TextureCompressionMode>(tmIdx);
                             }
+                            ImGui::Checkbox("Production Budget Mode (Zero-Residual VRAM)", &settings.texBudgetMode);
                             const bool isNtcCacheMode =
                                 (settings.texCompressionMode == TextureCompressionMode::NtcStreaming ||
                                  settings.texCompressionMode == TextureCompressionMode::NtcTranscode);
@@ -576,28 +585,28 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
 
                                 const bool isTranscode = (settings.texCompressionMode == TextureCompressionMode::NtcTranscode);
                                 const char* ntcTiersStream[] = {
-                                    "Flagship (1024px Mip0 | 160 MB Cache)",
-                                    "Low-End  (512px Mip1  |  40 MB, 4x Fast)",
-                                    "UltraLow (256px Mip2  |  10 MB, 16x Fast)"
+                                    "Flagship (1024px Mip0 | 160 MiB Cache)",
+                                    "Low-End  (512px Mip1  |  40 MiB, 4x Fast)",
+                                    "UltraLow (256px Mip2  |  10 MiB, 16x Fast)"
                                 };
                                 const char* ntcTiersTrans[] = {
-                                    "Flagship (1024px Mip0 |  32 MB HW Cache)",
-                                    "Low-End  (512px Mip1  |   8 MB, 4x Fast)",
-                                    "UltraLow (256px Mip2  |   2 MB, 16x Fast)"
+                                    "Flagship (1024px Mip0 |  32 MiB HW Cache)",
+                                    "Low-End  (512px Mip1  |   8 MiB, 4x Fast)",
+                                    "UltraLow (256px Mip2  |   2 MiB, 16x Fast)"
                                 };
                                 if (ImGui::Combo("Unified Mip Cap", &settings.ntcTargetMip,
                                                  isTranscode ? ntcTiersTrans : ntcTiersStream, 3)) {
                                     settings.qualityPreset = MobileQualityPreset::Custom;
                                 }
                                 if (ImGui::Button(isTranscode ? "Benchmark Decode + HW Transcode (12 Mats)"
-                                                              : "Benchmark Cold-Start Decode (12 Mats)")) {
+                                                              : "Benchmark Pre-Decode (12 Mats)")) {
                                     settings.requestNtcBenchmark = true;
                                 }
                             } else if (settings.texCompressionMode == TextureCompressionMode::NtcInline) {
                                 const bool fast32Avail = ctx.GetCaps().supportsFloat16 && settings.useFp16Hint &&
                                                          t.texLab.ntcStats.hasFast32Weights;
                                 if (!fast32Avail) ImGui::BeginDisabled();
-                                ImGui::Checkbox("Fast 32-Wide Mobile MLP (4.75x Lighter)", &settings.ntcInlineFast32);
+                                ImGui::Checkbox("Fast 32-Wide Mobile MLP (4.67x Fewer MACs)", &settings.ntcInlineFast32);
                                 if (!fast32Avail) {
                                     ImGui::EndDisabled();
                                     ImGui::TextDisabled("Requires FP16 + ntc_shared_decoder_fast32.mnrw");
@@ -621,61 +630,113 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                             }
                             ImGui::SliderFloat("Normal Map Strength", &settings.normalMapStrength, 0.0f, 2.0f, "%.2f");
 
+                            const auto& mb = t.texLab.memBreakdown;
+                            const double toMiB = 1.0 / (1024.0 * 1024.0);
                             ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.85f, 1.0f),
-                                               "12x %upx PBR | %.2f MB Disk | %.2f bpp",
+                                               "%u/%u %upx PBR | Dist %.2f MiB | %.2f bpp",
+                                               mb.loadedMaterialCount, mb.expectedMaterialCount,
                                                t.texLab.resolution, t.texLab.diskMb, t.texLab.avgBppWithMips);
+                            if (mb.residentNpuSlotsBytes > 0) {
+                                ImGui::Text("Resident VRAM: %.2f MiB (Lat %.2f + Cache %.2f + Npu %.2f + RefRaw %.2f)",
+                                            mb.totalResidentTexLabVramBytes * toMiB,
+                                            mb.activeLatentWeightsBytes * toMiB,
+                                            mb.decodedCacheVramBytes * toMiB,
+                                            mb.residentNpuSlotsBytes * toMiB,
+                                            mb.referenceRawVramBytes * toMiB);
+                            } else {
+                                ImGui::Text("Resident VRAM: %.2f MiB (Lat %.2f + Cache %.2f + RefRaw %.2f)",
+                                            mb.totalResidentTexLabVramBytes * toMiB,
+                                            mb.activeLatentWeightsBytes * toMiB,
+                                            mb.decodedCacheVramBytes * toMiB,
+                                            mb.referenceRawVramBytes * toMiB);
+                            }
                             const bool isAnyNtc =
                                 (settings.texCompressionMode == TextureCompressionMode::NtcStreaming ||
                                  settings.texCompressionMode == TextureCompressionMode::NtcTranscode ||
                                  settings.texCompressionMode == TextureCompressionMode::NtcInline);
                             if (isAnyNtc && t.texLab.ntcStats.valid) {
                                 const auto& ntc = t.texLab.ntcStats;
-                                ImVec4 bCol = (ntc.usingNpu || ntc.isInlineZeroCache)
+                                ImVec4 bCol = (ntc.usingHardwareNpu || ntc.isInlineZeroCache)
                                                   ? ImVec4(0.35f, 0.95f, 0.55f, 1.0f)
                                                   : ImVec4(0.45f, 0.82f, 1.00f, 1.0f);
                                 ImGui::TextColored(bCol, "Backend: %s", ntc.activeBackendName.c_str());
                                 if (ntc.isInlineZeroCache) {
-                                    ImGui::Text("Cold-Start: 0.0 ms | Total VRAM: %.2f MB (Zero Cache!)", t.texLab.vramMb);
-                                    ImGui::Text("Per-Pixel Inline MLP: %s", ntc.transcodeFormatName.c_str());
+                                    ImGui::Text("Pre-Decode: N/A (Zero-Cache) | Asset Init: %.1f ms", ntc.assetInitMs);
+                                    ImGui::Text("Active NTC SSBOs: %.2f MiB | %s",
+                                                mb.activeLatentWeightsBytes * toMiB, ntc.transcodeFormatName.c_str());
                                 } else if (ntc.isHardwareCompressedCache) {
-                                    ImGui::Text("Cold-Start: %.1f ms (Dec %.1f + HW %.1f ms | %.2f ms/mat)",
-                                                ntc.totalDecodeMs, ntc.decodeOnlyMs, ntc.transcodeOnlyMs, ntc.avgPerMaterialMs);
+                                    if (ntc.hasStageBreakdown && ntc.stageTimingFromGpuTimestamps) {
+                                        ImGui::Text("Pre-Bake: %.1f ms wall (GPU-TS Dec %.1f + Mip %.1f + HW %.1f ms)",
+                                                    ntc.totalDecodeMs, ntc.decodeOnlyMs, ntc.mipGenOnlyMs, ntc.transcodeOnlyMs);
+                                    } else if (ntc.hasStageBreakdown) {
+                                        ImGui::Text("Pre-Bake: %.1f ms wall (Dec+Mip %.1f + HW %.1f ms)",
+                                                    ntc.totalDecodeMs, ntc.decodeOnlyMs, ntc.transcodeOnlyMs);
+                                    } else {
+                                        ImGui::Text("Pre-Bake: %.1f ms wall (stage breakdown N/A: fused batch)",
+                                                    ntc.totalDecodeMs);
+                                    }
                                     if (ntc.usingNpu) {
-                                        ImGui::Text("NPU Infer (%u tiles): %.1f ms | %s",
+                                        ImGui::Text("Ext Infer (%u tiles): %.1f ms | %s",
                                                     ntc.totalTiles, ntc.npuInferMs, ntc.tensorMemoryPath.c_str());
                                     }
-                                    ImGui::Text("HW Cache VRAM: %.1f MB (%s)", t.texLab.vramMb, ntc.transcodeFormatName.c_str());
+                                    ImGui::Text("HW Cache: %.2f MiB (%s) | PeakTmp: %.1f MiB%s",
+                                                mb.decodedCacheVramBytes * toMiB, ntc.transcodeFormatName.c_str(),
+                                                mb.transientPeakVramBytes * toMiB,
+                                                ntc.postBakeLatentsReleased ? " | Latents Freed" : "");
                                 } else {
-                                    ImGui::Text("Cold-Start (12 mats): %.1f ms (%.2f ms/mat | %.0f MPix/s)",
-                                                ntc.totalDecodeMs, ntc.avgPerMaterialMs, ntc.throughputMPixPerSec);
+                                    if (ntc.hasStageBreakdown && ntc.stageTimingFromGpuTimestamps) {
+                                        ImGui::Text("Pre-Decode: %.1f ms wall (GPU-TS Dec %.1f + Mip %.1f ms)",
+                                                    ntc.totalDecodeMs, ntc.decodeOnlyMs, ntc.mipGenOnlyMs);
+                                    } else {
+                                        ImGui::Text("Pre-Decode (12 mats): %.1f ms (%.2f ms/mat | %.0f MPix/s)",
+                                                    ntc.totalDecodeMs, ntc.avgPerMaterialMs, ntc.throughputMPixPerSec);
+                                    }
                                     if (ntc.usingNpu) {
-                                        ImGui::Text("NPU Infer (%u tiles): %.1f ms | %s",
+                                        ImGui::Text("Ext Infer (%u tiles): %.1f ms | %s",
                                                     ntc.totalTiles, ntc.npuInferMs, ntc.tensorMemoryPath.c_str());
                                     }
-                                    ImGui::Text("Cache VRAM: %.1f MB (RG8 Nor) | Steady Shading: 0.00 ms", t.texLab.vramMb);
                                 }
                                 if (!ntc.fallbackReason.empty()) {
                                     ImGui::TextDisabled("%s", ntc.fallbackReason.c_str());
                                 }
                             } else {
-                                ImGui::Text("VRAM: %.2f MB (%s) | Load: %.1f ms",
-                                            t.texLab.vramMb,
+                                ImGui::Text("Format: %s | Load: %.1f ms",
                                             t.texLab.nativeHardwareCompressed ? "Native HW ASTC" : "RGBA8 / Bit-Exact Preview",
                                             t.texLab.loadTimeMs);
                             }
                             if (settings.texCompressionMode == TextureCompressionMode::Uncompressed) {
                                 ImGui::TextDisabled("Ground Truth: Lossless CC0 Reference");
-                            } else {
+                            } else if (t.texLab.metricsMeasured) {
                                 ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.40f, 1.0f),
-                                                   "Avg Alb %.2f dB | Nor %.2f deg | ORM %.2f dB",
+                                                   "%s: Alb %.2f dB | Nor %.2f deg | ORM %.2f dB",
+                                                   t.texLab.metricsLabel.c_str(),
                                                    t.texLab.avgAlbedoPsnrDb, t.texLab.avgNormalAngErrDeg, t.texLab.avgOrmPsnrDb);
+                            } else {
+                                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.35f, 1.0f),
+                                                   "%s: Offline PSNR Unmeasured (use Split/Heatmap)",
+                                                   t.texLab.metricsLabel.c_str());
+                                if (t.texLab.hasPreTranscodeSourceMetrics) {
+                                    ImGui::TextDisabled("Pre-Transcode Src: Alb %.2f dB | Nor %.2f deg | ORM %.2f dB",
+                                                        t.texLab.preTranscodeAlbPsnrDb, t.texLab.preTranscodeNorAngDeg, t.texLab.preTranscodeOrmPsnrDb);
+                                }
+                            }
+                            if (isAnyNtc && t.texLab.hasAstc10x10Ref) {
+                                ImGui::TextDisabled("Near-Bitrate Ref [ASTC 10x10 5.21 bpp]: Alb %.2f | Nor %.2f | ORM %.2f",
+                                                    t.texLab.astc10AlbPsnrDb, t.texLab.astc10NorAngDeg, t.texLab.astc10OrmPsnrDb);
                             }
                             if (ImGui::TreeNode("12-Material Quality Breakdown")) {
+                                if (!t.texLab.metricsMeasured) {
+                                    if (t.texLab.hasPreTranscodeSourceMetrics) {
+                                        ImGui::TextDisabled("Showing pre-transcode NTC-64 source metrics (post-HW block loss unmeasured offline):");
+                                    } else {
+                                        ImGui::TextDisabled("Offline metrics unavailable for this path:");
+                                    }
+                                }
                                 for (size_t mi = 0; mi < t.texLab.materials.size(); ++mi) {
                                     const auto& ms = t.texLab.materials[mi];
-                                    ImGui::Text("%02zu %-18s [%-7s] Alb%.1f Nor%.2f",
-                                                mi, ms.displayName.substr(0, 18).c_str(), ms.category.c_str(),
-                                                ms.albedoPsnrDb, ms.normalAngErrDeg);
+                                    ImGui::Text("%02zu %-17s [%-7s] Alb%.1f Nor%.2f ORM%.1f",
+                                                mi, ms.displayName.substr(0, 17).c_str(), ms.category.c_str(),
+                                                ms.albedoPsnrDb, ms.normalAngErrDeg, ms.ormPsnrDb);
                                 }
                                 ImGui::TreePop();
                             }

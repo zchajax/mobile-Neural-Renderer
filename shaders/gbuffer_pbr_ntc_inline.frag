@@ -1,6 +1,6 @@
 #version 450
 // Zero-Cache NTC-Inline Fragment Shader (Universal Vulkan 1.1 FP32 64-wide fallback)
-// Total PBR VRAM = 7.17 MB (0 MB decoded cache, 0.0 ms cold-start!).
+// Active NTC VRAM = 7.17 MiB latents+weights (0 MiB decoded texture cache, no pre-decode pass).
 // Uses vectorized vec4 SSBO weight loads (4x fewer load instructions).
 
 #include "common/gbuffer_pbr_ntc_inline_body.glsl"

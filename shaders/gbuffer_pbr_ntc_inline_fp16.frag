@@ -1,7 +1,7 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 // Zero-Cache NTC-Inline Fragment Shader (Quality 64-wide FP16 f16vec4, 10,952 MACs/px)
-// Total PBR VRAM = 7.17 MB (0 MB decoded cache, 0.0 ms cold-start!).
+// Active NTC VRAM = 7.17 MiB latents+weights (0 MiB decoded texture cache, no pre-decode pass).
 // Vectorized vec4 SSBO weight loads reduce SSBO load instructions by 4x on mobile GPUs!
 
 #include "common/gbuffer_pbr_ntc_inline_body.glsl"

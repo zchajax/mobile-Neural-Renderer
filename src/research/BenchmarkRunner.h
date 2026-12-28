@@ -1,11 +1,24 @@
 #pragma once
 
 #include "core/Types.h"
+#include "neural/NeuralBackend.h"
+#include "neural/NtcDecoder.h"
 #include "rhi/VulkanContext.h"
+#include "scene/Scene.h"
 #include <string>
 #include <vector>
 
 namespace mnr {
+
+struct BenchmarkExecutionEvidence {
+    std::string sceneName;
+    bool giActive = false;
+    NeuralFeatureStats giStats;
+    bool texLabActive = false;
+    TextureCompressionMode texMode = TextureCompressionMode::Uncompressed;
+    NtcDecodeStats ntcStats;
+    Scene::TexLabMemoryBreakdown texMem;
+};
 
 struct BenchmarkSample {
     uint32_t frameIdx = 0;
@@ -27,7 +40,8 @@ public:
 
     void RecordFrame(float cpuMs, float gpuTotalMs, float npuInferMs, const std::vector<PassTiming>& passes);
     void WriteReport(const VulkanContext& ctx, const RenderSettings& settings,
-                     VkExtent2D renderExtent, VkExtent2D displayExtent);
+                     VkExtent2D renderExtent, VkExtent2D displayExtent,
+                     const BenchmarkExecutionEvidence& evidence = {});
 
 private:
     bool mActive = false;

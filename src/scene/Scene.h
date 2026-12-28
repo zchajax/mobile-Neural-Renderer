@@ -34,9 +34,30 @@ public:
         PbrCompressionMetrics astc4x4;
         PbrCompressionMetrics astc6x6;
         PbrCompressionMetrics astc8x8;
-        PbrCompressionMetrics ntc;
+        PbrCompressionMetrics astc10x10;
+        PbrCompressionMetrics ntc;           // Alias of ntc64[0] (Mip0)
+        PbrCompressionMetrics ntc64[3];      // Exact offline Mip0 / Mip1 / Mip2 metrics for 64-wide decoder
+        PbrCompressionMetrics ntcFast32[3];  // Exact offline Mip0 / Mip1 / Mip2 metrics for Fast32 decoder
+        bool hasAstc10x10 = false;
+        bool hasNtc64Mip[3]{false, false, false};
+        bool hasNtcFast32Mip[3]{false, false, false};
         float ntcMip1AlbedoPsnrDb = 0.0f;
         float ntcMip1NormalAngErrDeg = 0.0f;
+    };
+
+    struct TexLabMemoryBreakdown {
+        size_t distributionDiskBytes = 0;       // Distribution payload for active mode
+        size_t activeLatentWeightsBytes = 0;    // Resident .mntc + MLP weights + meta SSBOs (0 after budget-mode transcode!)
+        size_t decodedCacheVramBytes = 0;       // Resident active texture array cache (0 for Inline)
+        size_t residentNpuSlotsBytes = 0;       // Resident NPU/DirectML tile staging/AHB slots (0 when NPU released!)
+        size_t transientPeakVramBytes = 0;      // Transient peak during decode/transcode (scratch + block staging)
+        size_t referenceRawVramBytes = 0;       // Resident 192 MiB Raw A/B reference (0 in Production Budget Mode!)
+        size_t otherCachedModesVramBytes = 0;   // Any additional cached mode arrays
+        size_t totalResidentTexLabVramBytes = 0;// Exact sum of resident TexLab GPU resources
+        bool rawReferenceResident = false;
+        bool budgetModeActive = false;
+        uint32_t loadedMaterialCount = 0;
+        uint32_t expectedMaterialCount = 0;
     };
 
     struct PbrTextureArraySet {
@@ -44,6 +65,7 @@ public:
         GpuImage normalArray;
         GpuImage ormArray;
         uint32_t layerCount = 0;
+        uint32_t loadedFileCount = 0;
         uint32_t resolution = 0;
         size_t diskBytes = 0;
         size_t vramBytes = 0;
@@ -53,7 +75,10 @@ public:
     };
 
     // Builds one of the 5 built-in graphics/neural benchmark scenes
-    void LoadPreset(VulkanContext& ctx, ScenePreset preset);
+    void LoadPreset(VulkanContext& ctx, ScenePreset preset,
+                    bool texBudgetMode = false,
+                    TextureCompressionMode initialTexMode = TextureCompressionMode::Uncompressed,
+                    bool needTexCompareRef = false);
     void BuildShowcaseScene(VulkanContext& ctx) { LoadPreset(ctx, ScenePreset::SubPixelStress_NSS); }
 
     // Loads a custom glTF 2.0 (.gltf / .glb) scene (falls back to SubPixelStress on error)
@@ -68,7 +93,15 @@ public:
                                   int ntcTargetMip = 0,
                                   bool allowFp16Compute = true,
                                   bool forceNtcRedecode = false,
-                                  bool ntcInlineFast32 = false);
+                                  bool ntcInlineFast32 = false,
+                                  bool budgetMode = false,
+                                  bool keepRawReference = true);
+
+    // Lazy-load or release the 192 MiB Raw A/B reference array (returns true if descriptor rebind needed)
+    bool EnsureReferencePbrLoaded(VulkanContext& ctx);
+    bool ReleaseReferencePbrIfUnused(VulkanContext& ctx);
+    bool IsReferencePbrResident() const { return mPbrModeSets[0].valid; }
+    TexLabMemoryBreakdown GetTexLabMemoryBreakdown() const;
 
     // Reloads .mntc / shared NTC decoder weights from disk (used by Hot-Reload button)
     bool ReloadNtcAssets(VulkanContext& ctx,
@@ -77,7 +110,9 @@ public:
                          int ntcBackendPref,
                          int ntcTargetMip,
                          bool allowFp16Compute,
-                         bool ntcInlineFast32 = false);
+                         bool ntcInlineFast32 = false,
+                         bool budgetMode = false,
+                         bool keepRawReference = true);
 
     void Update(float dt, bool animate);
     void SetDeterministicTime(float timeSec);
@@ -118,7 +153,8 @@ private:
     void BuildCornellBoxScene(VulkanContext& ctx);
     void BuildSponzaAtriumScene(VulkanContext& ctx);
     void BuildMaterialGalleryScene(VulkanContext& ctx);
-    void BuildTextureCompressionLabScene(VulkanContext& ctx);
+    void BuildTextureCompressionLabScene(VulkanContext& ctx, bool texBudgetMode, bool preloadRawReference);
+    void LogTexLabExecutionTrace() const;
 
     uint32_t UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices);
     void UpdateTransforms(bool savePrev);
@@ -137,6 +173,7 @@ private:
     int mLastNtcTargetMip = -1;
     bool mLastNtcAllowFp16 = true;
     bool mLastNtcInlineFast32 = false;
+    bool mTexBudgetMode = false;
     TextureCompressionMode mLastNtcDecodedMode = TextureCompressionMode::Uncompressed;
     TextureCompressionMode mActiveTexMode = TextureCompressionMode::Uncompressed;
     std::vector<PbrMaterialMeta> mPbrLabMaterials;

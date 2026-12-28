@@ -16,23 +16,33 @@ namespace mnr {
 
 struct NtcDecodeStats {
     bool valid = false;
-    bool usingNpu = false;
+    int requestedBackendPref = 0;
+    bool usingNpu = false;                // Any external INeuralRuntime (NNAPI/QNN/CoreML/DirectML/CPU)
+    bool usingHardwareNpu = false;        // Strictly dedicated hardware NPU/APU/ANE (excludes DirectML/CPU)
     bool usingZeroCopy = false;
     bool usingFp16Compute = false;
     bool usingFast32 = false;
     bool hasFast32Weights = false;
+    bool fellBackFromRequest = false;
     bool isHardwareCompressedCache = false;
     bool isInlineZeroCache = false;
+    bool hasStageBreakdown = false;       // False when single-submit GPU batch ran without Vulkan timestamps
+    bool stageTimingFromGpuTimestamps = false;
+    bool postBakeLatentsReleased = false; // True in Production Budget Mode after HW transcode freed latents/weights/NPU
     uint32_t materialCount = 0;
     uint32_t decodedRes = 0;
     uint32_t targetMip = 0;
     uint32_t totalTiles = 0;
-    size_t diskBytes = 0;
+    size_t diskBytes = 0;                 // Distribution bytes (.mntc + active shared decoder)
     size_t sharedWeightsBytes = 0;
-    size_t cacheVramBytes = 0;
-    float totalDecodeMs = 0.0f;
-    float decodeOnlyMs = 0.0f;
-    float transcodeOnlyMs = 0.0f;
+    size_t activeLatentWeightsBytes = 0;  // Resident GPU SSBO bytes (.mntc + active weights + meta; 0 after budget-mode post-bake release!)
+    size_t cacheVramBytes = 0;            // Resident decoded/transcoded 2D_ARRAY cache VRAM ONLY (0 for Inline!)
+    size_t transientPeakVramBytes = 0;    // Transient peak during decode/transcode (scratch + block staging + NPU slots)
+    float assetInitMs = 0.0f;             // Disk read + SSBO upload latency for .mntc + shared decoder weights
+    float totalDecodeMs = 0.0f;           // Wall-clock pre-decode/transcode time (0 when Inline has no pre-decode pass)
+    float decodeOnlyMs = -1.0f;           // < 0 when unavailable (fused batch without GPU timestamps)
+    float mipGenOnlyMs = -1.0f;           // < 0 when unavailable
+    float transcodeOnlyMs = -1.0f;        // < 0 when unavailable
     float avgPerMaterialMs = 0.0f;
     float avgPerTileMs = 0.0f;
     float npuInferMs = 0.0f;
@@ -45,17 +55,17 @@ struct NtcDecodeStats {
 };
 
 // Unified Mobile Neural Texture Compression Runtime supporting ALL 3 production architectures
-// from the EXACT SAME unified .mntc asset (7.17 MB for 12x 1K PBR):
-//   1. NTC-Streaming : NPU/GPU decode -> uncompressed physical 2D_ARRAY cache (160 MB Mip0 / 40 MB Mip1)
+// from the EXACT SAME unified .mntc asset (~7.17 MiB for 12x 1K PBR):
+//   1. NTC-Streaming : NPU/GPU decode -> uncompressed physical 2D_ARRAY cache (160 MiB Mip0 / 40 MiB Mip1)
 //   2. NTC-Transcode : NPU/GPU decode into tiny 1-layer scratch -> online GPU block compress ->
-//                      native HW-compressed 2D_ARRAY (Mobile ETC2+EAC / Desktop BC1+BC5: 32 MB Mip0 / 8 MB Mip1!)
-//   3. NTC-Inline    : Zero decoded cache (7.17 MB total VRAM, 0.0 ms cold-start!) — GBufferPbrPass
-//                      evaluates INT4 latents + shared FP16 MLP directly per visible fragment!
+//                      native HW-compressed 2D_ARRAY (Mobile ETC2+EAC / Desktop BC1+BC5: 32 MiB Mip0 / 8 MiB Mip1)
+//   3. NTC-Inline    : Zero decoded texture cache (~7.17 MiB active latents+weights, no pre-decode pass) —
+//                      GBufferPbrPass evaluates INT4 latents + shared FP16 MLP directly per visible fragment.
 class NtcDecoder {
 public:
     static constexpr uint32_t kTileSize = 256;
-    static constexpr uint32_t kSharedWeightFloats = 10952; // 64*32+64 + 64*64+64 + 64*64+64 + 8*64+8
-    static constexpr uint32_t kFast32WeightFloats = 2376;  // 32*32+32 + 32*32+32 + 8*32+8 (4.75x lighter!)
+    static constexpr uint32_t kSharedWeightFloats = 10952; // 64*32+64 + 64*64+64 + 64*64+64 + 8*64+8 (10,752 MACs/px)
+    static constexpr uint32_t kFast32WeightFloats = 2376;  // 32*32+32 + 32*32+32 + 8*32+8 (2,304 MACs/px, 4.67x fewer MACs)
 
     ~NtcDecoder() = default;
 
@@ -79,15 +89,26 @@ public:
                                int targetMip,
                                bool allowFp16Compute);
 
-    // Mode 3 (NTC-Inline): Release ALL physical decoded caches so VRAM drops strictly to 7.17 MB (.mntc only!).
+    // Mode 3 (NTC-Inline): Release ALL physical decoded caches so only active latent/weight SSBOs (~7.17 MiB) remain.
     bool ActivateInlineMode(VulkanContext& ctx, bool useFast32, bool allowFp16);
+
+    // Production Budget Mode (Route 2 post-bake): release NPU runtime, tile slots, and .mntc/weight SSBOs
+    // while keeping the persistent HW-compressed 2D_ARRAY (ETC2/EAC or BC1/BC5) intact -> zero residual VRAM!
+    void ReleasePostBakeTransientResources(VulkanContext& ctx);
+
+    // Release decoded/transcoded caches & NPU runtime when switching away from NTC to Raw/ASTC.
+    void ReleaseDecodedCaches(VulkanContext& ctx);
 
     void Destroy(VulkanContext& ctx);
 
     bool IsInitialized() const { return mInitialized; }
+    bool HasLatentsResident() const { return mLatentsResident && mAllLatentsBuf.IsValid(); }
     bool HasDecodedCache() const { return mCacheValid; }
     bool HasTranscodedCache() const { return mTranscodeValid; }
     bool HasFastWeights() const { return mFastWeightsBuf.IsValid(); }
+    size_t GetActiveLatentWeightsBytes() const;
+    size_t GetResidentCacheVramBytes() const;
+    size_t GetResidentNpuSlotBytes() const;
 
     const GpuImage& GetAlbedoArray() const { return mTranscodeValid ? mTranscodeAlbedo : mCacheAlbedo; }
     const GpuImage& GetNormalArray() const { return mTranscodeValid ? mTranscodeNormal : mCacheNormal; }
@@ -196,7 +217,9 @@ private:
     void GenerateCacheMipmaps(VulkanContext& ctx, VkCommandBuffer cmd);
 
     bool mInitialized = false;
+    bool mLatentsResident = false;
     bool mHasRg8Storage = false;
+    float mAssetInitMs = 0.0f;
     bool mCacheValid = false;
     uint32_t mCacheRes = 0;
     uint32_t mCacheLayers = 0;

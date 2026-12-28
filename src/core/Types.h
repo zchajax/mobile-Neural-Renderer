@@ -54,7 +54,7 @@ enum class TextureCompressionMode : int {
     Astc8x8 = 3,      // True Arm ASTC 8x8 hardware baseline (~8.0 bpp w/ mips — exposes clear block artifacts)
     NtcStreaming = 4, // Unified .mntc NPU/GPU decode -> uncompressed cache (160 MB Mip0 / 40 MB Mip1)
     NtcTranscode = 5, // Unified .mntc NPU/GPU decode -> GPU online ETC2/EAC (mobile) or BC1/BC5 (PC) HW block cache (32 MB / 8 MB!)
-    NtcInline = 6     // Unified .mntc zero-cache per-pixel GPU shader decode (7.17 MB VRAM, 0.0 ms cold-start!)
+    NtcInline = 6     // Unified .mntc zero-cache per-pixel GPU shader decode (~7.17 MiB active latents, no pre-decode pass)
 };
 
 enum class GiMode : int {
@@ -132,11 +132,12 @@ struct RenderSettings {
 
     // Texture Compression Lab (ASTC 4x4 / 6x6 / 8x8 vs Mobile NTC multi-channel PBR stress test)
     TextureCompressionMode texCompressionMode = TextureCompressionMode::Uncompressed;
+    bool texBudgetMode = false;   // Production Budget Mode: lazy-load Raw only for Split/Loupe/Heatmap & release post-bake latents/NPU!
     bool texSplitCompare = false; // When SplitCompare active in TexLab: Left = Raw Ground Truth, Right = Compressed
     float normalMapStrength = 1.0f;
     int ntcBackendPref = 0;       // 0=Auto(NPU->GPU FP16), 1=GPU Compute FP16(No-NPU), 2=NPU Single-Graph, 3=GPU Compute FP32
     int ntcTargetMip = 0;         // Unified .mntc Tier Cap: 0=1024px Flagship, 1=512px Low-End(1/4 Cost), 2=256px Ultra-Low(1/16)
-    bool ntcInlineFast32 = false; // False: 64-wide Quality (10.9K MACs/px); True: 32-wide Fast Mobile (2.3K MACs/px, 4.75x lighter)
+    bool ntcInlineFast32 = false; // False: 64-wide Quality (10,752 MACs/px); True: 32-wide Fast Mobile (2,304 MACs/px, 4.67x fewer MACs)
     bool requestNtcBenchmark = false; // One-shot trigger to run cold-start decode/transcode benchmark across all 12 materials
 
     MobileQualityPreset qualityPreset = MobileQualityPreset::Custom;

@@ -191,6 +191,9 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
             const std::string inlineFast = readExtra(intent, midGetStr, "ntc_inline_fast");
             if (inlineFast == "1" || inlineFast == "true") s.ntcInlineFast32 = true;
 
+            const std::string texBudget = readExtra(intent, midGetStr, "tex_budget");
+            if (texBudget == "1" || texBudget == "true") s.texBudgetMode = true;
+
             const std::string fp16Str = readExtra(intent, midGetStr, "fp16");
             if (fp16Str == "0" || fp16Str == "false") s.useFp16Hint = false;
 
@@ -249,10 +252,10 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
                     outCam.camPitch = v[5];
                 }
             }
-            if (!scene.empty() || !texMode.empty() || !ntcBe.empty() || !ntcMip.empty() || !inlineFast.empty()) {
-                MNR_LOG_INFO("Android Intent overrides: scene='%s' tex_mode='%s' ntc_backend='%s' ntc_mip='%s' inline_fast='%s' scale='%s' split='%s' loupe='%s'",
+            if (!scene.empty() || !texMode.empty() || !ntcBe.empty() || !ntcMip.empty() || !inlineFast.empty() || !texBudget.empty()) {
+                MNR_LOG_INFO("Android Intent overrides: scene='%s' tex_mode='%s' ntc_backend='%s' ntc_mip='%s' inline_fast='%s' tex_budget='%s' scale='%s' split='%s' loupe='%s'",
                              scene.c_str(), texMode.c_str(), ntcBe.c_str(), ntcMip.c_str(), inlineFast.c_str(),
-                             scale.c_str(), split.c_str(), loupe.c_str());
+                             texBudget.c_str(), scale.c_str(), split.c_str(), loupe.c_str());
             }
         }
         if (intCls) env->DeleteLocalRef(intCls);

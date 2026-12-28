@@ -417,7 +417,7 @@ def read_mntc_file(path: Path, device: torch.device) -> Tuple[torch.Tensor, torc
 
 
 class NtcFast32Decoder(nn.Module):
-    """Distilled 32-wide Residual MLP (32->32->32->8, 2304 MACs/px = 4.75x lighter than 64-wide)
+    """Distilled 32-wide Residual MLP (32->32->32->8, 2,304 vs 10,752 = 4.67x fewer MACs/px than 64-wide)
     operating on the EXACT SAME unified .mntc INT4 latents for zero-cache mobile NTC-Inline shading."""
 
     def __init__(self) -> None:
@@ -434,7 +434,7 @@ class NtcFast32Decoder(nn.Module):
 
 def distill_fast32_decoder(slots: List[str], device: torch.device, steps: int = 2400) -> Path:
     """Distill the 32-wide mobile inline MLP directly against existing frozen .mntc latents + ground truth."""
-    print(f"\n=== Distilling Fast 32-Wide Mobile Inline Decoder ({steps} steps, 4.75x fewer MACs/px) ===")
+    print(f"\n=== Distilling Fast 32-Wide Mobile Inline Decoder ({steps} steps, 4.67x fewer MACs/px) ===")
     w_ch = torch.tensor([5.0, 5.0, 5.0, 1.5, 1.5, 1.4, 1.8, 1.1], device=device)
     data = {}
     for s in slots:

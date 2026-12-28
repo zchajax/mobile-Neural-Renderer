@@ -1,6 +1,6 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-// Zero-Cache NTC-Inline Fragment Shader (Lean Mobile 32-wide FP16 f16vec4, 2,304 MACs/px = 4.75x lighter!)
+// Zero-Cache NTC-Inline Fragment Shader (Lean Mobile 32-wide FP16 f16vec4, 2,304 MACs/px = 4.67x fewer MACs)
 // Reads the EXACT SAME 7.17 MB unified .mntc latents with a distilled 9.5 KB 32->32->32->8 decoder!
 // Vectorized vec4 SSBO weight loads reduce SSBO load instructions by 4x on mobile GPUs!
 

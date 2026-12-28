@@ -66,10 +66,11 @@ void PrintHelp() {
         "  --tex-mode <raw|astc4x4|astc6x6|astc8x8|ntc|ntc_transcode|ntc_inline> Select TexLab PBR mode\n"
         "  --ntc-backend <auto|gpu|npu|gpu32>      Select Mobile NTC tile decoder backend\n"
         "  --ntc-mip <0|1|2>                       Select unified .mntc device-tier mip cap (1024/512/256)\n"
-        "  --ntc-inline-fast                       Use distilled Fast 32-wide mobile MLP (4.75x lighter) in NTC-Inline\n"
+        "  --ntc-inline-fast                       Use distilled Fast 32-wide mobile MLP (4.67x fewer MACs) in NTC-Inline\n"
+        "  --tex-budget                            Production Budget Mode: zero-residual VRAM (no Raw preload, free post-bake latents/NPU)\n"
         "  --tex-split                             A/B split compares Raw vs Compressed PBR in TexLab\n"
         "  --gi <off|ambient|neural>               Select GI mode (default neural)\n"
-        "  --gi-backend <auto|gpu|dml|cpu|nnapi>   Select Neural GI runtime backend\n"
+        "  --gi-backend <auto|gpu|dml|cpu|qnn|mtk|coreml|nnapi> Select Neural GI runtime backend\n"
         "  --gi-grid-scale <high|medium|low>       Select Neural GI coarse grid scale (1/2, 1/3, 1/4)\n"
         "  --gi-int8                               Compress UV2 Lightmap to per-channel INT8 (50%% VRAM)\n"
         "  --gtao-half-res                         Run Mobile Half-Res GTAO with bilateral upsample\n"
@@ -80,6 +81,7 @@ void PrintHelp() {
         "  --no-fp16                               Force FP32 GPU compute shaders instead of FP16 f16vec4\n"
         "  --tod                                   Enable dynamic Time-Of-Day (Sun + Shadows + GI)\n"
         "  --tod-hour <5.0..20.0>                  Enable TOD at exact solar hour (e.g. 6.4, 12.0, 17.4, 19.5)\n"
+        "  --tod-jump <frame:hour[,frame:hour]>    Schedule same-process discrete TOD jumps for GI history invalidation tests\n"
         "  --tod-auto                              Enable automatic Time-Of-Day progression\n"
         "  --mode <off|upscale|mlp>                Neural upscale/post pass mode (default off)\n"
         "  --view <final|split|lowres|albedo|normal|roughness|motion|depth|error|gi|ao|ibl|texerr>\n"
@@ -115,6 +117,8 @@ int main(int argc, char** argv) {
     bool hasCustomCam = false;
     glm::vec3 camTarget{0.0f};
     float camDist = 6.0f, camYaw = 0.0f, camPitch = 0.0f;
+    struct ScheduledTodJump { uint32_t frame; float hour; };
+    std::vector<ScheduledTodJump> todJumps;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -152,6 +156,8 @@ int main(int argc, char** argv) {
             cfg.initialSettings.ntcTargetMip = std::clamp(std::atoi(nextArg().c_str()), 0, 2);
         } else if (a == "--ntc-inline-fast") {
             cfg.initialSettings.ntcInlineFast32 = true;
+        } else if (a == "--tex-budget") {
+            cfg.initialSettings.texBudgetMode = true;
         } else if (a == "--tex-split") {
             cfg.initialSettings.texSplitCompare = true;
             cfg.initialSettings.debugView = mnr::DebugViewMode::SplitCompare;
@@ -193,6 +199,9 @@ int main(int argc, char** argv) {
             else if (b == "gpu") cfg.initialSettings.giBackendPref = 1;
             else if (b == "dml") cfg.initialSettings.giBackendPref = 2;
             else if (b == "cpu") cfg.initialSettings.giBackendPref = 3;
+            else if (b == "qnn") cfg.initialSettings.giBackendPref = 4;
+            else if (b == "mtk") cfg.initialSettings.giBackendPref = 5;
+            else if (b == "coreml") cfg.initialSettings.giBackendPref = 6;
             else if (b == "nnapi") cfg.initialSettings.giBackendPref = 7;
         } else if (a == "--gi-sync") {
             cfg.initialSettings.giAsyncPipelined = false;
@@ -206,6 +215,21 @@ int main(int argc, char** argv) {
         } else if (a == "--tod-hour") {
             cfg.initialSettings.enableTod = true;
             cfg.initialSettings.todHour = static_cast<float>(std::atof(nextArg().c_str()));
+        } else if (a == "--tod-jump") {
+            // Format: frame:hour[,frame:hour,...], e.g. 10:19.5 or 8:19.5,16:6.5
+            std::string spec = nextArg();
+            size_t pos = 0;
+            while (pos < spec.size()) {
+                size_t comma = spec.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+                unsigned int jf = 0;
+                float jh = 12.0f;
+                if (std::sscanf(tok.c_str(), "%u:%f", &jf, &jh) == 2) {
+                    todJumps.push_back({jf, jh});
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
         } else if (a == "--tod-auto") {
             cfg.initialSettings.enableTod = true;
             cfg.initialSettings.todAutoAdvance = true;
@@ -506,6 +530,15 @@ int main(int argc, char** argv) {
                 if (f != 0.0f || r != 0.0f || u != 0.0f) {
                     app.GetCamera().FlyMove(f, r, u, app.GetLastDeltaSeconds(), boost);
                 }
+            }
+        }
+
+        for (const auto& j : todJumps) {
+            if (j.frame == renderedFrames) {
+                app.GetSettings().enableTod = true;
+                app.GetSettings().todAutoAdvance = false;
+                app.GetSettings().todHour = j.hour;
+                MNR_LOG_INFO("Applied scheduled --tod-jump at frame %u -> %.2fh", renderedFrames, j.hour);
             }
         }
 

@@ -410,9 +410,10 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
     ubo.skyColorAndFactor = glm::vec4(targets.skyRadiance,
                                       (fc.settings && fc.settings->enableTod) ? 1.0f : 0.0f);
     const bool inTexLab = fc.scene && fc.scene->HasPbrLabMaterials();
-    const bool texSplitActive = inTexLab && fc.settings && fc.settings->texSplitCompare &&
+    const bool refPbrReady = inTexLab && fc.scene->IsReferencePbrResident();
+    const bool texSplitActive = refPbrReady && fc.settings && fc.settings->texSplitCompare &&
                                 (fc.settings->debugView == DebugViewMode::SplitCompare);
-    const bool texErrActive = inTexLab && fc.settings &&
+    const bool texErrActive = refPbrReady && fc.settings &&
                               (fc.settings->debugView == DebugViewMode::CompressionError);
     ubo.texCompareParams = glm::vec4(
         texSplitActive ? 1.0f : 0.0f,

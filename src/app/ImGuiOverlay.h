@@ -5,6 +5,7 @@
 #include "neural/NeuralBackend.h"
 #include "neural/NtcDecoder.h"
 #include "rhi/VulkanContext.h"
+#include "scene/Scene.h"
 #include <string>
 #include <vector>
 
@@ -41,10 +42,21 @@ struct TexLabTelemetry {
     float vramMb = 0.0f;
     float avgBppWithMips = 0.0f;
     float loadTimeMs = 0.0f;
+    bool metricsMeasured = true;
+    std::string metricsLabel;
     float avgAlbedoPsnrDb = 0.0f;
     float avgNormalAngErrDeg = 0.0f;
     float avgOrmPsnrDb = 0.0f;
+    bool hasPreTranscodeSourceMetrics = false;
+    float preTranscodeAlbPsnrDb = 0.0f;
+    float preTranscodeNorAngDeg = 0.0f;
+    float preTranscodeOrmPsnrDb = 0.0f;
+    bool hasAstc10x10Ref = false;
+    float astc10AlbPsnrDb = 0.0f;
+    float astc10NorAngDeg = 0.0f;
+    float astc10OrmPsnrDb = 0.0f;
     bool nativeHardwareCompressed = false;
+    Scene::TexLabMemoryBreakdown memBreakdown;
     NtcDecodeStats ntcStats;
     std::vector<TexLabMaterialStat> materials;
 };

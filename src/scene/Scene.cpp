@@ -478,12 +478,12 @@ void Scene::LoadPbrLabManifest() {
         auto cat = ExtractJsonStringField(block, "category");
         if (!cat.empty()) meta.category = cat;
 
-        auto parseMetricsBlock = [&](const char* key, PbrCompressionMetrics& dst) {
+        auto parseMetricsBlock = [&](const char* key, PbrCompressionMetrics& dst) -> bool {
             size_t kp = block.find(std::string("\"") + key + "\"");
-            if (kp == std::string::npos) return;
+            if (kp == std::string::npos) return false;
             size_t ob = block.find('{', kp);
             size_t cb = block.find('}', ob);
-            if (ob == std::string::npos || cb == std::string::npos) return;
+            if (ob == std::string::npos || cb == std::string::npos) return false;
             std::string sub = block.substr(ob, cb - ob + 1);
             dst.compressedBytes = static_cast<uint32_t>(std::max(0.0f, ExtractJsonFloatField(sub, "bytes")));
             dst.bppWithMips = ExtractJsonFloatField(sub, "bpp_total_with_mips");
@@ -491,11 +491,23 @@ void Scene::LoadPbrLabManifest() {
             dst.normalPsnrDb = ExtractJsonFloatField(sub, "normal_psnr_db");
             dst.normalAngErrDeg = ExtractJsonFloatField(sub, "normal_ang_err_deg");
             dst.ormPsnrDb = ExtractJsonFloatField(sub, "orm_psnr_db");
+            return dst.albedoPsnrDb > 0.0f || dst.ormPsnrDb > 0.0f;
         };
         parseMetricsBlock("astc4x4", meta.astc4x4);
         parseMetricsBlock("astc6x6", meta.astc6x6);
         parseMetricsBlock("astc8x8", meta.astc8x8);
-        parseMetricsBlock("ntc", meta.ntc);
+        meta.hasAstc10x10 = parseMetricsBlock("astc10x10", meta.astc10x10);
+        const bool hasLegacyNtc = parseMetricsBlock("ntc", meta.ntc);
+        meta.hasNtc64Mip[0] = parseMetricsBlock("ntc64_mip0", meta.ntc64[0]);
+        meta.hasNtc64Mip[1] = parseMetricsBlock("ntc64_mip1", meta.ntc64[1]);
+        meta.hasNtc64Mip[2] = parseMetricsBlock("ntc64_mip2", meta.ntc64[2]);
+        meta.hasNtcFast32Mip[0] = parseMetricsBlock("ntc_fast32_mip0", meta.ntcFast32[0]);
+        meta.hasNtcFast32Mip[1] = parseMetricsBlock("ntc_fast32_mip1", meta.ntcFast32[1]);
+        meta.hasNtcFast32Mip[2] = parseMetricsBlock("ntc_fast32_mip2", meta.ntcFast32[2]);
+        if (!meta.hasNtc64Mip[0] && hasLegacyNtc) {
+            meta.ntc64[0] = meta.ntc;
+            meta.hasNtc64Mip[0] = true;
+        }
         {
             size_t kp = block.find("\"ntc\"");
             if (kp != std::string::npos) {
@@ -565,6 +577,7 @@ bool Scene::EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode)
             dst.ormArray = rhi::CreateTexture2DArrayFromAstc(ctx, ormMips, w, h, bw, bh, false, "TexLab_ASTC_ORM");
             if (dst.albedoArray.IsValid() && dst.normalArray.IsValid() && dst.ormArray.IsValid()) {
                 dst.layerCount = layerCount;
+                dst.loadedFileCount = layerCount;
                 dst.resolution = w;
                 dst.diskBytes = totalCompressedBytes;
                 dst.vramBytes = totalCompressedBytes;
@@ -619,6 +632,7 @@ bool Scene::EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode)
     dst.normalArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, norPtrs, targetRes, targetRes, false, "TexLab_RGBA_Normal");
     dst.ormArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, ormPtrs, targetRes, targetRes, false, "TexLab_RGBA_ORM");
     dst.layerCount = layerCount;
+    dst.loadedFileCount = loadedCount;
     dst.resolution = targetRes;
     dst.diskBytes = logicalDiskBytes;
     dst.vramBytes = static_cast<size_t>(targetRes) * targetRes * 4 * 3 * layerCount * 4 / 3;
@@ -633,6 +647,142 @@ bool Scene::EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode)
     return dst.valid;
 }
 
+bool Scene::EnsureReferencePbrLoaded(VulkanContext& ctx) {
+    if (mPreset != ScenePreset::TextureCompressionLab || mPbrLabMaterials.empty()) return false;
+    if (mPbrModeSets[0].valid) return false;
+    const bool ok = EnsurePbrModeLoaded(ctx, TextureCompressionMode::Uncompressed);
+    if (ok) LogTexLabExecutionTrace();
+    return ok;
+}
+
+bool Scene::ReleaseReferencePbrIfUnused(VulkanContext& ctx) {
+    if (mActiveTexMode == TextureCompressionMode::Uncompressed) return false;
+    if (!mPbrModeSets[0].valid) return false;
+    DestroyPbrArraySet(ctx, mPbrModeSets[0]);
+    MNR_LOG_INFO("TextureLab Budget Mode: released unused 192.00 MiB Raw reference PBR arrays.");
+    LogTexLabExecutionTrace();
+    return true;
+}
+
+Scene::TexLabMemoryBreakdown Scene::GetTexLabMemoryBreakdown() const {
+    TexLabMemoryBreakdown b{};
+    b.budgetModeActive = mTexBudgetMode;
+    b.expectedMaterialCount = static_cast<uint32_t>(mPbrLabMaterials.size());
+    b.rawReferenceResident = mPbrModeSets[0].valid;
+    b.residentNpuSlotsBytes = mNtcDecoder.GetResidentNpuSlotBytes();
+    if (mPbrModeSets[0].valid) {
+        b.referenceRawVramBytes = mPbrModeSets[0].vramBytes;
+    }
+
+    const bool isAnyNtc = (mActiveTexMode == TextureCompressionMode::NtcStreaming ||
+                           mActiveTexMode == TextureCompressionMode::NtcTranscode ||
+                           mActiveTexMode == TextureCompressionMode::NtcInline);
+    if (isAnyNtc && mNtcDecoder.GetStats().valid) {
+        const auto& st = mNtcDecoder.GetStats();
+        b.distributionDiskBytes = st.diskBytes;
+        b.activeLatentWeightsBytes = mNtcDecoder.GetActiveLatentWeightsBytes();
+        b.decodedCacheVramBytes = mNtcDecoder.GetResidentCacheVramBytes();
+        b.transientPeakVramBytes = st.transientPeakVramBytes;
+        b.loadedMaterialCount = st.materialCount;
+        for (int i = 1; i < 4; ++i) {
+            if (mPbrModeSets[i].valid) b.otherCachedModesVramBytes += mPbrModeSets[i].vramBytes;
+        }
+        b.totalResidentTexLabVramBytes = b.activeLatentWeightsBytes + b.decodedCacheVramBytes +
+                                         b.residentNpuSlotsBytes + b.referenceRawVramBytes +
+                                         b.otherCachedModesVramBytes;
+    } else {
+        const int rawIdx = static_cast<int>(mActiveTexMode);
+        const int activeIdx = (rawIdx >= 0 && rawIdx < 4) ? rawIdx : 0;
+        const auto& activeSet = mPbrModeSets[activeIdx];
+        b.distributionDiskBytes = activeSet.valid ? activeSet.diskBytes : 0u;
+        b.activeLatentWeightsBytes = mNtcDecoder.GetActiveLatentWeightsBytes();
+        b.decodedCacheVramBytes = (activeIdx != 0 && activeSet.valid) ? activeSet.vramBytes : 0u;
+        b.loadedMaterialCount = activeSet.valid ? activeSet.loadedFileCount : 0u;
+        for (int i = 1; i < 4; ++i) {
+            if (i != activeIdx && mPbrModeSets[i].valid) {
+                b.otherCachedModesVramBytes += mPbrModeSets[i].vramBytes;
+            }
+        }
+        b.totalResidentTexLabVramBytes = b.activeLatentWeightsBytes + b.decodedCacheVramBytes +
+                                         b.residentNpuSlotsBytes + b.referenceRawVramBytes +
+                                         b.otherCachedModesVramBytes;
+    }
+    return b;
+}
+
+void Scene::LogTexLabExecutionTrace() const {
+    if (mPreset != ScenePreset::TextureCompressionLab) return;
+    auto sanitize = [](const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (unsigned char c : s) {
+            if (c == '"') out.push_back('\'');
+            else if (c < 0x20u) out.push_back(' ');
+            else out.push_back(static_cast<char>(c));
+        }
+        return out;
+    };
+    const char* modeId = "raw";
+    switch (mActiveTexMode) {
+        case TextureCompressionMode::Uncompressed: modeId = "raw"; break;
+        case TextureCompressionMode::Astc4x4:      modeId = "astc4x4"; break;
+        case TextureCompressionMode::Astc6x6:      modeId = "astc6x6"; break;
+        case TextureCompressionMode::Astc8x8:      modeId = "astc8x8"; break;
+        case TextureCompressionMode::NtcStreaming: modeId = "ntc_streaming"; break;
+        case TextureCompressionMode::NtcTranscode: modeId = "ntc_transcode"; break;
+        case TextureCompressionMode::NtcInline:    modeId = "ntc_inline"; break;
+    }
+    const auto mem = GetTexLabMemoryBreakdown();
+    const auto& ntc = mNtcDecoder.GetStats();
+    const bool isAnyNtc = (mActiveTexMode == TextureCompressionMode::NtcStreaming ||
+                           mActiveTexMode == TextureCompressionMode::NtcTranscode ||
+                           mActiveTexMode == TextureCompressionMode::NtcInline);
+    const char* reqBeStr = "none";
+    if (isAnyNtc) {
+        if (mActiveTexMode == TextureCompressionMode::NtcInline) {
+            reqBeStr = mLastNtcInlineFast32 ? "inline_fast32" : "inline_64w";
+        } else {
+            const char* kNames[4] = {"auto", "gpu_fp16", "npu", "gpu_fp32"};
+            reqBeStr = kNames[std::clamp(ntc.requestedBackendPref, 0, 3)];
+        }
+    }
+    const std::string actualBe = sanitize(isAnyNtc
+                                              ? ntc.activeBackendName
+                                              : (GetActivePbrArraySet().nativeHardwareCompressed ? "Native_HW_ASTC" : "RGBA8_Preview_Or_Raw"));
+    const std::string fbReasonClean = isAnyNtc ? sanitize(ntc.fallbackReason) : std::string();
+    const uint32_t res = isAnyNtc ? ntc.decodedRes : GetActivePbrArraySet().resolution;
+    const uint32_t mip = isAnyNtc ? ntc.targetMip : 0u;
+    MNR_LOG_INFO("MNR_EXEC_TRACE feature=ntc mode=%s requested_backend=%s actual_backend=\"%s\" is_hw_npu=%d is_ext_rt=%d fp16=%d fast32=%d zero_copy=%d mip=%u res=%u fell_back=%d loaded_mats=%u/%u budget_mode=%d raw_ref_resident=%d post_bake_released=%d has_stage_breakdown=%d has_stage_ts=%d disk_mib=%.2f active_latents_mib=%.2f cache_vram_mib=%.2f npu_slots_mib=%.2f ref_raw_mib=%.2f total_texlab_mib=%.2f peak_tmp_mib=%.2f wall_ms=%.2f dec_ms=%.2f mip_ms=%.2f enc_ms=%.2f fallback_reason=\"%s\"",
+                 modeId,
+                 reqBeStr,
+                 actualBe.c_str(),
+                 (isAnyNtc && ntc.usingHardwareNpu) ? 1 : 0,
+                 (isAnyNtc && ntc.usingNpu) ? 1 : 0,
+                 (isAnyNtc && ntc.usingFp16Compute) ? 1 : 0,
+                 (isAnyNtc && ntc.usingFast32) ? 1 : 0,
+                 (isAnyNtc && ntc.usingZeroCopy) ? 1 : 0,
+                 mip, res,
+                 (isAnyNtc && ntc.fellBackFromRequest) ? 1 : 0,
+                 mem.loadedMaterialCount, mem.expectedMaterialCount,
+                 mem.budgetModeActive ? 1 : 0,
+                 mem.rawReferenceResident ? 1 : 0,
+                 (isAnyNtc && ntc.postBakeLatentsReleased) ? 1 : 0,
+                 (isAnyNtc && ntc.hasStageBreakdown) ? 1 : 0,
+                 (isAnyNtc && ntc.stageTimingFromGpuTimestamps) ? 1 : 0,
+                 static_cast<double>(mem.distributionDiskBytes) / (1024.0 * 1024.0),
+                 static_cast<double>(mem.activeLatentWeightsBytes) / (1024.0 * 1024.0),
+                 static_cast<double>(mem.decodedCacheVramBytes) / (1024.0 * 1024.0),
+                 static_cast<double>(mem.residentNpuSlotsBytes) / (1024.0 * 1024.0),
+                 static_cast<double>(mem.referenceRawVramBytes) / (1024.0 * 1024.0),
+                 static_cast<double>(mem.totalResidentTexLabVramBytes) / (1024.0 * 1024.0),
+                 static_cast<double>(mem.transientPeakVramBytes) / (1024.0 * 1024.0),
+                 isAnyNtc ? ntc.totalDecodeMs : GetActivePbrArraySet().loadTimeMs,
+                 isAnyNtc ? ntc.decodeOnlyMs : -1.0f,
+                 isAnyNtc ? ntc.mipGenOnlyMs : -1.0f,
+                 isAnyNtc ? ntc.transcodeOnlyMs : -1.0f,
+                 fbReasonClean.c_str());
+}
+
 bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                                      TextureCompressionMode mode,
                                      const NeuralRuntimeManager* runtimeMgr,
@@ -641,17 +791,42 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                                      int ntcTargetMip,
                                      bool allowFp16Compute,
                                      bool forceNtcRedecode,
-                                     bool ntcInlineFast32) {
+                                     bool ntcInlineFast32,
+                                     bool budgetMode,
+                                     bool keepRawReference) {
     if (mPreset != ScenePreset::TextureCompressionLab || mPbrLabMaterials.empty()) {
         mActiveTexMode = mode;
         return false;
     }
 
+    mTexBudgetMode = budgetMode;
+    auto freeUnusedAstcSets = [&](int keepSlot) {
+        for (int i = 1; i < 4; ++i) {
+            if (i != keepSlot && mPbrModeSets[i].valid) {
+                DestroyPbrArraySet(ctx, mPbrModeSets[i]);
+            }
+        }
+    };
+    auto applyRawRefPolicy = [&](TextureCompressionMode activeMode) {
+        if (activeMode == TextureCompressionMode::Uncompressed) return;
+        if (budgetMode && !keepRawReference) {
+            if (mPbrModeSets[0].valid) {
+                DestroyPbrArraySet(ctx, mPbrModeSets[0]);
+            }
+        } else if (!budgetMode || keepRawReference) {
+            EnsurePbrModeLoaded(ctx, TextureCompressionMode::Uncompressed);
+        }
+    };
+
     const bool isAnyNtc = (mode == TextureCompressionMode::NtcStreaming ||
                            mode == TextureCompressionMode::NtcTranscode ||
                            mode == TextureCompressionMode::NtcInline);
     if (isAnyNtc) {
-        if (!mNtcDecoder.IsInitialized()) {
+        freeUnusedAstcSets(-1);
+        auto ensureDecoderLatents = [&]() -> bool {
+            if (mNtcDecoder.IsInitialized() && mNtcDecoder.HasLatentsResident()) return true;
+            // Clear non-owning view BEFORE Initialize() destroys prior transcoded/decoded caches
+            mNtcViewSet = PbrTextureArraySet{};
             std::vector<std::string> slots;
             slots.reserve(mPbrLabMaterials.size());
             for (const auto& m : mPbrLabMaterials) slots.push_back(m.slot);
@@ -662,7 +837,8 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                 }
                 return false;
             }
-        }
+            return true;
+        };
         const int clampedMip = std::clamp(ntcTargetMip, 0, 2);
 
         if (mode == TextureCompressionMode::NtcStreaming) {
@@ -672,6 +848,7 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                                     (mLastNtcTargetMip != clampedMip) ||
                                     (mLastNtcAllowFp16 != allowFp16Compute);
             if (needDecode) {
+                if (!ensureDecoderLatents()) return false;
                 if (!mNtcDecoder.DecodeAllMaterials(ctx, runtimeMgr, scheduler, ntcBackendPref, clampedMip, allowFp16Compute)) {
                     MNR_LOG_WARN("NTC-Streaming decode failed; falling back to Uncompressed.");
                     mNtcViewSet = PbrTextureArraySet{};
@@ -685,11 +862,13 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                 mLastNtcAllowFp16 = allowFp16Compute;
                 mLastNtcDecodedMode = mode;
             }
+            applyRawRefPolicy(mode);
             const auto& st = mNtcDecoder.GetStats();
             mNtcViewSet.albedoArray = mNtcDecoder.GetAlbedoArray();
             mNtcViewSet.normalArray = mNtcDecoder.GetNormalArray();
             mNtcViewSet.ormArray = mNtcDecoder.GetOrmArray();
             mNtcViewSet.layerCount = st.materialCount;
+            mNtcViewSet.loadedFileCount = st.materialCount;
             mNtcViewSet.resolution = st.decodedRes;
             mNtcViewSet.diskBytes = st.diskBytes;
             mNtcViewSet.vramBytes = st.cacheVramBytes;
@@ -697,6 +876,7 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
             mNtcViewSet.nativeHardwareCompressed = false;
             mNtcViewSet.valid = mNtcDecoder.HasDecodedCache();
             mActiveTexMode = mode;
+            LogTexLabExecutionTrace();
             return mNtcViewSet.valid;
         }
 
@@ -707,6 +887,7 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                                        (mLastNtcTargetMip != clampedMip) ||
                                        (mLastNtcAllowFp16 != allowFp16Compute);
             if (needTranscode) {
+                if (!ensureDecoderLatents()) return false;
                 if (!mNtcDecoder.TranscodeAllMaterials(ctx, runtimeMgr, scheduler, ntcBackendPref, clampedMip, allowFp16Compute)) {
                     MNR_LOG_WARN("NTC-Transcode failed; falling back to Uncompressed.");
                     mNtcViewSet = PbrTextureArraySet{};
@@ -720,11 +901,16 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                 mLastNtcAllowFp16 = allowFp16Compute;
                 mLastNtcDecodedMode = mode;
             }
+            if (budgetMode && mNtcDecoder.HasLatentsResident()) {
+                mNtcDecoder.ReleasePostBakeTransientResources(ctx);
+            }
+            applyRawRefPolicy(mode);
             const auto& st = mNtcDecoder.GetStats();
             mNtcViewSet.albedoArray = mNtcDecoder.GetAlbedoArray();
             mNtcViewSet.normalArray = mNtcDecoder.GetNormalArray();
             mNtcViewSet.ormArray = mNtcDecoder.GetOrmArray();
             mNtcViewSet.layerCount = st.materialCount;
+            mNtcViewSet.loadedFileCount = st.materialCount;
             mNtcViewSet.resolution = st.decodedRes;
             mNtcViewSet.diskBytes = st.diskBytes;
             mNtcViewSet.vramBytes = st.cacheVramBytes;
@@ -732,15 +918,18 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
             mNtcViewSet.nativeHardwareCompressed = true;
             mNtcViewSet.valid = mNtcDecoder.HasTranscodedCache();
             mActiveTexMode = mode;
+            LogTexLabExecutionTrace();
             return mNtcViewSet.valid;
         }
 
-        // Mode 3: Zero-Cache NTC-Inline (7.17 MB total VRAM, 0.0 ms cold-start!)
+        // Mode 3: Zero-Cache NTC-Inline (~7.17 MiB active latents+weights, no decoded texture cache, no pre-decode pass)
         const bool needInline = forceNtcRedecode || (mLastNtcDecodedMode != mode) ||
                                 (mLastNtcInlineFast32 != ntcInlineFast32) ||
                                 (mLastNtcAllowFp16 != allowFp16Compute) ||
+                                !mNtcDecoder.HasLatentsResident() ||
                                 !mNtcDecoder.GetStats().isInlineZeroCache;
         if (needInline) {
+            if (!ensureDecoderLatents()) return false;
             if (!mNtcDecoder.ActivateInlineMode(ctx, ntcInlineFast32, allowFp16Compute)) {
                 mNtcViewSet = PbrTextureArraySet{};
                 if (EnsurePbrModeLoaded(ctx, TextureCompressionMode::Uncompressed)) {
@@ -752,25 +941,41 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
             mLastNtcAllowFp16 = allowFp16Compute;
             mLastNtcDecodedMode = mode;
         }
+        applyRawRefPolicy(mode);
         const auto& st = mNtcDecoder.GetStats();
         mNtcViewSet.albedoArray = mDummyPbrSet.albedoArray;
         mNtcViewSet.normalArray = mDummyPbrSet.normalArray;
         mNtcViewSet.ormArray = mDummyPbrSet.ormArray;
         mNtcViewSet.layerCount = st.materialCount;
+        mNtcViewSet.loadedFileCount = st.materialCount;
         mNtcViewSet.resolution = st.decodedRes;
         mNtcViewSet.diskBytes = st.diskBytes;
-        mNtcViewSet.vramBytes = st.cacheVramBytes;
-        mNtcViewSet.loadTimeMs = 0.0f;
+        mNtcViewSet.vramBytes = st.activeLatentWeightsBytes;
+        mNtcViewSet.loadTimeMs = st.assetInitMs;
         mNtcViewSet.nativeHardwareCompressed = false;
         mNtcViewSet.valid = true;
         mActiveTexMode = mode;
+        LogTexLabExecutionTrace();
         return true;
     }
 
+    // Switching to Raw or ASTC: release NTC decoded caches (and full decoder in Budget Mode) + unused ASTC slots
+    mNtcViewSet = PbrTextureArraySet{};
+    if (budgetMode) {
+        mNtcDecoder.Destroy(ctx);
+        mLastNtcDecodedMode = TextureCompressionMode::Uncompressed;
+    } else if (mNtcDecoder.IsInitialized()) {
+        mNtcDecoder.ReleaseDecodedCaches(ctx);
+        mLastNtcDecodedMode = TextureCompressionMode::Uncompressed;
+    }
+    const int targetSlot = std::clamp(static_cast<int>(mode), 0, 3);
+    freeUnusedAstcSets(targetSlot);
     if (!EnsurePbrModeLoaded(ctx, mode)) {
         return false;
     }
+    applyRawRefPolicy(mode);
     mActiveTexMode = mode;
+    LogTexLabExecutionTrace();
     return true;
 }
 
@@ -780,7 +985,9 @@ bool Scene::ReloadNtcAssets(VulkanContext& ctx,
                             int ntcBackendPref,
                             int ntcTargetMip,
                             bool allowFp16Compute,
-                            bool ntcInlineFast32) {
+                            bool ntcInlineFast32,
+                            bool budgetMode,
+                            bool keepRawReference) {
     if (mPreset != ScenePreset::TextureCompressionLab || mPbrLabMaterials.empty()) {
         return false;
     }
@@ -794,12 +1001,14 @@ bool Scene::ReloadNtcAssets(VulkanContext& ctx,
     mLastNtcTargetMip = -1;
     mLastNtcAllowFp16 = true;
     mLastNtcInlineFast32 = false;
+    mTexBudgetMode = false;
     mLastNtcDecodedMode = TextureCompressionMode::Uncompressed;
     LoadPbrLabManifest();
     if (!wasNtc) return true;
     return SwitchPbrCompressionMode(ctx, prevMode,
                                     runtimeMgr, scheduler, ntcBackendPref, ntcTargetMip,
-                                    allowFp16Compute, true, ntcInlineFast32);
+                                    allowFp16Compute, true, ntcInlineFast32,
+                                    budgetMode, keepRawReference);
 }
 
 uint32_t Scene::UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices) {
@@ -813,7 +1022,10 @@ uint32_t Scene::UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts,
     return static_cast<uint32_t>(mMeshes.size() - 1);
 }
 
-void Scene::LoadPreset(VulkanContext& ctx, ScenePreset preset) {
+void Scene::LoadPreset(VulkanContext& ctx, ScenePreset preset,
+                       bool texBudgetMode,
+                       TextureCompressionMode initialTexMode,
+                       bool needTexCompareRef) {
     mPreset = preset;
     switch (preset) {
         case ScenePreset::SubPixelStress_NSS:
@@ -828,9 +1040,13 @@ void Scene::LoadPreset(VulkanContext& ctx, ScenePreset preset) {
         case ScenePreset::MaterialGallery_NTC:
             BuildMaterialGalleryScene(ctx);
             break;
-        case ScenePreset::TextureCompressionLab:
-            BuildTextureCompressionLabScene(ctx);
+        case ScenePreset::TextureCompressionLab: {
+            const bool preloadRaw = !texBudgetMode ||
+                                    (initialTexMode == TextureCompressionMode::Uncompressed) ||
+                                    needTexCompareRef;
+            BuildTextureCompressionLabScene(ctx, texBudgetMode, preloadRaw);
             break;
+        }
         case ScenePreset::CustomGltf:
         default:
             mPreset = ScenePreset::SubPixelStress_NSS;
@@ -1477,16 +1693,20 @@ void Scene::BuildMaterialGalleryScene(VulkanContext& ctx) {
     MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
 }
 
-void Scene::BuildTextureCompressionLabScene(VulkanContext& ctx) {
+void Scene::BuildTextureCompressionLabScene(VulkanContext& ctx, bool texBudgetMode, bool preloadRawReference) {
     Destroy(ctx);
     mPreset = ScenePreset::TextureCompressionLab;
+    mTexBudgetMode = texBudgetMode;
     mSceneName = "TextureCompressionLab_12xPBR";
     mLightingProfile = 3.0f; // 100% static calibrated 3-point studio lighting (zero light drift during A/B inspection!)
     CreateDefaultTextures(ctx);
     LoadPbrLabManifest();
 
-    // Load ground-truth Reference (Uncompressed) right away so instant A/B Split & Error Heatmap work
-    EnsurePbrModeLoaded(ctx, TextureCompressionMode::Uncompressed);
+    // Only preload the 192 MiB Raw ground-truth reference array in Lab A/B Mode (or when Raw / Split / Heatmap is active).
+    // In Production Budget Mode (--tex-budget), Raw is NOT created at startup -> zero residual VRAM!
+    if (preloadRawReference) {
+        EnsurePbrModeLoaded(ctx, TextureCompressionMode::Uncompressed);
+    }
     mActiveTexMode = TextureCompressionMode::Uncompressed;
 
     std::vector<Vertex> v;
@@ -1867,6 +2087,7 @@ void Scene::Destroy(VulkanContext& ctx) {
     mLastNtcTargetMip = -1;
     mLastNtcAllowFp16 = true;
     mLastNtcInlineFast32 = false;
+    mTexBudgetMode = false;
     mLastNtcDecodedMode = TextureCompressionMode::Uncompressed;
     mPbrLabMaterials.clear();
     mActiveTexMode = TextureCompressionMode::Uncompressed;

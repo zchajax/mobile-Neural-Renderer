@@ -235,6 +235,7 @@ void CompositePass::Execute(FrameContext& fc) {
     };
     const bool texCompareActive =
         fc.scene && fc.scene->HasPbrLabMaterials() &&
+        fc.scene->IsReferencePbrResident() &&
         fc.scene->GetActiveTexCompressionMode() != TextureCompressionMode::Uncompressed &&
         ((fc.settings->debugView == DebugViewMode::SplitCompare) ||
          (fc.settings->debugView == DebugViewMode::ErrorHeatmap) ||

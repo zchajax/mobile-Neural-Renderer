@@ -110,13 +110,14 @@ void BlitArrayMipchain(VkCommandBuffer cmd, GpuImage& img) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &b);
 
-    // Mips 1..mips-1: UNDEFINED -> TRANSFER_DST_OPTIMAL
+    // Mips 1..mips-1: UNDEFINED -> TRANSFER_DST_OPTIMAL (order after prior compute/transfer reads on reused scratch)
     b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, mips - 1u, 0, layers};
     b.srcAccessMask = 0;
     b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &b);
 
     int32_t mipW = static_cast<int32_t>(img.extent.width);
@@ -209,6 +210,7 @@ bool LoadFlatWeights(const std::string& path,
 bool NtcDecoder::Initialize(VulkanContext& ctx, const std::vector<std::string>& materialSlots) {
     Destroy(ctx);
     if (materialSlots.empty()) return false;
+    const auto tInit0 = std::chrono::steady_clock::now();
 
     // Check RG8 storage support (required for NTC-Streaming / NTC-Transcode compute tile decode,
     // NOT required for Zero-Cache NTC-Inline fragment shader!).
@@ -240,7 +242,7 @@ bool NtcDecoder::Initialize(VulkanContext& ctx, const std::vector<std::string>& 
         return false;
     }
 
-    // 1b. Optionally load distilled Fast 32-wide Mobile Inline weights (4.75x fewer MACs/px on exact same .mntc!)
+    // 1b. Optionally load distilled Fast 32-wide Mobile Inline weights (2,304 vs 10,752 = 4.67x fewer MACs/px on exact same .mntc)
     const std::string fastPath = "assets/ntc_lab/ntc/ntc_shared_decoder_fast32.mnrw";
     static constexpr const char* kFastNames[6] = {"W1", "b1", "W2", "b2", "W3", "b3"};
     static constexpr size_t kFastSizes[6] = {1024, 32, 1024, 32, 256, 8};
@@ -362,7 +364,10 @@ bool NtcDecoder::Initialize(VulkanContext& ctx, const std::vector<std::string>& 
     }
 
     mInitialized = true;
-    MNR_LOG_INFO("NtcDecoder initialized: %zu unified .mntc materials (%.2f MB disk | 64w=%.1f KB, fast32=%s | ETC2=%d BC=%d)",
+    mLatentsResident = true;
+    mAssetInitMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tInit0).count();
+    MNR_LOG_INFO("NtcDecoder initialized in %.1f ms: %zu unified .mntc materials (%.2f MiB disk | 64w=%.1f KiB, fast32=%s | ETC2=%d BC=%d)",
+                 mAssetInitMs,
                  mMaterials.size(),
                  static_cast<double>(mTotalDiskBytes) / (1024.0 * 1024.0),
                  static_cast<double>(mSharedWeightsFileBytes) / 1024.0,
@@ -923,15 +928,9 @@ bool NtcDecoder::EnsureNpuRuntime(VulkanContext& ctx, const NeuralRuntimeManager
         outReason = "NeuralRuntimeManager unavailable";
         return false;
     }
-    auto isDedicatedMobileNpu = [](NeuralBackendKind k) {
-        return k == NeuralBackendKind::QualcommQnnHtp ||
-               k == NeuralBackendKind::MediaTekNeuroPilot ||
-               k == NeuralBackendKind::AppleCoreMlAne ||
-               k == NeuralBackendKind::AndroidNnapiNpu;
-    };
     if (mNpuRuntime && mNpuRuntime->IsModelLoaded()) {
         if (backendPref == mLoadedNpuBackendPref ||
-            (backendPref == 0 && isDedicatedMobileNpu(mNpuRuntime->GetKind())) ||
+            (backendPref == 0 && IsDedicatedHardwareNpuKind(mNpuRuntime->GetKind())) ||
             (backendPref == 2)) {
             mLoadedNpuBackendPref = backendPref;
             return true;
@@ -942,7 +941,7 @@ bool NtcDecoder::EnsureNpuRuntime(VulkanContext& ctx, const NeuralRuntimeManager
     if (backendPref == 0) {
         bool hasMobileNpu = false;
         for (const auto& p : runtimeMgr->GetProbeReport()) {
-            if (p.available && isDedicatedMobileNpu(p.kind)) {
+            if (p.available && IsDedicatedHardwareNpuKind(p.kind)) {
                 hasMobileNpu = true;
                 break;
             }
@@ -971,10 +970,14 @@ bool NtcDecoder::EnsureNpuRuntime(VulkanContext& ctx, const NeuralRuntimeManager
         return false;
     }
 
-    if (backendPref == 0 && !isDedicatedMobileNpu(rt->GetKind())) {
+    if (backendPref == 0 && !IsDedicatedHardwareNpuKind(rt->GetKind())) {
         rt->Unload();
         outReason = "Auto selected zero-copy Vulkan Compute FP16 (select 'NPU Single-Graph' for DirectML preview)";
         return false;
+    }
+
+    if (backendPref == 2 && rt->GetKind() == NeuralBackendKind::OnnxRuntimeCpu) {
+        outReason = "Requested NPU/DirectML unavailable -> downgraded to ONNX Runtime CPU";
     }
 
     mNpuRuntime = std::move(rt);
@@ -1090,8 +1093,18 @@ bool NtcDecoder::DecodeViaGpuCompute(VulkanContext& ctx, uint32_t outRes, uint32
     const uint32_t gx = (outRes + 7u) / 8u;
     const uint32_t gy = (outRes + 7u) / 8u;
 
+    VkQueryPool tsPool = VK_NULL_HANDLE;
+    const bool useTs = ctx.GetCaps().supportsTimestampQueries;
+    if (useTs) {
+        VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 3u, 0};
+        if (vkCreateQueryPool(ctx.GetDevice(), &qci, nullptr, &tsPool) != VK_SUCCESS) {
+            tsPool = VK_NULL_HANDLE;
+        }
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
     ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+        if (tsPool) vkCmdResetQueryPool(cmd, tsPool, 0, 3u);
         GpuImage* arrs[3] = {&mCacheAlbedo, &mCacheNormal, &mCacheOrm};
         VkImageMemoryBarrier bars[3]{};
         for (int i = 0; i < 3; ++i) {
@@ -1108,6 +1121,7 @@ bool NtcDecoder::DecodeViaGpuCompute(VulkanContext& ctx, uint32_t outRes, uint32
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 0, nullptr, 0, nullptr, 3, bars);
 
+        if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 0u);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         for (uint32_t i = 0; i < matCount; ++i) {
             uint32_t dynOff = static_cast<uint32_t>(mUboStride * static_cast<VkDeviceSize>(i));
@@ -1115,10 +1129,28 @@ bool NtcDecoder::DecodeViaGpuCompute(VulkanContext& ctx, uint32_t outRes, uint32
                                     0, 1, &mDecodeDescSet, 1, &dynOff);
             vkCmdDispatch(cmd, gx, gy, 1);
         }
+        if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 1u);
 
         GenerateCacheMipmaps(ctx, cmd);
+        if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 2u);
     });
     const float totalMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    bool gotStageTs = false;
+    float gpuDecMs = -1.0f;
+    float gpuMipMs = -1.0f;
+    if (tsPool) {
+        uint64_t ts[3]{};
+        if (vkGetQueryPoolResults(ctx.GetDevice(), tsPool, 0, 3u, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
+            ts[1] >= ts[0] && ts[2] >= ts[1]) {
+            const double nsToMs = static_cast<double>(ctx.GetCaps().timestampPeriodNs) * 1e-6;
+            gpuDecMs = static_cast<float>(static_cast<double>(ts[1] - ts[0]) * nsToMs);
+            gpuMipMs = static_cast<float>(static_cast<double>(ts[2] - ts[1]) * nsToMs);
+            gotStageTs = true;
+        }
+        vkDestroyQueryPool(ctx.GetDevice(), tsPool, nullptr);
+    }
 
     const uint32_t tilesPerAxis = std::max(1u, (outRes + kTileSize - 1u) / kTileSize);
     const uint32_t totalTiles = matCount * tilesPerAxis * tilesPerAxis;
@@ -1126,16 +1158,20 @@ bool NtcDecoder::DecodeViaGpuCompute(VulkanContext& ctx, uint32_t outRes, uint32
 
     mStats.valid = true;
     mStats.usingNpu = false;
+    mStats.usingHardwareNpu = false;
     mStats.usingZeroCopy = false;
     mStats.usingFp16Compute = actualFp16;
     mStats.isHardwareCompressedCache = false;
     mStats.isInlineZeroCache = false;
+    mStats.hasStageBreakdown = gotStageTs;
+    mStats.stageTimingFromGpuTimestamps = gotStageTs;
     mStats.materialCount = matCount;
     mStats.decodedRes = outRes;
     mStats.targetMip = mipLevel;
     mStats.totalTiles = totalTiles;
     mStats.totalDecodeMs = totalMs;
-    mStats.decodeOnlyMs = totalMs;
+    mStats.decodeOnlyMs = gotStageTs ? gpuDecMs : -1.0f;
+    mStats.mipGenOnlyMs = gotStageTs ? gpuMipMs : -1.0f;
     mStats.transcodeOnlyMs = 0.0f;
     mStats.avgPerMaterialMs = totalMs / static_cast<float>(std::max(1u, matCount));
     mStats.avgPerTileMs = totalMs / static_cast<float>(std::max(1u, totalTiles));
@@ -1423,16 +1459,20 @@ bool NtcDecoder::DecodeViaNpuTiles(VulkanContext& ctx, NeuralJobScheduler* sched
 
     mStats.valid = true;
     mStats.usingNpu = true;
+    mStats.usingHardwareNpu = IsDedicatedHardwareNpuKind(mNpuRuntime->GetKind());
     mStats.usingZeroCopy = mNpuZeroCopyBound;
     mStats.usingFp16Compute = false;
     mStats.isHardwareCompressedCache = false;
     mStats.isInlineZeroCache = false;
+    mStats.hasStageBreakdown = false;
+    mStats.stageTimingFromGpuTimestamps = false;
     mStats.materialCount = matCount;
     mStats.decodedRes = outRes;
     mStats.targetMip = mipLevel;
     mStats.totalTiles = totalTiles;
     mStats.totalDecodeMs = totalMs;
     mStats.decodeOnlyMs = totalMs;
+    mStats.mipGenOnlyMs = -1.0f;
     mStats.transcodeOnlyMs = 0.0f;
     mStats.avgPerMaterialMs = totalMs / static_cast<float>(std::max(1u, matCount));
     mStats.avgPerTileMs = totalMs / static_cast<float>(std::max(1u, totalTiles));
@@ -1761,7 +1801,7 @@ bool NtcDecoder::DecodeAllMaterials(VulkanContext& ctx,
                                     int backendPref,
                                     int targetMip,
                                     bool allowFp16Compute) {
-    if (!mInitialized || mMaterials.empty() || !mHasRg8Storage) return false;
+    if (!mInitialized || !mLatentsResident || mMaterials.empty() || !mHasRg8Storage) return false;
     // Free hardware-compressed transcode cache before allocating uncompressed streaming cache
     DestroyTranscodeArrays(ctx);
 
@@ -1774,8 +1814,11 @@ bool NtcDecoder::DecodeAllMaterials(VulkanContext& ctx,
     }
 
     mStats = NtcDecodeStats{};
+    mStats.requestedBackendPref = backendPref;
     mStats.diskBytes = mTotalDiskBytes;
     mStats.sharedWeightsBytes = mSharedWeightsFileBytes;
+    mStats.activeLatentWeightsBytes = GetActiveLatentWeightsBytes();
+    mStats.assetInitMs = mAssetInitMs;
     auto arrayVramBytes = [](const GpuImage& img, size_t bpp) -> size_t {
         size_t total = 0;
         uint32_t w = img.extent.width;
@@ -1792,6 +1835,7 @@ bool NtcDecoder::DecodeAllMaterials(VulkanContext& ctx,
                             arrayVramBytes(mCacheOrm, 4u);
 
     bool decoded = false;
+    bool npuFailed = false;
     std::string fbReason;
 
     const bool wantsNpu = (backendPref == 0 || backendPref == 2);
@@ -1800,9 +1844,12 @@ bool NtcDecoder::DecodeAllMaterials(VulkanContext& ctx,
     } else if (EnsureNpuRuntime(ctx, runtimeMgr, backendPref, fbReason)) {
         decoded = DecodeViaNpuTiles(ctx, scheduler, outRes, mip);
         if (!decoded) {
+            npuFailed = true;
             fbReason = "NPU tile execution failed -> auto-fallback to Vulkan Compute";
             DestroyNpuRuntime(ctx);
         }
+    } else if (backendPref == 2) {
+        npuFailed = true;
     }
 
     if (!decoded) {
@@ -1812,12 +1859,38 @@ bool NtcDecoder::DecodeAllMaterials(VulkanContext& ctx,
     }
 
     if (decoded) {
-        MNR_LOG_INFO("NTC-Streaming Cold-Start [%ux%u Mip%u x %u mats = %u tiles]: %.1f ms total (%.2f ms/mat, %.1f MPix/s, npuInfer=%.1f ms, zc=%d) | Backend=%s (%s) | Disk=%.2f MB | CacheVRAM=%.2f MB",
+        mStats.requestedBackendPref = backendPref;
+        mStats.activeLatentWeightsBytes = GetActiveLatentWeightsBytes();
+        mStats.assetInitMs = mAssetInitMs;
+        mStats.transientPeakVramBytes = 0u;
+        const bool downgradedToCpu =
+            (backendPref == 2 && mStats.usingNpu && mNpuRuntime &&
+             mNpuRuntime->GetKind() == NeuralBackendKind::OnnxRuntimeCpu);
+        const bool fp16Downgraded = (backendPref == 1 && !mStats.usingFp16Compute);
+        mStats.fellBackFromRequest =
+            npuFailed || downgradedToCpu || fp16Downgraded || (backendPref == 2 && !mStats.usingNpu);
+        if (mStats.fellBackFromRequest && mStats.fallbackReason.empty()) {
+            if (fp16Downgraded) {
+                mStats.fallbackReason = !allowFp16Compute
+                                            ? "GPU FP16 requested but disabled by --no-fp16 -> GPU FP32"
+                                            : "GPU FP16 compute unsupported -> GPU FP32 fallback";
+            } else if (!fbReason.empty()) {
+                mStats.fallbackReason = fbReason;
+            } else {
+                mStats.fallbackReason = "Downgraded from requested backend";
+            }
+        }
+
+        MNR_LOG_INFO("NTC-Streaming Pre-Decode [%ux%u Mip%u x %u mats = %u tiles]: %.1f ms wall (dec=%.1f ms, mip=%.1f ms, %.2f ms/mat, %.1f MPix/s, npuInfer=%.1f ms, zc=%d, hwNpu=%d) | Backend=%s (%s) | Disk=%.2f MiB | Latents=%.2f MiB | CacheVRAM=%.2f MiB",
                      outRes, outRes, mip, matCount, mStats.totalTiles,
-                     mStats.totalDecodeMs, mStats.avgPerMaterialMs, mStats.throughputMPixPerSec,
-                     mStats.npuInferMs, mStats.usingZeroCopy ? 1 : 0,
+                     mStats.totalDecodeMs,
+                     mStats.hasStageBreakdown ? mStats.decodeOnlyMs : -1.0f,
+                     mStats.hasStageBreakdown ? mStats.mipGenOnlyMs : -1.0f,
+                     mStats.avgPerMaterialMs, mStats.throughputMPixPerSec,
+                     mStats.npuInferMs, mStats.usingZeroCopy ? 1 : 0, mStats.usingHardwareNpu ? 1 : 0,
                      mStats.activeBackendName.c_str(), mStats.activeDeviceDetail.c_str(),
                      static_cast<double>(mStats.diskBytes) / (1024.0 * 1024.0),
+                     static_cast<double>(mStats.activeLatentWeightsBytes) / (1024.0 * 1024.0),
                      static_cast<double>(mStats.cacheVramBytes) / (1024.0 * 1024.0));
     }
     return decoded;
@@ -1829,7 +1902,7 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                                        int backendPref,
                                        int targetMip,
                                        bool allowFp16Compute) {
-    if (!mInitialized || mMaterials.empty() || !mHasRg8Storage) return false;
+    if (!mInitialized || !mLatentsResident || mMaterials.empty() || !mHasRg8Storage) return false;
 
     const bool useEtc2 = ctx.GetCaps().supportsEtc2 && (mTranscodeEtc2Pipe != VK_NULL_HANDLE);
     const bool useBc = !useEtc2 && ctx.GetCaps().supportsBc && (mTranscodeBcPipe != VK_NULL_HANDLE);
@@ -2004,13 +2077,31 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
     // Choose NPU vs GPU Compute decode backend
     std::string fbReason;
     bool useNpu = false;
+    bool npuFailed = false;
     const bool wantsNpu = (backendPref == 0 || backendPref == 2);
     if (!wantsNpu) {
         DestroyNpuRuntime(ctx);
     } else if (EnsureNpuRuntime(ctx, runtimeMgr, backendPref, fbReason)) {
         useNpu = true;
+    } else if (backendPref == 2) {
+        npuFailed = true;
     }
     const bool useFp16 = (backendPref != 3) && allowFp16Compute && (mDecodeFp16Pipe != VK_NULL_HANDLE);
+
+    auto calcImgVram = [](const GpuImage& img, size_t bpp) -> size_t {
+        size_t tot = 0;
+        uint32_t w = img.extent.width;
+        uint32_t h = img.extent.height;
+        for (uint32_t m = 0; m < img.mipLevels; ++m) {
+            tot += static_cast<size_t>(w) * h * bpp * img.arrayLayers;
+            w = std::max(1u, w >> 1u);
+            h = std::max(1u, h >> 1u);
+        }
+        return tot;
+    };
+    size_t transientPeakBytes = calcImgVram(scratch.albedo, 4u) + calcImgVram(scratch.normal, 2u) +
+                                calcImgVram(scratch.orm, 4u) +
+                                static_cast<size_t>(tmpAlbBlocks.size + tmpNorBlocks.size + tmpOrmBlocks.size);
 
     // Transition all layers & mips of persistent hardware-compressed arrays -> TRANSFER_DST_OPTIMAL
     ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
@@ -2031,9 +2122,12 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                              0, 0, nullptr, 0, nullptr, 3, bars);
     });
 
-    double totalDecodeMs = 0.0;
-    double totalTranscodeMs = 0.0;
+    double totalDecodeMs = -1.0;
+    double totalMipGenMs = -1.0;
+    double totalTranscodeMs = -1.0;
     double accumNpuMs = 0.0;
+    bool hasStageBreakdown = false;
+    bool stageTimingFromGpuTs = false;
     const auto tAllStart = std::chrono::steady_clock::now();
 
     std::vector<VkBufferImageCopy> albCopies(actualMips);
@@ -2060,8 +2154,8 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
     };
 
     if (!useNpu) {
-        // Batched GPU-Compute Fast Path: ONE single Vulkan command buffer submission across ALL 12 materials!
-        // Eliminates 25 CPU/GPU fence stalls on mobile TBDR drivers!
+        // Batched GPU-Compute Fast Path: ONE single Vulkan command buffer submission across ALL materials
+        // with per-stage Vulkan GPU Timestamp queries (Decode / MipGen / BlockCompress+Copy)!
         VkPipeline decPipe = (useFp16 && mDecodeFp16Pipe != VK_NULL_HANDLE) ? mDecodeFp16Pipe : mDecodeFp32Pipe;
         if (decPipe == VK_NULL_HANDLE) {
             rhi::DestroyBuffer(ctx, tmpAlbBlocks);
@@ -2086,11 +2180,25 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
         }
         FlushIfHostBuffer(ctx, mDecodeUboBuf);
 
+        VkQueryPool tsPool = VK_NULL_HANDLE;
+        const uint32_t tsQueryCount = matCount * 3u + 1u;
+        if (ctx.GetCaps().supportsTimestampQueries && matCount > 0u) {
+            VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, tsQueryCount, 0};
+            if (vkCreateQueryPool(ctx.GetDevice(), &qci, nullptr, &tsPool) != VK_SUCCESS) {
+                tsPool = VK_NULL_HANDLE;
+            }
+        }
+
         const uint32_t gx = (outRes + 7u) / 8u;
         const uint32_t gy = (outRes + 7u) / 8u;
         ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+            if (tsPool) {
+                vkCmdResetQueryPool(cmd, tsPool, 0, tsQueryCount);
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 0u);
+            }
             GpuImage* scrArr[3] = {&scratch.albedo, &scratch.normal, &scratch.orm};
             for (uint32_t matIdx = 0; matIdx < matCount; ++matIdx) {
+                const uint32_t qBase = 1u + matIdx * 3u;
                 if (matIdx > 0u) {
                     // Ensure previous material's transcode reads & block copies finish before reusing scratch/block buffers
                     VkMemoryBarrier reuseMb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -2122,10 +2230,12 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, decPipe);
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mDecodePipeLayout, 0, 1, &mDecodeDescSet, 1, &decOff);
                 vkCmdDispatch(cmd, gx, gy, 1u);
+                if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, qBase + 0u);
 
                 BlitArrayMipchain(cmd, scratch.albedo);
                 BlitArrayMipchain(cmd, scratch.normal);
                 BlitArrayMipchain(cmd, scratch.orm);
+                if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, qBase + 1u);
 
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, transPipe);
                 for (uint32_t m = 0; m < actualMips; ++m) {
@@ -2146,14 +2256,51 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, actualMips, norCopies.data());
                 vkCmdCopyBufferToImage(cmd, tmpOrmBlocks.handle, mTranscodeOrm.handle,
                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, actualMips, ormCopies.data());
+                if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, qBase + 2u);
             }
         });
-        totalDecodeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tAllStart).count();
+
+        if (tsPool) {
+            std::vector<uint64_t> ts(tsQueryCount, 0u);
+            if (vkGetQueryPoolResults(ctx.GetDevice(), tsPool, 0, tsQueryCount,
+                                      ts.size() * sizeof(uint64_t), ts.data(),
+                                      sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                const double nsToMs = static_cast<double>(ctx.GetCaps().timestampPeriodNs) * 1e-6;
+                double decAcc = 0.0, mipAcc = 0.0, trAcc = 0.0;
+                bool allMonotonic = true;
+                for (uint32_t i = 0; i < matCount; ++i) {
+                    const uint64_t tStart = ts[i * 3u + 0u];
+                    const uint64_t tDec = ts[i * 3u + 1u];
+                    const uint64_t tMip = ts[i * 3u + 2u];
+                    const uint64_t tEnc = ts[i * 3u + 3u];
+                    if (tDec < tStart || tMip < tDec || tEnc < tMip) {
+                        allMonotonic = false;
+                        break;
+                    }
+                    decAcc += static_cast<double>(tDec - tStart) * nsToMs;
+                    mipAcc += static_cast<double>(tMip - tDec) * nsToMs;
+                    trAcc += static_cast<double>(tEnc - tMip) * nsToMs;
+                }
+                if (allMonotonic) {
+                    totalDecodeMs = decAcc;
+                    totalMipGenMs = mipAcc;
+                    totalTranscodeMs = trAcc;
+                    hasStageBreakdown = true;
+                    stageTimingFromGpuTs = true;
+                }
+            }
+            vkDestroyQueryPool(ctx.GetDevice(), tsPool, nullptr);
+        }
     } else {
+        totalDecodeMs = 0.0;
+        totalTranscodeMs = 0.0;
+        hasStageBreakdown = true;
+        stageTimingFromGpuTs = false;
         for (uint32_t matIdx = 0; matIdx < matCount; ++matIdx) {
             const auto tDec0 = std::chrono::steady_clock::now();
             bool decOk = DecodeSingleMaterialToScratch(ctx, scheduler, matIdx, outRes, mip, useNpu, useFp16, scratch, accumNpuMs);
             if (!decOk && useNpu) {
+                npuFailed = true;
                 fbReason = "NPU tile execution failed -> auto-fallback to Vulkan Compute";
                 DestroyNpuRuntime(ctx);
                 useNpu = false;
@@ -2220,7 +2367,7 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                              0, 0, nullptr, 0, nullptr, 3, bars);
     });
 
-    // Immediately free ALL temporary scratch & block buffers! Only the 32 MB HW-compressed array remains!
+    // Immediately free ALL temporary scratch & block buffers! Only the 32 MiB HW-compressed array remains!
     rhi::DestroyBuffer(ctx, tmpAlbBlocks);
     rhi::DestroyBuffer(ctx, tmpNorBlocks);
     rhi::DestroyBuffer(ctx, tmpOrmBlocks);
@@ -2237,21 +2384,45 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
 
     mStats = NtcDecodeStats{};
     mStats.valid = true;
+    mStats.requestedBackendPref = backendPref;
     mStats.usingNpu = useNpu;
+    mStats.usingHardwareNpu = useNpu && mNpuRuntime && IsDedicatedHardwareNpuKind(mNpuRuntime->GetKind());
     mStats.usingZeroCopy = useNpu && mNpuZeroCopyBound;
     mStats.usingFp16Compute = !useNpu && useFp16;
+    const bool downgradedToCpu =
+        (backendPref == 2 && useNpu && mNpuRuntime &&
+         mNpuRuntime->GetKind() == NeuralBackendKind::OnnxRuntimeCpu);
+    const bool fp16Downgraded = (backendPref == 1 && !mStats.usingFp16Compute);
+    mStats.fellBackFromRequest =
+        npuFailed || downgradedToCpu || fp16Downgraded || (backendPref == 2 && !useNpu);
+    if (mStats.fellBackFromRequest && fbReason.empty()) {
+        if (fp16Downgraded) {
+            fbReason = !allowFp16Compute
+                           ? "GPU FP16 requested but disabled by --no-fp16 -> GPU FP32"
+                           : "GPU FP16 compute unsupported -> GPU FP32 fallback";
+        } else {
+            fbReason = "Downgraded from requested backend";
+        }
+    }
     mStats.isHardwareCompressedCache = true;
     mStats.isInlineZeroCache = false;
+    mStats.hasStageBreakdown = hasStageBreakdown;
+    mStats.stageTimingFromGpuTimestamps = stageTimingFromGpuTs;
+    mStats.postBakeLatentsReleased = false;
     mStats.materialCount = matCount;
     mStats.decodedRes = outRes;
     mStats.targetMip = mip;
     mStats.totalTiles = totalTiles;
     mStats.diskBytes = mTotalDiskBytes;
     mStats.sharedWeightsBytes = mSharedWeightsFileBytes;
+    mStats.activeLatentWeightsBytes = GetActiveLatentWeightsBytes();
     mStats.cacheVramBytes = realCompressedVramBytesPerMat * static_cast<size_t>(matCount);
+    mStats.transientPeakVramBytes = transientPeakBytes;
+    mStats.assetInitMs = mAssetInitMs;
     mStats.totalDecodeMs = wallTotalMs;
-    mStats.decodeOnlyMs = static_cast<float>(totalDecodeMs);
-    mStats.transcodeOnlyMs = static_cast<float>(totalTranscodeMs);
+    mStats.decodeOnlyMs = hasStageBreakdown ? static_cast<float>(totalDecodeMs) : -1.0f;
+    mStats.mipGenOnlyMs = (hasStageBreakdown && stageTimingFromGpuTs) ? static_cast<float>(totalMipGenMs) : -1.0f;
+    mStats.transcodeOnlyMs = hasStageBreakdown ? static_cast<float>(totalTranscodeMs) : -1.0f;
     mStats.avgPerMaterialMs = wallTotalMs / static_cast<float>(std::max(1u, matCount));
     mStats.avgPerTileMs = wallTotalMs / static_cast<float>(std::max(1u, totalTiles));
     mStats.npuInferMs = static_cast<float>(accumNpuMs);
@@ -2271,19 +2442,37 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
         mStats.tensorMemoryPath = "1-Layer Scratch -> GPU Online Block Compress -> HW 2D_ARRAY";
     }
 
-    MNR_LOG_INFO("NTC-Transcode Cold-Start [%ux%u Mip%u x %u mats]: %.1f ms total (decode=%.1f ms + transcode=%.1f ms, %.2f ms/mat, %.1f MPix/s, npuInfer=%.1f ms, zc=%d) | Format=[%s] | Backend=%s | Disk=%.2f MB | HW_VRAM=%.2f MB",
-                 outRes, outRes, mip, matCount,
-                 mStats.totalDecodeMs, mStats.decodeOnlyMs, mStats.transcodeOnlyMs,
-                 mStats.avgPerMaterialMs, mStats.throughputMPixPerSec,
-                 mStats.npuInferMs, mStats.usingZeroCopy ? 1 : 0,
-                 mStats.transcodeFormatName.c_str(), mStats.activeBackendName.c_str(),
-                 static_cast<double>(mStats.diskBytes) / (1024.0 * 1024.0),
-                 static_cast<double>(mStats.cacheVramBytes) / (1024.0 * 1024.0));
+    if (mStats.hasStageBreakdown && mStats.stageTimingFromGpuTimestamps) {
+        MNR_LOG_INFO("NTC-Transcode Pre-Bake [%ux%u Mip%u x %u mats]: %.1f ms wall (GPU-TS dec=%.1f + mip=%.1f + enc+copy=%.1f ms, %.2f ms/mat) | Format=[%s] | Backend=%s | Disk=%.2f MiB | HW_VRAM=%.2f MiB | PeakTmp=%.2f MiB",
+                     outRes, outRes, mip, matCount,
+                     mStats.totalDecodeMs, mStats.decodeOnlyMs, mStats.mipGenOnlyMs, mStats.transcodeOnlyMs,
+                     mStats.avgPerMaterialMs, mStats.transcodeFormatName.c_str(), mStats.activeBackendName.c_str(),
+                     static_cast<double>(mStats.diskBytes) / (1024.0 * 1024.0),
+                     static_cast<double>(mStats.cacheVramBytes) / (1024.0 * 1024.0),
+                     static_cast<double>(mStats.transientPeakVramBytes) / (1024.0 * 1024.0));
+    } else if (mStats.hasStageBreakdown) {
+        MNR_LOG_INFO("NTC-Transcode Pre-Bake [%ux%u Mip%u x %u mats]: %.1f ms wall (dec+mip=%.1f + enc+copy=%.1f ms, npuInfer=%.1f ms, zc=%d, hwNpu=%d) | Format=[%s] | Backend=%s | Disk=%.2f MiB | HW_VRAM=%.2f MiB | PeakTmp=%.2f MiB",
+                     outRes, outRes, mip, matCount,
+                     mStats.totalDecodeMs, mStats.decodeOnlyMs, mStats.transcodeOnlyMs,
+                     mStats.npuInferMs, mStats.usingZeroCopy ? 1 : 0, mStats.usingHardwareNpu ? 1 : 0,
+                     mStats.transcodeFormatName.c_str(), mStats.activeBackendName.c_str(),
+                     static_cast<double>(mStats.diskBytes) / (1024.0 * 1024.0),
+                     static_cast<double>(mStats.cacheVramBytes) / (1024.0 * 1024.0),
+                     static_cast<double>(mStats.transientPeakVramBytes) / (1024.0 * 1024.0));
+    } else {
+        MNR_LOG_INFO("NTC-Transcode Pre-Bake [%ux%u Mip%u x %u mats]: %.1f ms wall (stage breakdown N/A: fused batch, %.2f ms/mat) | Format=[%s] | Backend=%s | Disk=%.2f MiB | HW_VRAM=%.2f MiB | PeakTmp=%.2f MiB",
+                     outRes, outRes, mip, matCount,
+                     mStats.totalDecodeMs, mStats.avgPerMaterialMs,
+                     mStats.transcodeFormatName.c_str(), mStats.activeBackendName.c_str(),
+                     static_cast<double>(mStats.diskBytes) / (1024.0 * 1024.0),
+                     static_cast<double>(mStats.cacheVramBytes) / (1024.0 * 1024.0),
+                     static_cast<double>(mStats.transientPeakVramBytes) / (1024.0 * 1024.0));
+    }
     return true;
 }
 
 bool NtcDecoder::ActivateInlineMode(VulkanContext& ctx, bool useFast32, bool allowFp16) {
-    if (!mInitialized || mMaterials.empty()) return false;
+    if (!mInitialized || !mLatentsResident || mMaterials.empty()) return false;
 
     const bool actualFp16 = allowFp16 && ctx.GetCaps().supportsFloat16;
     const bool hasFastWeights = HasFastWeights();
@@ -2296,7 +2485,7 @@ bool NtcDecoder::ActivateInlineMode(VulkanContext& ctx, bool useFast32, bool all
         return false;
     }
 
-    // Release ALL physical decoded texture caches AND NPU tile slots so VRAM drops strictly to ~7.17 MB!
+    // Release ALL physical decoded texture caches AND NPU tile slots so only active latent/weight SSBOs remain.
     DestroyCacheArrays(ctx);
     DestroyTranscodeArrays(ctx);
     DestroyNpuRuntime(ctx);
@@ -2310,42 +2499,95 @@ bool NtcDecoder::ActivateInlineMode(VulkanContext& ctx, bool useFast32, bool all
     mStats = NtcDecodeStats{};
     mStats.valid = true;
     mStats.usingNpu = false;
+    mStats.usingHardwareNpu = false;
     mStats.usingZeroCopy = false;
     mStats.usingFp16Compute = usingFp16Pipe;
     mStats.usingFast32 = actualFast32;
     mStats.hasFast32Weights = hasFastWeights;
+    mStats.fellBackFromRequest = (useFast32 && !actualFast32) || (allowFp16 && !usingFp16Pipe);
     mStats.isHardwareCompressedCache = false;
     mStats.isInlineZeroCache = true;
+    mStats.hasStageBreakdown = false;
     mStats.materialCount = static_cast<uint32_t>(mMaterials.size());
     mStats.decodedRes = 1024u;
     mStats.targetMip = 0u;
     mStats.totalTiles = 0u;
     mStats.diskBytes = diskBytes;
     mStats.sharedWeightsBytes = weightFileBytes;
-    mStats.cacheVramBytes = static_cast<size_t>(mAllLatentsBuf.size + weightBytes + mMatMetaBuf.size);
+    mStats.activeLatentWeightsBytes = static_cast<size_t>(mAllLatentsBuf.size + weightBytes + mMatMetaBuf.size);
+    mStats.cacheVramBytes = 0u; // Zero decoded texture cache!
+    mStats.transientPeakVramBytes = 0u;
+    mStats.assetInitMs = mAssetInitMs;
     mStats.totalDecodeMs = 0.0f;
-    mStats.decodeOnlyMs = 0.0f;
-    mStats.transcodeOnlyMs = 0.0f;
+    mStats.decodeOnlyMs = -1.0f;
+    mStats.mipGenOnlyMs = -1.0f;
+    mStats.transcodeOnlyMs = -1.0f;
     mStats.avgPerMaterialMs = 0.0f;
     mStats.avgPerTileMs = 0.0f;
     mStats.npuInferMs = 0.0f;
     mStats.throughputMPixPerSec = 0.0f;
     if (actualFast32) {
-        mStats.activeBackendName = "Inline Frag Shader FP16 (Fast 32-Wide, 4.75x Lighter)";
+        mStats.activeBackendName = "Inline Frag Shader FP16 (Fast 32-Wide, 4.67x Fewer MACs)";
     } else if (usingFp16Pipe) {
         mStats.activeBackendName = "Inline Frag Shader FP16 (Quality 64-Wide)";
     } else {
         mStats.activeBackendName = "Inline Frag Shader FP32 (Quality 64-Wide)";
     }
     mStats.activeDeviceDetail = ctx.GetCaps().deviceName + (usingFp16Pipe ? " (f16vec4)" : " (fp32)");
-    mStats.tensorMemoryPath = "Zero-Cache Direct INT4 SSBO -> Fragment MLP (0 ms Cold-Start)";
+    mStats.tensorMemoryPath = "Zero-Cache Direct INT4 SSBO -> Fragment MLP (No Pre-Decode Pass)";
     mStats.transcodeFormatName = actualFast32 ? "Zero-Cache INT4 + 32w MLP" : "Zero-Cache INT4 + 64w MLP";
+    if (useFast32 && !actualFast32) {
+        mStats.fallbackReason = "Fast32 requested but FP16 or fast32 weights unavailable -> 64-wide fallback";
+    } else if (allowFp16 && !usingFp16Pipe) {
+        mStats.fallbackReason = "FP16 inline shader unsupported -> FP32 64-wide fallback";
+    }
 
-    MNR_LOG_INFO("NTC-Inline Activated [1024px x %u mats, 0.0 ms cold-start]: Profile=%s | Disk=%.2f MB | TotalVRAM=%.2f MB (0 MB Decoded Cache!)",
-                 mStats.materialCount, mStats.activeBackendName.c_str(),
+    MNR_LOG_INFO("NTC-Inline Activated [1024px x %u mats | Pre-Decode: N/A | AssetInit=%.1f ms]: Profile=%s | Disk=%.2f MiB | ActiveLatents=%.2f MiB | DecodedCache=0.00 MiB",
+                 mStats.materialCount, mStats.assetInitMs, mStats.activeBackendName.c_str(),
                  static_cast<double>(mStats.diskBytes) / (1024.0 * 1024.0),
-                 static_cast<double>(mStats.cacheVramBytes) / (1024.0 * 1024.0));
+                 static_cast<double>(mStats.activeLatentWeightsBytes) / (1024.0 * 1024.0));
     return true;
+}
+
+void NtcDecoder::ReleasePostBakeTransientResources(VulkanContext& ctx) {
+    if (!mTranscodeValid) return;
+    DestroyNpuRuntime(ctx);
+    rhi::DestroyBuffer(ctx, mAllLatentsBuf);
+    rhi::DestroyBuffer(ctx, mSharedWeightsBuf);
+    rhi::DestroyBuffer(ctx, mFastWeightsBuf);
+    rhi::DestroyBuffer(ctx, mMatMetaBuf);
+    mLatentsResident = false;
+    mStats.activeLatentWeightsBytes = 0u;
+    mStats.postBakeLatentsReleased = true;
+    MNR_LOG_INFO("NTC-Transcode Budget Mode: released post-bake latents/weights/NPU -> strictly %.2f MiB HW-compressed cache resident",
+                 static_cast<double>(mStats.cacheVramBytes) / (1024.0 * 1024.0));
+}
+
+void NtcDecoder::ReleaseDecodedCaches(VulkanContext& ctx) {
+    DestroyNpuRuntime(ctx);
+    DestroyCacheArrays(ctx);
+    DestroyTranscodeArrays(ctx);
+    mStats.cacheVramBytes = 0u;
+    mStats.valid = false;
+}
+
+size_t NtcDecoder::GetActiveLatentWeightsBytes() const {
+    if (!mLatentsResident) return 0u;
+    return static_cast<size_t>(mAllLatentsBuf.size + mSharedWeightsBuf.size +
+                               mFastWeightsBuf.size + mMatMetaBuf.size);
+}
+
+size_t NtcDecoder::GetResidentCacheVramBytes() const {
+    return (mCacheValid || mTranscodeValid) ? mStats.cacheVramBytes : 0u;
+}
+
+size_t NtcDecoder::GetResidentNpuSlotBytes() const {
+    size_t total = 0u;
+    for (int s = 0; s < 2; ++s) {
+        if (mNpuSlots[s].inBuf.IsValid()) total += static_cast<size_t>(mNpuSlots[s].inBuf.size);
+        if (mNpuSlots[s].outBuf.IsValid()) total += static_cast<size_t>(mNpuSlots[s].outBuf.size);
+    }
+    return total;
 }
 
 void NtcDecoder::Destroy(VulkanContext& ctx) {
@@ -2369,7 +2611,9 @@ void NtcDecoder::Destroy(VulkanContext& ctx) {
     mTotalDiskBytes = 0;
     mSharedWeightsFileBytes = 0;
     mFastWeightsFileBytes = 0;
+    mAssetInitMs = 0.0f;
     mHasRg8Storage = false;
+    mLatentsResident = false;
     mStats = NtcDecodeStats{};
     mInitialized = false;
 }

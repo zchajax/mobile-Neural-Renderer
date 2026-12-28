@@ -34,8 +34,26 @@ void BenchmarkRunner::RecordFrame(float cpuMs, float gpuTotalMs, float npuInferM
     }
 }
 
+namespace {
+std::string EscapeJson(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (static_cast<unsigned char>(c) < 0x20) out.push_back(' ');
+        else out.push_back(c);
+    }
+    return out;
+}
+} // namespace
+
 void BenchmarkRunner::WriteReport(const VulkanContext& ctx, const RenderSettings& settings,
-                                  VkExtent2D renderExtent, VkExtent2D displayExtent) {
+                                  VkExtent2D renderExtent, VkExtent2D displayExtent,
+                                  const BenchmarkExecutionEvidence& evidence) {
     // 1. Hardware capabilities JSON
     FileSystem::WriteText(FileSystem::JoinPath(mOutputDir, "hardware_caps.json"), ctx.GetCaps().ToJson());
 
@@ -92,10 +110,12 @@ void BenchmarkRunner::WriteReport(const VulkanContext& ctx, const RenderSettings
         p95Gpu = gpuSamples[idx];
     }
 
+    const double toMiB = 1.0 / (1024.0 * 1024.0);
     std::ostringstream summary;
     summary << "{\n"
-            << "  \"device\": \"" << ctx.GetCaps().deviceName << "\",\n"
-            << "  \"vendor\": \"" << ctx.GetCaps().vendorName << "\",\n"
+            << "  \"device\": \"" << EscapeJson(ctx.GetCaps().deviceName) << "\",\n"
+            << "  \"vendor\": \"" << EscapeJson(ctx.GetCaps().vendorName) << "\",\n"
+            << "  \"scene\": \"" << EscapeJson(evidence.sceneName) << "\",\n"
             << "  \"frames\": " << mSamples.size() << ",\n"
             << "  \"warmupFrames\": " << mWarmupFrames << ",\n"
             << "  \"measuredFrames\": " << measuredCount << ",\n"
@@ -107,7 +127,50 @@ void BenchmarkRunner::WriteReport(const VulkanContext& ctx, const RenderSettings
             << "  \"avgCpuMs\": " << avgCpu << ",\n"
             << "  \"avgGpuMs\": " << avgGpu << ",\n"
             << "  \"p95GpuMs\": " << p95Gpu << ",\n"
-            << "  \"avgNpuInferMs\": " << avgNpu << "\n"
+            << "  \"avgNpuInferMs\": " << avgNpu << ",\n"
+            << "  \"executionEvidence\": {\n"
+            << "    \"gi\": {\n"
+            << "      \"active\": " << (evidence.giActive ? "true" : "false") << ",\n"
+            << "      \"requestedBackend\": \"" << NeuralBackendId(evidence.giStats.requestedBackend) << "\",\n"
+            << "      \"actualBackend\": \"" << NeuralBackendId(evidence.giStats.activeBackend) << "\",\n"
+            << "      \"isHardwareNpu\": " << (evidence.giStats.usingHardwareNpu ? "true" : "false") << ",\n"
+            << "      \"isExternalRuntime\": " << (evidence.giStats.usingExternalRuntime ? "true" : "false") << ",\n"
+            << "      \"fp16Compute\": " << (evidence.giStats.usingFp16Compute ? "true" : "false") << ",\n"
+            << "      \"zeroCopy\": " << (evidence.giStats.usingZeroCopy ? "true" : "false") << ",\n"
+            << "      \"fellBack\": " << (evidence.giStats.fellBackFromRequest ? "true" : "false") << ",\n"
+            << "      \"fallbackCount\": " << evidence.giStats.fallbackCount << ",\n"
+            << "      \"lightingVersion\": " << evidence.giStats.lightingVersion << ",\n"
+            << "      \"staleVersionRejects\": " << evidence.giStats.staleVersionRejects << ",\n"
+            << "      \"deviceDetail\": \"" << EscapeJson(evidence.giStats.activeDeviceDetail) << "\",\n"
+            << "      \"fallbackReason\": \"" << EscapeJson(evidence.giStats.fallbackReason) << "\"\n"
+            << "    },\n"
+            << "    \"texLab\": {\n"
+            << "      \"active\": " << (evidence.texLabActive ? "true" : "false") << ",\n"
+            << "      \"mode\": " << static_cast<int>(evidence.texMode) << ",\n"
+            << "      \"budgetMode\": " << (evidence.texMem.budgetModeActive ? "true" : "false") << ",\n"
+            << "      \"rawReferenceResident\": " << (evidence.texMem.rawReferenceResident ? "true" : "false") << ",\n"
+            << "      \"loadedMaterials\": " << evidence.texMem.loadedMaterialCount << ",\n"
+            << "      \"expectedMaterials\": " << evidence.texMem.expectedMaterialCount << ",\n"
+            << "      \"distributionDiskMiB\": " << (evidence.texMem.distributionDiskBytes * toMiB) << ",\n"
+            << "      \"activeLatentsMiB\": " << (evidence.texMem.activeLatentWeightsBytes * toMiB) << ",\n"
+            << "      \"decodedCacheMiB\": " << (evidence.texMem.decodedCacheVramBytes * toMiB) << ",\n"
+            << "      \"residentNpuSlotsMiB\": " << (evidence.texMem.residentNpuSlotsBytes * toMiB) << ",\n"
+            << "      \"referenceRawMiB\": " << (evidence.texMem.referenceRawVramBytes * toMiB) << ",\n"
+            << "      \"totalResidentTexLabMiB\": " << (evidence.texMem.totalResidentTexLabVramBytes * toMiB) << ",\n"
+            << "      \"transientPeakMiB\": " << (evidence.texMem.transientPeakVramBytes * toMiB) << ",\n"
+            << "      \"ntcBackend\": \"" << EscapeJson(evidence.ntcStats.activeBackendName) << "\",\n"
+            << "      \"ntcHardwareNpu\": " << (evidence.ntcStats.usingHardwareNpu ? "true" : "false") << ",\n"
+            << "      \"ntcFast32\": " << (evidence.ntcStats.usingFast32 ? "true" : "false") << ",\n"
+            << "      \"ntcFellBack\": " << (evidence.ntcStats.fellBackFromRequest ? "true" : "false") << ",\n"
+            << "      \"postBakeLatentsReleased\": " << (evidence.ntcStats.postBakeLatentsReleased ? "true" : "false") << ",\n"
+            << "      \"preDecodeWallMs\": " << evidence.ntcStats.totalDecodeMs << ",\n"
+            << "      \"hasStageBreakdown\": " << (evidence.ntcStats.hasStageBreakdown ? "true" : "false") << ",\n"
+            << "      \"stageTimingFromGpuTimestamps\": " << (evidence.ntcStats.stageTimingFromGpuTimestamps ? "true" : "false") << ",\n"
+            << "      \"stageDecodeMs\": " << evidence.ntcStats.decodeOnlyMs << ",\n"
+            << "      \"stageMipGenMs\": " << evidence.ntcStats.mipGenOnlyMs << ",\n"
+            << "      \"stageTranscodeMs\": " << evidence.ntcStats.transcodeOnlyMs << "\n"
+            << "    }\n"
+            << "  }\n"
             << "}\n";
     FileSystem::WriteText(FileSystem::JoinPath(mOutputDir, "benchmark_summary.json"), summary.str());
 

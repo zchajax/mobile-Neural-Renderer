@@ -130,6 +130,7 @@ private:
     int mLastNtcBackendPref = 0;
     int mLastNtcTargetMip = 0;
     bool mLastNtcInlineFast32 = false;
+    bool mLastTexBudgetMode = false;
     bool mLastUseFp16Hint = true;
     bool mLastGtaoEnabled = true;
     bool mLastShadowsEnabled = true;
