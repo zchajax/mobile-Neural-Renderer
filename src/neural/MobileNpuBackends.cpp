@@ -197,7 +197,17 @@ std::unique_ptr<INeuralRuntime> NeuralRuntimeManager::CreateRuntimeForPackage(
         }
         std::string err;
         if (rt->LoadModel(pkg, err)) {
-            MNR_LOG_INFO("Neural feature '%s' activated runtime: %s", pkg.featureId.c_str(), rt->GetName());
+            if (preference != NeuralBackendKind::Auto && rt->GetKind() != preference) {
+                outFallbackReason = lastErr.empty()
+                                        ? (std::string("Requested ") + NeuralBackendName(preference) +
+                                           " unavailable -> downgraded to " + rt->GetName())
+                                        : (lastErr + " -> downgraded to " + rt->GetName());
+                MNR_LOG_WARN("Neural feature '%s' downgraded from %s to %s (%s)",
+                             pkg.featureId.c_str(), NeuralBackendName(preference),
+                             rt->GetName(), outFallbackReason.c_str());
+            } else {
+                MNR_LOG_INFO("Neural feature '%s' activated runtime: %s", pkg.featureId.c_str(), rt->GetName());
+            }
             return rt;
         }
         lastErr = std::string(rt->GetName()) + " load failed: " + err;

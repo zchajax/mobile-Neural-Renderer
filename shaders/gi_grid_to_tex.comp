@@ -102,9 +102,25 @@ void main() {
         ReadInCh(28u, idx, stride, inFmt),
         ReadInCh(29u, idx, stride, inFmt)
     );
-    float todDiff = length(uGi.todSunRadSkyB.xyz - tapSunRad) +
+    vec2 tapSkyRB = vec2(
+        ReadInCh(30u, idx, stride, inFmt),
+        ReadInCh(31u, idx, stride, inFmt)
+    );
+    vec2 currSkyRB = vec2(uGi.todSunDirSkyR.w, uGi.todSunRadSkyB.w);
+
+    float sunDiff = length(uGi.todSunRadSkyB.xyz - tapSunRad) +
                     length(uGi.todSunDirSkyR.xyz - tapSunDir) * 0.5;
-    float todTrust = (isnan(todDiff) || isinf(todDiff)) ? 0.0 : (1.0 - smoothstep(0.04, 0.12, todDiff));
+    float skyAbs = length(currSkyRB - tapSkyRB);
+    float skyRel = skyAbs / max(max(length(currSkyRB), length(tapSkyRB)), 0.08);
+
+    float sunTrust = (isnan(sunDiff) || isinf(sunDiff))
+                         ? 0.0
+                         : (1.0 - smoothstep(0.04, 0.12, sunDiff));
+    float skyTrust = (isnan(skyAbs) || isinf(skyAbs) || isnan(skyRel) || isinf(skyRel))
+                         ? 0.0
+                         : (1.0 - smoothstep(0.025, 0.08, skyAbs)) *
+                           (1.0 - smoothstep(0.15, 0.32, skyRel));
+    float todTrust = min(sunTrust, skyTrust);
 
     vec3 rgb = vec3(
         ReadOutCh(0u, idx, stride, outFmt),

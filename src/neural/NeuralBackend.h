@@ -66,13 +66,39 @@ inline const char* NeuralBackendName(NeuralBackendKind kind) {
     }
 }
 
-inline bool IsHardwareNpuKind(NeuralBackendKind kind) {
+inline const char* NeuralBackendId(NeuralBackendKind kind) {
+    switch (kind) {
+        case NeuralBackendKind::Auto: return "auto";
+        case NeuralBackendKind::VulkanComputeFallback: return "vulkan_compute";
+        case NeuralBackendKind::OnnxRuntimeDirectML: return "onnx_dml";
+        case NeuralBackendKind::OnnxRuntimeCpu: return "onnx_cpu";
+        case NeuralBackendKind::QualcommQnnHtp: return "qnn_htp";
+        case NeuralBackendKind::MediaTekNeuroPilot: return "mtk_neuropilot";
+        case NeuralBackendKind::AppleCoreMlAne: return "coreml_ane";
+        case NeuralBackendKind::VulkanCooperativeVector: return "vulkan_coopvec";
+        case NeuralBackendKind::ArmVulkanDataGraph: return "arm_datagraph";
+        case NeuralBackendKind::AndroidNnapiNpu: return "android_nnapi";
+        default: return "unknown";
+    }
+}
+
+// True ONLY for dedicated mobile hardware NPU/APU/ANE backends (excludes DirectML GPU/CPU & ONNX CPU).
+inline bool IsDedicatedHardwareNpuKind(NeuralBackendKind kind) {
     return kind == NeuralBackendKind::QualcommQnnHtp ||
            kind == NeuralBackendKind::MediaTekNeuroPilot ||
            kind == NeuralBackendKind::AppleCoreMlAne ||
-           kind == NeuralBackendKind::AndroidNnapiNpu ||
+           kind == NeuralBackendKind::AndroidNnapiNpu;
+}
+
+// True for any external INeuralRuntime execution path (dedicated NPU, DirectML, or ONNX CPU).
+inline bool IsExternalNeuralRuntimeKind(NeuralBackendKind kind) {
+    return IsDedicatedHardwareNpuKind(kind) ||
            kind == NeuralBackendKind::OnnxRuntimeDirectML ||
            kind == NeuralBackendKind::OnnxRuntimeCpu;
+}
+
+inline bool IsHardwareNpuKind(NeuralBackendKind kind) {
+    return IsDedicatedHardwareNpuKind(kind);
 }
 
 // Single source of truth mapping UI/CLI giBackendPref index -> NeuralBackendKind
@@ -150,14 +176,21 @@ struct NeuralFeatureStats {
     NeuralBackendKind requestedBackend = NeuralBackendKind::Auto;
     NeuralBackendKind activeBackend = NeuralBackendKind::VulkanComputeFallback;
     NeuralExecMode execMode = NeuralExecMode::AsyncPipelined;
-    bool usingNpuPath = false;
+    bool usingExternalRuntime = false; // Any external INeuralRuntime (NNAPI/QNN/CoreML/DirectML/CPU)
+    bool usingHardwareNpu = false;     // Strictly dedicated hardware NPU/APU/ANE (excludes DirectML/CPU)
+    bool usingFp16Compute = false;     // Vulkan Compute fallback precision (true=f16vec4, false=fp32)
     bool usingZeroCopy = false;
+    bool fellBackFromRequest = false;  // True when activeBackend != requestedBackend (for non-Auto requests) or runtime fell back
+    uint32_t fallbackCount = 0;
+    uint64_t lightingVersion = 0;
+    uint32_t staleVersionRejects = 0;
     uint32_t gridWidth = 0;
     uint32_t gridHeight = 0;
     float lastInferMs = 0.0f;
     float avgInferMs = 0.0f;
     std::string modelSource = "None";
     std::string activeDeviceDetail;
+    std::string tensorDtypeLayout;
     std::string tensorMemoryPath;
     std::string fallbackReason;
 };

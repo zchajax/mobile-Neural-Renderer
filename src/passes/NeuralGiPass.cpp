@@ -606,7 +606,44 @@ void NeuralGiPass::UpdateStaticDescriptors(VulkanContext& ctx, const RenderTarge
     UpdateLightmapDescriptors(ctx);
 }
 
+void NeuralGiPass::OnFeaturePreFrame(FrameContext& fc) {
+    const ScenePreset currScene = fc.scene ? fc.scene->GetPreset() : mActiveScenePreset;
+    const bool currTodEnabled = fc.settings ? fc.settings->enableTod : false;
+    const float currTodHour = fc.targets ? fc.targets->effectiveTodHour
+                                         : (fc.settings ? fc.settings->todHour : 10.2f);
+    const bool wantFp16 = (mFallbackPipelineFp16 != VK_NULL_HANDLE) &&
+                          (!fc.settings || fc.settings->useFp16Hint);
+    mStats.usingFp16Compute = wantFp16;
+
+    if (!mHasPrevLightingState) {
+        mPrevLightingScene = currScene;
+        mPrevLightingTodEnabled = currTodEnabled;
+        mPrevLightingTodHour = currTodHour;
+        mHasPrevLightingState = true;
+        if (mLightingVersion == 0) mLightingVersion = 1;
+        return;
+    }
+
+    // Discrete lighting version bump on scene switch, TOD toggle, or non-continuous TOD jump (> 0.25 hr,
+    // e.g. timeline drag, preset Dawn/Noon/Sunset/Night click, wrap-around 20:00->05:00, or --tod-jump).
+    // Smooth continuous TOD advancement (~0.01 hr/frame @ 60 FPS) preserves async slot reuse while
+    // per-texel sun+sky todTrust in gi_grid_to_tex.comp guards smaller twilight shifts.
+    const float hourDelta = std::abs(currTodHour - mPrevLightingTodHour);
+    if (currScene != mPrevLightingScene || currTodEnabled != mPrevLightingTodEnabled || hourDelta > 0.25f) {
+        ++mLightingVersion;
+        MNR_LOG_INFO("NeuralGiPass discrete lighting version -> %llu (scene=%d->%d, tod=%d->%d, hour=%.2f->%.2f)",
+                     static_cast<unsigned long long>(mLightingVersion),
+                     static_cast<int>(mPrevLightingScene), static_cast<int>(currScene),
+                     mPrevLightingTodEnabled ? 1 : 0, currTodEnabled ? 1 : 0,
+                     mPrevLightingTodHour, currTodHour);
+    }
+    mPrevLightingScene = currScene;
+    mPrevLightingTodEnabled = currTodEnabled;
+    mPrevLightingTodHour = currTodHour;
+}
+
 void NeuralGiPass::OnFeatureModelReloaded(VulkanContext& ctx, const NeuralModelPackage& pkg) {
+    ++mLightingVersion;
     mActiveScenePreset = (pkg.featureId == "neural_gi_sponza")
                              ? ScenePreset::SponzaAtrium_MultiLight
                              : ScenePreset::CornellBox_GI;
@@ -753,6 +790,7 @@ void NeuralGiPass::RecordGpuFallbackInfer(FrameContext& fc, uint32_t slotIdx,
                                           const NeuralTensorBuffer& /*outputTensor*/,
                                           VkExtent2D gridExtent) {
     const bool useFp16 = (mFallbackPipelineFp16 != VK_NULL_HANDLE) && (!fc.settings || fc.settings->useFp16Hint);
+    mStats.usingFp16Compute = useFp16;
     vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, useFp16 ? mFallbackPipelineFp16 : mFallbackPipeline);
     vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mFallbackPipeLayout, 0, 1, &mFallbackSets[slotIdx], 0, nullptr);
     vkCmdDispatch(fc.cmd, (gridExtent.width + 7) / 8, (gridExtent.height + 7) / 8, 1);

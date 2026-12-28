@@ -49,6 +49,8 @@ protected:
     void OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& targets) override;
     void OnFeatureResize(VulkanContext& ctx, const RenderTargets& targets) override;
     void OnFeatureDestroy(VulkanContext& ctx) override;
+    void OnFeaturePreFrame(FrameContext& fc) override;
+    uint64_t GetCurrentLightingVersion(const FrameContext& fc) const override { return mLightingVersion; }
     void OnFeatureModelReloaded(VulkanContext& ctx, const NeuralModelPackage& pkg) override;
     void OnTensorSlotsAllocated(VulkanContext& ctx,
                                 const std::array<NeuralTensorBuffer, kSlotCount>& inSlots,
@@ -157,6 +159,11 @@ private:
     uint32_t mOutTensorFormatCode = 0;
     bool mHasUv2Lightmap = false;
     ScenePreset mActiveScenePreset = ScenePreset::CornellBox_GI;
+    uint64_t mLightingVersion = 1;
+    bool mHasPrevLightingState = false;
+    ScenePreset mPrevLightingScene = ScenePreset::CornellBox_GI;
+    bool mPrevLightingTodEnabled = false;
+    float mPrevLightingTodHour = 10.2f;
 };
 
 } // namespace mnr

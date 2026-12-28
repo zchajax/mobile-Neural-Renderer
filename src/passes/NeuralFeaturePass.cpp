@@ -10,6 +10,25 @@ namespace mnr {
 
 namespace {
 
+std::string SanitizeTraceValue(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c == '"') out.push_back('\'');
+        else if (c < 0x20u) out.push_back(' ');
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+std::string DescribeTensorDtypeLayout(const NeuralTensorDesc& desc) {
+    const char* dtypeStr = (desc.dtype == NeuralDType::Float16) ? "FP16"
+                         : (desc.dtype == NeuralDType::Int8)    ? "INT8"
+                                                                : "FP32";
+    const char* layoutStr = (desc.layout == NeuralTensorLayout::NHWC) ? "NHWC" : "NCHW";
+    return std::string(dtypeStr) + "_" + layoutStr;
+}
+
 std::string DescribeTensorPath(const NeuralTensorBuffer& inSlot, bool boundZeroCopy) {
     const char* dtypeStr = (inSlot.desc.dtype == NeuralDType::Float16) ? "FP16"
                          : (inSlot.desc.dtype == NeuralDType::Int8)    ? "INT8"
@@ -57,6 +76,7 @@ void NeuralFeaturePass::OnResize(VulkanContext& ctx, const RenderTargets& target
     mPassFrameCounter = 0;
     for (auto& f : mSlotHasOutput) f.store(false, std::memory_order_release);
     mSlotJobTokens.fill(0);
+    mSlotLightingVersion.fill(0);
     OnFeatureResize(ctx, targets);
     if (reallocated) {
         OnTensorSlotsAllocated(ctx, mInputSlots, mOutputSlots);
@@ -241,6 +261,7 @@ void NeuralFeaturePass::AllocateTensorSlots(VulkanContext& ctx, VkExtent2D gridE
     for (uint32_t i = 0; i < kSlotCount; ++i) {
         mSlotJobTokens[i] = 0;
         mSlotHasOutput[i].store(false, std::memory_order_release);
+        mSlotLightingVersion[i] = 0;
         mInReleasedToForeign[i] = false;
         mOutReleasedToForeign[i] = false;
     }
@@ -250,6 +271,7 @@ void NeuralFeaturePass::AllocateTensorSlots(VulkanContext& ctx, VkExtent2D gridE
     mStats.gridWidth = gridExtent.width;
     mStats.gridHeight = gridExtent.height;
     mStats.usingZeroCopy = false;
+    mStats.tensorDtypeLayout = DescribeTensorDtypeLayout(mInputSlots[0].desc);
     mStats.tensorMemoryPath = DescribeTensorPath(mInputSlots[0], false);
 }
 
@@ -350,7 +372,35 @@ void NeuralFeaturePass::ResetAsyncPipeline(NeuralJobScheduler* scheduler, Vulkan
     }
     mPassFrameCounter = 0;
     mSlotJobTokens.fill(0);
+    mSlotLightingVersion.fill(0);
     for (auto& f : mSlotHasOutput) f.store(false, std::memory_order_release);
+}
+
+void NeuralFeaturePass::LogExecutionTrace(const char* eventTag) const {
+    const char* execModeStr = (mStats.execMode == NeuralExecMode::AsyncPipelined) ? "async" : "sync";
+    const std::string devStr = SanitizeTraceValue(!mStats.activeDeviceDetail.empty()
+                                                      ? mStats.activeDeviceDetail
+                                                      : std::string(NeuralBackendName(mStats.activeBackend)));
+    const std::string modelStr = SanitizeTraceValue(mStats.modelSource);
+    const std::string fbStr = SanitizeTraceValue(mStats.fallbackReason);
+    MNR_LOG_INFO("MNR_EXEC_TRACE feature=gi event=%s requested=%s actual=%s is_hw_npu=%d is_ext_rt=%d fp16=%d zero_copy=%d dtype_layout=%s exec_mode=%s grid=%ux%u fell_back=%d fallback_count=%u tod_version=%llu stale_rejects=%u device=\"%s\" model=\"%s\" fallback_reason=\"%s\"",
+                 eventTag,
+                 NeuralBackendId(mStats.requestedBackend),
+                 NeuralBackendId(mStats.activeBackend),
+                 mStats.usingHardwareNpu ? 1 : 0,
+                 mStats.usingExternalRuntime ? 1 : 0,
+                 mStats.usingFp16Compute ? 1 : 0,
+                 mStats.usingZeroCopy ? 1 : 0,
+                 mStats.tensorDtypeLayout.c_str(),
+                 execModeStr,
+                 mStats.gridWidth, mStats.gridHeight,
+                 mStats.fellBackFromRequest ? 1 : 0,
+                 mStats.fallbackCount,
+                 static_cast<unsigned long long>(mStats.lightingVersion),
+                 mStats.staleVersionRejects,
+                 devStr.c_str(),
+                 modelStr.c_str(),
+                 fbStr.c_str());
 }
 
 NeuralFeatureStats NeuralFeaturePass::GetFeatureStats() const {
@@ -367,7 +417,8 @@ void NeuralFeaturePass::ApplyRuntimePackage(VulkanContext& ctx,
                                             const NeuralRuntimeManager* runtimeMgr,
                                             NeuralJobScheduler* scheduler,
                                             const NeuralModelPackage& pkg,
-                                            NeuralBackendKind preference) {
+                                            NeuralBackendKind preference,
+                                            const FrameContext* fc) {
     ResetAsyncPipeline(scheduler, &ctx);
     if (mRuntime) {
         mRuntime->UnbindZeroCopySlots();
@@ -422,20 +473,40 @@ void NeuralFeaturePass::ApplyRuntimePackage(VulkanContext& ctx,
 
     if (mRuntime && mRuntime->IsModelLoaded()) {
         mStats.activeBackend = mRuntime->GetKind();
-        mStats.usingNpuPath = true;
-        mStats.fallbackReason.clear();
+        mStats.usingExternalRuntime = true;
+        mStats.usingHardwareNpu = IsDedicatedHardwareNpuKind(mStats.activeBackend);
+        mStats.fellBackFromRequest =
+            (preference != NeuralBackendKind::Auto && mStats.activeBackend != preference);
+        if (mStats.fellBackFromRequest) {
+            ++mStats.fallbackCount;
+        }
+        mStats.fallbackReason = fallbackReason;
         TryBindZeroCopySlots(ctx);
+        mStats.tensorDtypeLayout = DescribeTensorDtypeLayout(mInputSlots[0].desc);
         mStats.activeDeviceDetail = mRuntime->GetActiveDeviceDetail();
     } else {
         mRuntime.reset();
         mStats.activeBackend = NeuralBackendKind::VulkanComputeFallback;
-        mStats.usingNpuPath = false;
+        mStats.usingExternalRuntime = false;
+        mStats.usingHardwareNpu = false;
         mStats.usingZeroCopy = false;
-        mStats.activeDeviceDetail.clear();
+        mStats.fellBackFromRequest =
+            (preference != NeuralBackendKind::Auto && preference != NeuralBackendKind::VulkanComputeFallback);
+        if (mStats.fellBackFromRequest) {
+            ++mStats.fallbackCount;
+        }
+        mStats.activeDeviceDetail = ctx.GetCaps().deviceName;
+        mStats.tensorDtypeLayout = DescribeTensorDtypeLayout(mInputSlots[0].desc);
         mStats.tensorMemoryPath = DescribeTensorPath(mInputSlots[0], false);
         mStats.fallbackReason = fallbackReason;
     }
     mRuntimeInitialized = true;
+    if (fc) {
+        mCurrentLightingVersion = GetCurrentLightingVersion(*fc);
+        mStats.lightingVersion = mCurrentLightingVersion;
+        mStats.execMode = GetRequestedExecMode(*fc);
+    }
+    LogExecutionTrace("runtime_init");
 }
 
 void NeuralFeaturePass::ReloadRuntime(VulkanContext& ctx,
@@ -472,16 +543,21 @@ void NeuralFeaturePass::EnsureRuntimeMatchesRequest(FrameContext& fc) {
         }
         mZeroCopySlotsBound = false;
         mStats.activeBackend = NeuralBackendKind::VulkanComputeFallback;
-        mStats.usingNpuPath = false;
+        mStats.usingExternalRuntime = false;
+        mStats.usingHardwareNpu = false;
         mStats.usingZeroCopy = false;
-        mStats.activeDeviceDetail.clear();
+        mStats.fellBackFromRequest = true;
+        ++mStats.fallbackCount;
+        mStats.activeDeviceDetail = fc.ctx ? fc.ctx->GetCaps().deviceName : std::string();
+        mStats.tensorDtypeLayout = DescribeTensorDtypeLayout(mInputSlots[0].desc);
         mStats.tensorMemoryPath = DescribeTensorPath(mInputSlots[0], false);
         mStats.fallbackReason = "Runtime error -> GPU Fallback: " + errCopy;
+        LogExecutionTrace("async_runtime_fallback");
         return;
     }
 
     if (needReload) {
-        ApplyRuntimePackage(*fc.ctx, fc.neuralRuntime, fc.neuralScheduler, pkg, desiredPref);
+        ApplyRuntimePackage(*fc.ctx, fc.neuralRuntime, fc.neuralScheduler, pkg, desiredPref, &fc);
     }
 }
 
@@ -555,12 +631,17 @@ void NeuralFeaturePass::OnPreFrame(FrameContext& fc) {
         return;
     }
 
+    OnFeaturePreFrame(fc);
     EnsureRuntimeMatchesRequest(fc);
+    mCurrentLightingVersion = GetCurrentLightingVersion(fc);
+    mStats.lightingVersion = mCurrentLightingVersion;
     NeuralExecMode mode = GetRequestedExecMode(fc);
     if (!mWasEnabledLastFrame || mode != mLastExecMode) {
         ResetAsyncPipeline(fc.neuralScheduler, fc.ctx);
         mLastExecMode = mode;
         mWasEnabledLastFrame = true;
+        mStats.execMode = mode;
+        LogExecutionTrace("exec_mode_active");
     }
     mStats.execMode = mode;
 
@@ -600,29 +681,34 @@ void NeuralFeaturePass::OnPreFrame(FrameContext& fc) {
             fc.neuralScheduler->WaitJob(mSlotJobTokens[npuSlot]);
             mSlotJobTokens[npuSlot] = 0;
         }
-        InvalidateTensorForCpu(*fc.ctx, mInputSlots[npuSlot]);
+        // Skip wasting NPU work on stale lighting-version input after a discrete TOD/preset jump.
+        if (mSlotLightingVersion[npuSlot] != mCurrentLightingVersion) {
+            mSlotHasOutput[npuSlot].store(false, std::memory_order_release);
+        } else {
+            InvalidateTensorForCpu(*fc.ctx, mInputSlots[npuSlot]);
 
-        const NeuralBufferView inView = MakeBufferView(mInputSlots[npuSlot], npuSlot);
-        NeuralBufferView outView = MakeBufferView(mOutputSlots[npuSlot], npuSlot);
-        INeuralRuntime* rt = mRuntime.get();
+            const NeuralBufferView inView = MakeBufferView(mInputSlots[npuSlot], npuSlot);
+            NeuralBufferView outView = MakeBufferView(mOutputSlots[npuSlot], npuSlot);
+            INeuralRuntime* rt = mRuntime.get();
 
-        mSlotJobTokens[npuSlot] = fc.neuralScheduler->Submit([this, rt, inView, outView, npuSlot]() mutable {
-            std::string err;
-            float ms = rt->InferBuffersSync(inView, outView, err);
-            if (ms < 0.0f) {
-                {
-                    std::lock_guard<std::mutex> lock(mAsyncErrMutex);
-                    mAsyncErrorText = err;
+            mSlotJobTokens[npuSlot] = fc.neuralScheduler->Submit([this, rt, inView, outView, npuSlot]() mutable {
+                std::string err;
+                float ms = rt->InferBuffersSync(inView, outView, err);
+                if (ms < 0.0f) {
+                    {
+                        std::lock_guard<std::mutex> lock(mAsyncErrMutex);
+                        mAsyncErrorText = err;
+                    }
+                    mAsyncRuntimeError.store(true, std::memory_order_release);
+                } else {
+                    mAtomicLastInferMs.store(ms, std::memory_order_relaxed);
+                    float prevAvg = mAtomicAvgInferMs.load(std::memory_order_relaxed);
+                    float nextAvg = (prevAvg <= 0.0001f) ? ms : (prevAvg * 0.9f + ms * 0.1f);
+                    mAtomicAvgInferMs.store(nextAvg, std::memory_order_relaxed);
+                    mSlotHasOutput[npuSlot].store(true, std::memory_order_release);
                 }
-                mAsyncRuntimeError.store(true, std::memory_order_release);
-            } else {
-                mAtomicLastInferMs.store(ms, std::memory_order_relaxed);
-                float prevAvg = mAtomicAvgInferMs.load(std::memory_order_relaxed);
-                float nextAvg = (prevAvg <= 0.0001f) ? ms : (prevAvg * 0.9f + ms * 0.1f);
-                mAtomicAvgInferMs.store(nextAvg, std::memory_order_relaxed);
-                mSlotHasOutput[npuSlot].store(true, std::memory_order_release);
-            }
-        });
+            });
+        }
     }
 }
 
@@ -639,6 +725,7 @@ void NeuralFeaturePass::RecordPreHostSync(FrameContext& fc) {
     ReleaseBufferToExternal(fc.cmd, mInputSlots[s], mInReleasedToForeign[s], VK_ACCESS_SHADER_WRITE_BIT);
     ReleaseBufferToExternal(fc.cmd, mOutputSlots[s], mOutReleasedToForeign[s], 0);
     mSlotViewProj[s] = fc.camera ? fc.camera->GetViewProjJittered() : glm::mat4(1.0f);
+    mSlotLightingVersion[s] = mCurrentLightingVersion;
 }
 
 void NeuralFeaturePass::ExecuteHostSync(FrameContext& fc) {
@@ -658,11 +745,16 @@ void NeuralFeaturePass::ExecuteHostSync(FrameContext& fc) {
         mZeroCopySlotsBound = false;
         mUseGpuFallbackThisFrame = true;
         mStats.activeBackend = NeuralBackendKind::VulkanComputeFallback;
-        mStats.usingNpuPath = false;
+        mStats.usingExternalRuntime = false;
+        mStats.usingHardwareNpu = false;
         mStats.usingZeroCopy = false;
-        mStats.activeDeviceDetail.clear();
+        mStats.fellBackFromRequest = true;
+        ++mStats.fallbackCount;
+        mStats.activeDeviceDetail = fc.ctx ? fc.ctx->GetCaps().deviceName : std::string();
+        mStats.tensorDtypeLayout = DescribeTensorDtypeLayout(mInputSlots[0].desc);
         mStats.tensorMemoryPath = DescribeTensorPath(mInputSlots[0], false);
         mStats.fallbackReason = err;
+        LogExecutionTrace("sync_runtime_fallback");
     } else {
         mAtomicLastInferMs.store(ms, std::memory_order_relaxed);
         float prevAvg = mAtomicAvgInferMs.load(std::memory_order_relaxed);
@@ -695,9 +787,17 @@ void NeuralFeaturePass::Execute(FrameContext& fc) {
 
     const uint32_t s = mCurrentGpuSlot;
     const glm::mat4 currVp = fc.camera ? fc.camera->GetViewProjJittered() : glm::mat4(1.0f);
+    const bool slotReady = mSlotHasOutput[s].load(std::memory_order_acquire);
+    const bool versionFresh = (mSlotLightingVersion[s] == mCurrentLightingVersion);
+    if (!mUseGpuFallbackThisFrame && slotReady && !versionFresh) {
+        ++mStaleVersionRejects;
+        mStats.staleVersionRejects = mStaleVersionRejects;
+    }
 
-    if (mUseGpuFallbackThisFrame || !mSlotHasOutput[s].load(std::memory_order_acquire)) {
-        // Pure GPU Compute fallback path (also cleanly warms up the first 3 frames of AsyncPipelined mode!)
+    if (mUseGpuFallbackThisFrame || !slotReady || !versionFresh) {
+        // Pure GPU Compute fallback path — also cleanly warms up the first 3 frames of AsyncPipelined mode
+        // AND serves zero-ghosting current-frame transitions whenever a discrete TOD/preset jump invalidates
+        // older async slots (while preserving full slot ownership & WaitJob invariants!).
         AcquireBufferFromExternal(fc.cmd, mInputSlots[s], mInReleasedToForeign[s], VK_ACCESS_SHADER_WRITE_BIT);
         AcquireBufferFromExternal(fc.cmd, mOutputSlots[s], mOutReleasedToForeign[s], VK_ACCESS_SHADER_WRITE_BIT);
 
@@ -713,9 +813,11 @@ void NeuralFeaturePass::Execute(FrameContext& fc) {
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 
         mSlotViewProj[s] = currVp;
+        mSlotLightingVersion[s] = mCurrentLightingVersion;
+        mSlotHasOutput[s].store(false, std::memory_order_release);
         RecordGpuApply(fc, s, mOutputSlots[s], mGridExtent, currVp);
 
-        // If warming up AsyncPipelined NPU, release both slots to FOREIGN so NPU reads flushed GPU writes cleanly!
+        // If warming up or recovering AsyncPipelined NPU, release both slots to FOREIGN so NPU reads flushed GPU writes cleanly!
         if (!mUseGpuFallbackThisFrame) {
             ReleaseBufferToExternal(fc.cmd, mInputSlots[s], mInReleasedToForeign[s], VK_ACCESS_SHADER_WRITE_BIT);
             ReleaseBufferToExternal(fc.cmd, mOutputSlots[s], mOutReleasedToForeign[s], VK_ACCESS_SHADER_WRITE_BIT);
@@ -737,6 +839,7 @@ void NeuralFeaturePass::Execute(FrameContext& fc) {
         ReleaseBufferToExternal(fc.cmd, mInputSlots[s], mInReleasedToForeign[s], VK_ACCESS_SHADER_WRITE_BIT);
         ReleaseBufferToExternal(fc.cmd, mOutputSlots[s], mOutReleasedToForeign[s], 0);
         mSlotViewProj[s] = currVp;
+        mSlotLightingVersion[s] = mCurrentLightingVersion;
     }
 
     ++mPassFrameCounter;

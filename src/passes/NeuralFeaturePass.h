@@ -50,6 +50,8 @@ protected:
     virtual void OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& targets) = 0;
     virtual void OnFeatureResize(VulkanContext& ctx, const RenderTargets& targets) = 0;
     virtual void OnFeatureDestroy(VulkanContext& ctx) = 0;
+    virtual void OnFeaturePreFrame(FrameContext& fc) { (void)fc; }
+    virtual uint64_t GetCurrentLightingVersion(const FrameContext& fc) const { (void)fc; return 0; }
     virtual void OnFeatureModelReloaded(VulkanContext& ctx, const NeuralModelPackage& pkg) { (void)ctx; (void)pkg; }
     virtual void OnTensorSlotsAllocated(VulkanContext& ctx,
                                         const std::array<NeuralTensorBuffer, kSlotCount>& inSlots,
@@ -84,7 +86,7 @@ private:
     void InvalidateTensorForCpu(VulkanContext& ctx, const NeuralTensorBuffer& slot) const;
     void ApplyRuntimePackage(VulkanContext& ctx, const NeuralRuntimeManager* runtimeMgr,
                              NeuralJobScheduler* scheduler, const NeuralModelPackage& pkg,
-                             NeuralBackendKind preference);
+                             NeuralBackendKind preference, const FrameContext* fc = nullptr);
     void EnsureRuntimeMatchesRequest(FrameContext& fc);
     void InsertComputeBufferBarrier(VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize size,
                                     VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
@@ -99,6 +101,7 @@ private:
     std::array<uint64_t, kSlotCount> mSlotJobTokens{0, 0, 0};
     std::array<std::atomic<bool>, kSlotCount> mSlotHasOutput{};
     std::array<glm::mat4, kSlotCount> mSlotViewProj{glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f)};
+    std::array<uint64_t, kSlotCount> mSlotLightingVersion{0, 0, 0};
     std::array<bool, kSlotCount> mInReleasedToForeign{false, false, false};
     std::array<bool, kSlotCount> mOutReleasedToForeign{false, false, false};
 
@@ -125,8 +128,11 @@ private:
     std::string mAsyncErrorText;
 
     uint64_t mPassFrameCounter = 0;
+    uint64_t mCurrentLightingVersion = 0;
+    uint32_t mStaleVersionRejects = 0;
     uint32_t mCurrentGpuSlot = 0;
     bool mUseGpuFallbackThisFrame = true;
+    void LogExecutionTrace(const char* eventTag) const;
 };
 
 } // namespace mnr
