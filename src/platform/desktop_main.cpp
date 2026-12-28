@@ -66,6 +66,7 @@ void PrintHelp() {
         "  --tex-mode <raw|astc4x4|astc6x6|astc8x8|ntc|ntc_transcode|ntc_inline> Select TexLab PBR mode\n"
         "  --ntc-backend <auto|gpu|npu|gpu32>      Select Mobile NTC tile decoder backend\n"
         "  --ntc-mip <0|1|2>                       Select unified .mntc device-tier mip cap (1024/512/256)\n"
+        "  --ntc-tier <medium|high|low|mixed>      Select per-asset bitrate tier (4.78/9.53/2.40 bpp or Mixed MOBA)\n"
         "  --ntc-inline-fast                       Use distilled Fast 32-wide mobile MLP (4.67x fewer MACs) in NTC-Inline\n"
         "  --tex-budget                            Production Budget Mode: zero-residual VRAM (no Raw preload, free post-bake latents/NPU)\n"
         "  --tex-split                             A/B split compares Raw vs Compressed PBR in TexLab\n"
@@ -154,6 +155,12 @@ int main(int argc, char** argv) {
             else if (nb == "gpu32" || nb == "fp32") cfg.initialSettings.ntcBackendPref = 3;
         } else if (a == "--ntc-mip") {
             cfg.initialSettings.ntcTargetMip = std::clamp(std::atoi(nextArg().c_str()), 0, 2);
+        } else if (a == "--ntc-tier") {
+            std::string nt = nextArg();
+            if (nt == "medium" || nt == "med") cfg.initialSettings.ntcBitrateTier = mnr::NtcBitrateTier::Medium;
+            else if (nt == "high" || nt == "hq") cfg.initialSettings.ntcBitrateTier = mnr::NtcBitrateTier::High;
+            else if (nt == "low" || nt == "compact") cfg.initialSettings.ntcBitrateTier = mnr::NtcBitrateTier::Low;
+            else if (nt == "mixed" || nt == "moba") cfg.initialSettings.ntcBitrateTier = mnr::NtcBitrateTier::Mixed;
         } else if (a == "--ntc-inline-fast") {
             cfg.initialSettings.ntcInlineFast32 = true;
         } else if (a == "--tex-budget") {

@@ -2,6 +2,7 @@
 #include "core/Log.h"
 
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 
 #if defined(_WIN32)
@@ -74,12 +75,35 @@ bool FileSystem::ReadBinary(const std::string& path, std::vector<uint8_t>& outDa
     if (gAssetManager) {
         AAsset* asset = AAssetManager_open(gAssetManager, path.c_str(), AASSET_MODE_BUFFER);
         if (asset) {
-            off_t len = AAsset_getLength(asset);
-            outData.resize(static_cast<size_t>(len));
-            if (len > 0) {
-                AAsset_read(asset, outData.data(), static_cast<size_t>(len));
+            const off_t len = AAsset_getLength(asset);
+            if (len < 0) {
+                AAsset_close(asset);
+                outData.clear();
+                return false;
+            }
+            const size_t totalBytes = static_cast<size_t>(len);
+            outData.resize(totalBytes);
+            bool ok = true;
+            if (totalBytes > 0) {
+                if (const void* mapped = AAsset_getBuffer(asset)) {
+                    std::memcpy(outData.data(), mapped, totalBytes);
+                } else {
+                    size_t readTotal = 0;
+                    while (readTotal < totalBytes) {
+                        const int n = AAsset_read(asset, outData.data() + readTotal, totalBytes - readTotal);
+                        if (n <= 0) {
+                            ok = false;
+                            break;
+                        }
+                        readTotal += static_cast<size_t>(n);
+                    }
+                }
             }
             AAsset_close(asset);
+            if (!ok) {
+                outData.clear();
+                return false;
+            }
             return true;
         }
     }

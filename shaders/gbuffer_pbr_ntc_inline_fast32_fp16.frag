@@ -18,18 +18,32 @@ f16vec2 UnpackNib16(uint byteOff) {
     return f16vec2(float16_t(b & 0xFu), float16_t((b >> 4u) & 0xFu)) * float16_t(2.0 / 15.0) - float16_t(1.0);
 }
 
-f16vec4 FetchG0(uint baseOff, uint x, uint y) {
-    uint off = baseOff + ((y * 512u + x) * 2u);
+f16vec4 FetchGrid4(uint baseOff, uint x, uint y, uint shift, bool isInt8) {
+    uint idx = (y << shift) + x;
+    if (isInt8) {
+        uint w = uLatents[(baseOff >> 2u) + idx];
+        return f16vec4(float16_t(w & 0xFFu), float16_t((w >> 8u) & 0xFFu),
+                       float16_t((w >> 16u) & 0xFFu), float16_t((w >> 24u) & 0xFFu)) * float16_t(2.0 / 255.0) - float16_t(1.0);
+    }
+    uint off = baseOff + (idx * 2u);
     return f16vec4(UnpackNib16(off), UnpackNib16(off + 1u));
 }
 
-f16vec2 FetchG1(uint baseOff, uint x, uint y) {
-    return UnpackNib16(baseOff + (y * 256u + x));
+f16vec2 FetchGrid2(uint baseOff, uint x, uint y, uint shift, bool isInt8) {
+    uint idx = (y << shift) + x;
+    if (isInt8) {
+        uint off = baseOff + (idx * 2u);
+        return f16vec2(float16_t(ReadNtcByte(off)), float16_t(ReadNtcByte(off + 1u))) * float16_t(2.0 / 255.0) - float16_t(1.0);
+    }
+    return UnpackNib16(baseOff + idx);
 }
 
-f16vec4 FetchG2(uint baseOff, uint x, uint y) {
-    uint off = baseOff + ((y * 128u + x) * 2u);
-    return f16vec4(UnpackNib16(off), UnpackNib16(off + 1u));
+float CellPhase(uint v, uint stepShift, uint mipLevel) {
+    uint span = 1u << mipLevel;
+    uint step = 1u << stepShift;
+    if (span >= step) return 0.0;
+    float c = float(v & (step - 1u)) + 0.5 * float(span);
+    return (c - 0.5 * float(step)) / (0.5 * float(step) - 0.5);
 }
 
 void EvalNtcInline(uint matIdx, vec2 uv, uint mipLevel, out vec3 outAlbSrgb, out vec2 outNorXy, out vec3 outOrm) {
@@ -41,44 +55,49 @@ void EvalNtcInline(uint matIdx, vec2 uv, uint mipLevel, out vec3 outAlbSrgb, out
     uint vx = px.x << mipLevel;
     uint vy = px.y << mipLevel;
 
-    uint x0 = (vx >> 1u) & 511u; uint y0 = (vy >> 1u) & 511u;
-    uint x0p = (x0 + 1u) & 511u; uint y0p = (y0 + 1u) & 511u;
-    uint x1 = (vx >> 2u) & 255u; uint y1 = (vy >> 2u) & 255u;
-    uint x1p = (x1 + 1u) & 255u; uint y1p = (y1 + 1u) & 255u;
+    uint gCfg = (meta.gridOffsets.w != 0u) ? meta.gridOffsets.w : ((7u << 8u) | (8u << 4u) | 9u);
+    uint g0Shift = gCfg & 0xFu;
+    uint g1Shift = (gCfg >> 4u) & 0xFu;
+    uint g2Shift = (gCfg >> 8u) & 0xFu;
+    bool isInt8  = ((gCfg >> 12u) & 1u) != 0u;
+    uint g0Mask = (1u << g0Shift) - 1u;
+    uint g1Mask = (1u << g1Shift) - 1u;
+    uint g2Res  = 1u << g2Shift;
+    int  g2MaskI = int(g2Res - 1u);
+    uint g0StepShift = 10u - g0Shift;
+    uint g1StepShift = 10u - g1Shift;
 
-    float scale2 = 128.0 / float(outRes);
+    uint x0 = (vx >> g0StepShift) & g0Mask; uint y0 = (vy >> g0StepShift) & g0Mask;
+    uint x0p = (x0 + 1u) & g0Mask; uint y0p = (y0 + 1u) & g0Mask;
+    uint x1 = (vx >> g1StepShift) & g1Mask; uint y1 = (vy >> g1StepShift) & g1Mask;
+    uint x1p = (x1 + 1u) & g1Mask; uint y1p = (y1 + 1u) & g1Mask;
+
+    float scale2 = float(g2Res) / float(outRes);
     float gx2 = (float(px.x) + 0.5) * scale2 - 0.5;
     float gy2 = (float(px.y) + 0.5) * scale2 - 0.5;
     int ix = int(floor(gx2)); int iy = int(floor(gy2));
     float16_t fx = float16_t(gx2 - float(ix));
     float16_t fy = float16_t(gy2 - float(iy));
     uint g2Off = meta.gridOffsets.z;
-    f16vec4 g2 = mix(mix(FetchG2(g2Off, uint(ix & 127), uint(iy & 127)),
-                         FetchG2(g2Off, uint((ix + 1) & 127), uint(iy & 127)), fx),
-                     mix(FetchG2(g2Off, uint(ix & 127), uint((iy + 1) & 127)),
-                         FetchG2(g2Off, uint((ix + 1) & 127), uint((iy + 1) & 127)), fx), fy);
+    f16vec4 g2 = mix(mix(FetchGrid4(g2Off, uint(ix & g2MaskI), uint(iy & g2MaskI), g2Shift, isInt8),
+                         FetchGrid4(g2Off, uint((ix + 1) & g2MaskI), uint(iy & g2MaskI), g2Shift, isInt8), fx),
+                     mix(FetchGrid4(g2Off, uint(ix & g2MaskI), uint((iy + 1) & g2MaskI), g2Shift, isInt8),
+                         FetchGrid4(g2Off, uint((ix + 1) & g2MaskI), uint((iy + 1) & g2MaskI), g2Shift, isInt8), fx), fy);
 
-    f16vec4 ph;
-    if (mipLevel == 0u) {
-        ph = f16vec4(float(px.x & 1u) * 2.0 - 1.0, float(px.y & 1u) * 2.0 - 1.0,
-                     float(px.x & 3u) * (2.0 / 3.0) - 1.0, float(px.y & 3u) * (2.0 / 3.0) - 1.0);
-    } else if (mipLevel == 1u) {
-        ph = f16vec4(0.0, 0.0,
-                     float(px.x & 1u) * (4.0 / 3.0) - (2.0 / 3.0),
-                     float(px.y & 1u) * (4.0 / 3.0) - (2.0 / 3.0));
-    } else {
-        ph = f16vec4(0.0);
-    }
+    f16vec4 ph = f16vec4(CellPhase(vx, g0StepShift, mipLevel),
+                         CellPhase(vy, g0StepShift, mipLevel),
+                         CellPhase(vx, g1StepShift, mipLevel),
+                         CellPhase(vy, g1StepShift, mipLevel));
 
     uint g0Off = meta.gridOffsets.x;
     uint g1Off = meta.gridOffsets.y;
     f16vec4 inp[8];
-    inp[0] = FetchG0(g0Off, x0, y0);
-    inp[1] = FetchG0(g0Off, x0p, y0);
-    inp[2] = FetchG0(g0Off, x0, y0p);
-    inp[3] = FetchG0(g0Off, x0p, y0p);
-    inp[4] = f16vec4(FetchG1(g1Off, x1, y1), FetchG1(g1Off, x1p, y1));
-    inp[5] = f16vec4(FetchG1(g1Off, x1, y1p), FetchG1(g1Off, x1p, y1p));
+    inp[0] = FetchGrid4(g0Off, x0, y0, g0Shift, isInt8);
+    inp[1] = FetchGrid4(g0Off, x0p, y0, g0Shift, isInt8);
+    inp[2] = FetchGrid4(g0Off, x0, y0p, g0Shift, isInt8);
+    inp[3] = FetchGrid4(g0Off, x0p, y0p, g0Shift, isInt8);
+    inp[4] = f16vec4(FetchGrid2(g1Off, x1, y1, g1Shift, isInt8), FetchGrid2(g1Off, x1p, y1, g1Shift, isInt8));
+    inp[5] = f16vec4(FetchGrid2(g1Off, x1, y1p, g1Shift, isInt8), FetchGrid2(g1Off, x1p, y1p, g1Shift, isInt8));
     inp[6] = g2;
     inp[7] = ph;
 

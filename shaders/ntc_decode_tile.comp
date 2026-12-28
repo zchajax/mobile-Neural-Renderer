@@ -9,7 +9,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform NtcTileUbo {
     uvec4 tileRect;      // xy = tileOriginPx, zw = tileSizePx
     uvec4 mipAndLayer;   // x = outRes, y = mipLevel (0/1/2), z = targetArrayLayer, w = g0ByteOffset
-    uvec4 gridOffsets;   // x = g1ByteOffset, y = g2ByteOffset, z = reserved, w = reserved
+    uvec4 gridOffsets;   // x = g1ByteOffset, y = g2ByteOffset, z = gridConfig (g0Sh|g1Sh<<4|g2Sh<<8|isInt8<<12), w = reserved
     vec4 outScale0;      // Albedo RGB + Normal X scale
     vec4 outScale1;      // Normal Y + ORM RGB scale
     vec4 outBias0;       // Albedo RGB + Normal X bias
@@ -46,19 +46,32 @@ vec2 UnpackNibblePair(uint byteOff) {
     return vec2(float(b & 0xFu), float((b >> 4u) & 0xFu)) * (2.0 / 15.0) - 1.0;
 }
 
-vec4 FetchG0(uint x, uint y) {
-    uint off = uTile.mipAndLayer.w + ((y * 512u + x) * 2u);
+vec4 FetchGrid4(uint baseOff, uint x, uint y, uint shift, bool isInt8) {
+    uint idx = (y << shift) + x;
+    if (isInt8) {
+        uint w = uLatents[(baseOff >> 2u) + idx];
+        return vec4(float(w & 0xFFu), float((w >> 8u) & 0xFFu),
+                    float((w >> 16u) & 0xFFu), float((w >> 24u) & 0xFFu)) * (2.0 / 255.0) - 1.0;
+    }
+    uint off = baseOff + (idx * 2u);
     return vec4(UnpackNibblePair(off), UnpackNibblePair(off + 1u));
 }
 
-vec2 FetchG1(uint x, uint y) {
-    uint off = uTile.gridOffsets.x + (y * 256u + x);
-    return UnpackNibblePair(off);
+vec2 FetchGrid2(uint baseOff, uint x, uint y, uint shift, bool isInt8) {
+    uint idx = (y << shift) + x;
+    if (isInt8) {
+        uint off = baseOff + (idx * 2u);
+        return vec2(float(ReadByte(off)), float(ReadByte(off + 1u))) * (2.0 / 255.0) - 1.0;
+    }
+    return UnpackNibblePair(baseOff + idx);
 }
 
-vec4 FetchG2(uint x, uint y) {
-    uint off = uTile.gridOffsets.y + ((y * 128u + x) * 2u);
-    return vec4(UnpackNibblePair(off), UnpackNibblePair(off + 1u));
+float CellPhase(uint v, uint stepShift, uint mipLevel) {
+    uint span = 1u << mipLevel;
+    uint step = 1u << stepShift;
+    if (span >= step) return 0.0;
+    float c = float(v & (step - 1u)) + 0.5 * float(span);
+    return (c - 0.5 * float(step)) / (0.5 * float(step) - 0.5);
 }
 
 void main() {
@@ -73,52 +86,58 @@ void main() {
     uint vx = px.x << mipLevel;
     uint vy = px.y << mipLevel;
 
-    // 1. Gather 32-channel multi-scale INT4 latent + sub-cell phase features (bit-exact with train_ntc.py)
-    uint x0 = (vx >> 1u) & 511u;
-    uint y0 = (vy >> 1u) & 511u;
-    uint x0p = (x0 + 1u) & 511u;
-    uint y0p = (y0 + 1u) & 511u;
-    vec4 g0_00 = FetchG0(x0,  y0);
-    vec4 g0_10 = FetchG0(x0p, y0);
-    vec4 g0_01 = FetchG0(x0,  y0p);
-    vec4 g0_11 = FetchG0(x0p, y0p);
+    uint gCfg = (uTile.gridOffsets.z != 0u) ? uTile.gridOffsets.z : ((7u << 8u) | (8u << 4u) | 9u);
+    uint g0Shift = gCfg & 0xFu;
+    uint g1Shift = (gCfg >> 4u) & 0xFu;
+    uint g2Shift = (gCfg >> 8u) & 0xFu;
+    bool isInt8  = ((gCfg >> 12u) & 1u) != 0u;
+    uint g0Mask = (1u << g0Shift) - 1u;
+    uint g1Mask = (1u << g1Shift) - 1u;
+    uint g2Res  = 1u << g2Shift;
+    int  g2MaskI = int(g2Res - 1u);
+    uint g0StepShift = 10u - g0Shift;
+    uint g1StepShift = 10u - g1Shift;
 
-    uint x1 = (vx >> 2u) & 255u;
-    uint y1 = (vy >> 2u) & 255u;
-    uint x1p = (x1 + 1u) & 255u;
-    uint y1p = (y1 + 1u) & 255u;
-    vec2 g1_00 = FetchG1(x1,  y1);
-    vec2 g1_10 = FetchG1(x1p, y1);
-    vec2 g1_01 = FetchG1(x1,  y1p);
-    vec2 g1_11 = FetchG1(x1p, y1p);
+    // 1. Gather 32-channel multi-scale INT4/INT8 latent + generalized sub-cell phase features (bit-exact with train_ntc.py)
+    uint g0Off = uTile.mipAndLayer.w;
+    uint x0 = (vx >> g0StepShift) & g0Mask;
+    uint y0 = (vy >> g0StepShift) & g0Mask;
+    uint x0p = (x0 + 1u) & g0Mask;
+    uint y0p = (y0 + 1u) & g0Mask;
+    vec4 g0_00 = FetchGrid4(g0Off, x0,  y0,  g0Shift, isInt8);
+    vec4 g0_10 = FetchGrid4(g0Off, x0p, y0,  g0Shift, isInt8);
+    vec4 g0_01 = FetchGrid4(g0Off, x0,  y0p, g0Shift, isInt8);
+    vec4 g0_11 = FetchGrid4(g0Off, x0p, y0p, g0Shift, isInt8);
 
-    float scale2 = 128.0 / float(outRes);
+    uint g1Off = uTile.gridOffsets.x;
+    uint x1 = (vx >> g1StepShift) & g1Mask;
+    uint y1 = (vy >> g1StepShift) & g1Mask;
+    uint x1p = (x1 + 1u) & g1Mask;
+    uint y1p = (y1 + 1u) & g1Mask;
+    vec2 g1_00 = FetchGrid2(g1Off, x1,  y1,  g1Shift, isInt8);
+    vec2 g1_10 = FetchGrid2(g1Off, x1p, y1,  g1Shift, isInt8);
+    vec2 g1_01 = FetchGrid2(g1Off, x1,  y1p, g1Shift, isInt8);
+    vec2 g1_11 = FetchGrid2(g1Off, x1p, y1p, g1Shift, isInt8);
+
+    float scale2 = float(g2Res) / float(outRes);
     float gx2 = (float(px.x) + 0.5) * scale2 - 0.5;
     float gy2 = (float(px.y) + 0.5) * scale2 - 0.5;
     int ix = int(floor(gx2));
     int iy = int(floor(gy2));
     float fx = gx2 - float(ix);
     float fy = gy2 - float(iy);
-    uint ix0 = uint(ix & 127);
-    uint ix1 = uint((ix + 1) & 127);
-    uint iy0 = uint(iy & 127);
-    uint iy1 = uint((iy + 1) & 127);
-    vec4 g2 = mix(mix(FetchG2(ix0, iy0), FetchG2(ix1, iy0), fx),
-                  mix(FetchG2(ix0, iy1), FetchG2(ix1, iy1), fx), fy);
+    uint ix0 = uint(ix & g2MaskI);
+    uint ix1 = uint((ix + 1) & g2MaskI);
+    uint iy0 = uint(iy & g2MaskI);
+    uint iy1 = uint((iy + 1) & g2MaskI);
+    uint g2Off = uTile.gridOffsets.y;
+    vec4 g2 = mix(mix(FetchGrid4(g2Off, ix0, iy0, g2Shift, isInt8), FetchGrid4(g2Off, ix1, iy0, g2Shift, isInt8), fx),
+                  mix(FetchGrid4(g2Off, ix0, iy1, g2Shift, isInt8), FetchGrid4(g2Off, ix1, iy1, g2Shift, isInt8), fx), fy);
 
-    vec4 ph;
-    if (mipLevel == 0u) {
-        ph = vec4(float(px.x & 1u) * 2.0 - 1.0,
-                  float(px.y & 1u) * 2.0 - 1.0,
-                  float(px.x & 3u) * (2.0 / 3.0) - 1.0,
-                  float(px.y & 3u) * (2.0 / 3.0) - 1.0);
-    } else if (mipLevel == 1u) {
-        ph = vec4(0.0, 0.0,
-                  float(px.x & 1u) * (4.0 / 3.0) - (2.0 / 3.0),
-                  float(px.y & 1u) * (4.0 / 3.0) - (2.0 / 3.0));
-    } else {
-        ph = vec4(0.0);
-    }
+    vec4 ph = vec4(CellPhase(vx, g0StepShift, mipLevel),
+                   CellPhase(vy, g0StepShift, mipLevel),
+                   CellPhase(vx, g1StepShift, mipLevel),
+                   CellPhase(vy, g1StepShift, mipLevel));
 
     vec4 inp[8];
     inp[0] = g0_00;

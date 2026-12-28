@@ -35,12 +35,16 @@ public:
         PbrCompressionMetrics astc6x6;
         PbrCompressionMetrics astc8x8;
         PbrCompressionMetrics astc10x10;
-        PbrCompressionMetrics ntc;           // Alias of ntc64[0] (Mip0)
-        PbrCompressionMetrics ntc64[3];      // Exact offline Mip0 / Mip1 / Mip2 metrics for 64-wide decoder
-        PbrCompressionMetrics ntcFast32[3];  // Exact offline Mip0 / Mip1 / Mip2 metrics for Fast32 decoder
+        PbrCompressionMetrics ntc;              // Alias of ntcTier64[Medium][0]
+        PbrCompressionMetrics ntc64[3];         // Medium tier Mip0 / Mip1 / Mip2 (legacy alias)
+        PbrCompressionMetrics ntcFast32[3];     // Medium tier Fast32 Mip0 / Mip1 / Mip2 (legacy alias)
+        PbrCompressionMetrics ntcTier64[3][3];  // [0=Medium, 1=High, 2=Low][mip 0..2]
+        PbrCompressionMetrics ntcTierFast32[3][3];
         bool hasAstc10x10 = false;
         bool hasNtc64Mip[3]{false, false, false};
         bool hasNtcFast32Mip[3]{false, false, false};
+        bool hasNtcTier64[3][3]{};
+        bool hasNtcTierFast32[3][3]{};
         float ntcMip1AlbedoPsnrDb = 0.0f;
         float ntcMip1NormalAngErrDeg = 0.0f;
     };
@@ -95,7 +99,8 @@ public:
                                   bool forceNtcRedecode = false,
                                   bool ntcInlineFast32 = false,
                                   bool budgetMode = false,
-                                  bool keepRawReference = true);
+                                  bool keepRawReference = true,
+                                  NtcBitrateTier ntcTier = NtcBitrateTier::Medium);
 
     // Lazy-load or release the 192 MiB Raw A/B reference array (returns true if descriptor rebind needed)
     bool EnsureReferencePbrLoaded(VulkanContext& ctx);
@@ -112,7 +117,8 @@ public:
                          bool allowFp16Compute,
                          bool ntcInlineFast32 = false,
                          bool budgetMode = false,
-                         bool keepRawReference = true);
+                         bool keepRawReference = true,
+                         NtcBitrateTier ntcTier = NtcBitrateTier::Medium);
 
     void Update(float dt, bool animate);
     void SetDeterministicTime(float timeSec);
@@ -171,6 +177,7 @@ private:
     NtcDecoder mNtcDecoder;             // Single owner of unified .mntc NPU/GPU tile cache
     int mLastNtcBackendPref = -1;
     int mLastNtcTargetMip = -1;
+    NtcBitrateTier mLastNtcBitrateTier = NtcBitrateTier::Medium;
     bool mLastNtcAllowFp16 = true;
     bool mLastNtcInlineFast32 = false;
     bool mTexBudgetMode = false;

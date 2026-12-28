@@ -24,7 +24,7 @@ struct ObjectData {
 };
 
 struct NtcMaterialMetaGpu {
-    uvec4 gridOffsets; // x=g0Off, y=g1Off, z=g2Off, w=reserved
+    uvec4 gridOffsets; // x=g0Off, y=g1Off, z=g2Off, w=gridConfig
     vec4 outScale0;
     vec4 outScale1;
     vec4 outBias0;

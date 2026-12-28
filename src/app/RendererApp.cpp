@@ -41,6 +41,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mLastTexCompressionMode = mSettings.texCompressionMode;
     mLastNtcBackendPref = mSettings.ntcBackendPref;
     mLastNtcTargetMip = mSettings.ntcTargetMip;
+    mLastNtcBitrateTier = mSettings.ntcBitrateTier;
     mLastNtcInlineFast32 = mSettings.ntcInlineFast32;
     mLastTexBudgetMode = mSettings.texBudgetMode;
     mLastUseFp16Hint = mSettings.useFp16Hint;
@@ -116,7 +117,8 @@ bool RendererApp::Initialize(const AppConfig& config) {
                                         &mNeuralRuntime, &mNeuralScheduler,
                                         mSettings.ntcBackendPref, mSettings.ntcTargetMip,
                                         mSettings.useFp16Hint, false, mSettings.ntcInlineFast32,
-                                        mSettings.texBudgetMode, initNeedsTexRef);
+                                        mSettings.texBudgetMode, initNeedsTexRef,
+                                        mSettings.ntcBitrateTier);
         mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
         mLastTexCompressionMode = mSettings.texCompressionMode;
     }
@@ -475,11 +477,13 @@ void RendererApp::RenderFrame() {
                                             &mNeuralRuntime, &mNeuralScheduler,
                                             mSettings.ntcBackendPref, mSettings.ntcTargetMip,
                                             mSettings.useFp16Hint, false, mSettings.ntcInlineFast32,
-                                            mSettings.texBudgetMode, needRef);
+                                            mSettings.texBudgetMode, needRef,
+                                            mSettings.ntcBitrateTier);
             mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
             mLastTexCompressionMode = mSettings.texCompressionMode;
             mLastNtcBackendPref = mSettings.ntcBackendPref;
             mLastNtcTargetMip = mSettings.ntcTargetMip;
+            mLastNtcBitrateTier = mSettings.ntcBitrateTier;
             mLastNtcInlineFast32 = mSettings.ntcInlineFast32;
             mLastTexBudgetMode = mSettings.texBudgetMode;
             mLastUseFp16Hint = mSettings.useFp16Hint;
@@ -499,6 +503,7 @@ void RendererApp::RenderFrame() {
     const bool isNtcInlineMode = (mSettings.texCompressionMode == TextureCompressionMode::NtcInline);
     const bool ntcConfigChanged =
         (mSettings.texBudgetMode != mLastTexBudgetMode) ||
+        ((isNtcCacheMode || isNtcInlineMode) && (mSettings.ntcBitrateTier != mLastNtcBitrateTier)) ||
         (isNtcCacheMode &&
          (mSettings.ntcBackendPref != mLastNtcBackendPref ||
           mSettings.ntcTargetMip != mLastNtcTargetMip ||
@@ -514,6 +519,7 @@ void RendererApp::RenderFrame() {
         mLastTexCompressionMode = mSettings.texCompressionMode;
         mLastNtcBackendPref = mSettings.ntcBackendPref;
         mLastNtcTargetMip = mSettings.ntcTargetMip;
+        mLastNtcBitrateTier = mSettings.ntcBitrateTier;
         mLastNtcInlineFast32 = mSettings.ntcInlineFast32;
         mLastTexBudgetMode = mSettings.texBudgetMode;
         mLastUseFp16Hint = mSettings.useFp16Hint;
@@ -526,7 +532,7 @@ void RendererApp::RenderFrame() {
                 &mNeuralRuntime, &mNeuralScheduler,
                 mSettings.ntcBackendPref, mSettings.ntcTargetMip,
                 mSettings.useFp16Hint, forceRedecode, mSettings.ntcInlineFast32,
-                mSettings.texBudgetMode, needRef);
+                mSettings.texBudgetMode, needRef, mSettings.ntcBitrateTier);
             // Unconditionally sync UI + Scene + GBufferPbrPass descriptors even on fallback so
             // destroyed NTC cache VkImageViews can NEVER remain bound in GBufferPbrPass!
             mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
@@ -546,19 +552,29 @@ void RendererApp::RenderFrame() {
                                   static_cast<double>(mem.totalResidentTexLabVramBytes) / (1024.0 * 1024.0));
                 } else if (mSettings.texCompressionMode == TextureCompressionMode::NtcTranscode) {
                     if (ntc.hasStageBreakdown && ntc.stageTimingFromGpuTimestamps) {
-                        std::snprintf(buf, sizeof(buf), "NTC-Transcode %ux %upx: %.1f ms (dec %.1f + mip %.1f + HW %.1f) | HW %.1f MiB (Total %.1f MiB)",
+                        std::snprintf(buf, sizeof(buf), "NTC-Transcode [%s] %ux %upx: %.1f ms (dec %.1f + mip %.1f + HW %.1f) | HW %.1f MiB (Total %.1f MiB)",
+                                      NtcBitrateTierId(ntc.bitrateTier),
                                       ntc.materialCount, ntc.decodedRes, ntc.totalDecodeMs,
                                       ntc.decodeOnlyMs, ntc.mipGenOnlyMs, ntc.transcodeOnlyMs,
                                       static_cast<double>(mem.decodedCacheVramBytes) / (1024.0 * 1024.0),
                                       static_cast<double>(mem.totalResidentTexLabVramBytes) / (1024.0 * 1024.0));
+                    } else if (ntc.hasStageBreakdown && ntc.npuGpuOverlapped) {
+                        std::snprintf(buf, sizeof(buf), "NTC-Transcode [%s] %ux %upx: %.1f ms overlapped (NPU %.1f + tail %.1f) | HW %.1f MiB (Total %.1f MiB)",
+                                      NtcBitrateTierId(ntc.bitrateTier),
+                                      ntc.materialCount, ntc.decodedRes, ntc.totalDecodeMs,
+                                      ntc.npuInferMs, ntc.transcodeOnlyMs,
+                                      static_cast<double>(mem.decodedCacheVramBytes) / (1024.0 * 1024.0),
+                                      static_cast<double>(mem.totalResidentTexLabVramBytes) / (1024.0 * 1024.0));
                     } else if (ntc.hasStageBreakdown) {
-                        std::snprintf(buf, sizeof(buf), "NTC-Transcode %ux %upx: %.1f ms (dec %.1f + HW %.1f) | HW %.1f MiB (Total %.1f MiB)",
+                        std::snprintf(buf, sizeof(buf), "NTC-Transcode [%s] %ux %upx: %.1f ms (dec %.1f + HW %.1f) | HW %.1f MiB (Total %.1f MiB)",
+                                      NtcBitrateTierId(ntc.bitrateTier),
                                       ntc.materialCount, ntc.decodedRes, ntc.totalDecodeMs,
                                       ntc.decodeOnlyMs, ntc.transcodeOnlyMs,
                                       static_cast<double>(mem.decodedCacheVramBytes) / (1024.0 * 1024.0),
                                       static_cast<double>(mem.totalResidentTexLabVramBytes) / (1024.0 * 1024.0));
                     } else {
-                        std::snprintf(buf, sizeof(buf), "NTC-Transcode %ux %upx: %.1f ms fused | HW %.1f MiB (Total %.1f MiB)",
+                        std::snprintf(buf, sizeof(buf), "NTC-Transcode [%s] %ux %upx: %.1f ms fused | HW %.1f MiB (Total %.1f MiB)",
+                                      NtcBitrateTierId(ntc.bitrateTier),
                                       ntc.materialCount, ntc.decodedRes, ntc.totalDecodeMs,
                                       static_cast<double>(mem.decodedCacheVramBytes) / (1024.0 * 1024.0),
                                       static_cast<double>(mem.totalResidentTexLabVramBytes) / (1024.0 * 1024.0));
@@ -616,7 +632,8 @@ void RendererApp::RenderFrame() {
             mScene.ReloadNtcAssets(mCtx, &mNeuralRuntime, &mNeuralScheduler,
                                    mSettings.ntcBackendPref, mSettings.ntcTargetMip,
                                    mSettings.useFp16Hint, mSettings.ntcInlineFast32,
-                                   mSettings.texBudgetMode, needTexRawCompareRef());
+                                   mSettings.texBudgetMode, needTexRawCompareRef(),
+                                   mSettings.ntcBitrateTier);
             mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
             mLastTexCompressionMode = mSettings.texCompressionMode;
             mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
@@ -743,23 +760,36 @@ void RendererApp::RenderFrame() {
             tel.texLab.ntcStats = ntcStats;
             tel.texLab.materials.reserve(metas.size());
 
-            // Exact per-path quality label & measurement status (never reuse 64-wide Mip0 metrics for Fast32/Mip2/Transcode!)
+            // Exact per-path & per-tier quality label & measurement status
+            const NtcBitrateTier activeTier = ntcStats.valid ? ntcStats.bitrateTier : mSettings.ntcBitrateTier;
+            auto tierIdxForMat = [&](size_t matIdx) -> int {
+                if (activeTier == NtcBitrateTier::High) return 1;
+                if (activeTier == NtcBitrateTier::Low) return 2;
+                if (activeTier == NtcBitrateTier::Mixed) {
+                    if (matIdx <= 2u || matIdx == 9u) return 1;
+                    if (matIdx == 6u || matIdx == 7u || matIdx == 8u || matIdx == 10u) return 2;
+                    return 0;
+                }
+                return 0;
+            };
             tel.texLab.metricsMeasured = true;
             if (mode == TextureCompressionMode::Astc4x4) tel.texLab.metricsLabel = "ASTC 4x4 Mip0";
             else if (mode == TextureCompressionMode::Astc6x6) tel.texLab.metricsLabel = "ASTC 6x6 Mip0";
             else if (mode == TextureCompressionMode::Astc8x8) tel.texLab.metricsLabel = "ASTC 8x8 Mip0";
             else if (mode == TextureCompressionMode::NtcStreaming) {
-                char lbuf[48];
-                std::snprintf(lbuf, sizeof(lbuf), "NTC-64 Mip%d", ntcMip);
+                char lbuf[64];
+                std::snprintf(lbuf, sizeof(lbuf), "NTC-64 [%s] Mip%d", NtcBitrateTierId(activeTier), ntcMip);
                 tel.texLab.metricsLabel = lbuf;
             } else if (mode == TextureCompressionMode::NtcInline) {
-                tel.texLab.metricsLabel = ntcStats.usingFast32
-                                              ? "Fast32 Mip0 (nearest-texel)"
-                                              : "NTC-64 Mip0 (nearest-texel)";
+                char lbuf[80];
+                std::snprintf(lbuf, sizeof(lbuf), "%s [%s] Mip0 (nearest-texel)",
+                              ntcStats.usingFast32 ? "Fast32" : "NTC-64", NtcBitrateTierId(activeTier));
+                tel.texLab.metricsLabel = lbuf;
             } else if (mode == TextureCompressionMode::NtcTranscode) {
-                char lbuf[64];
-                std::snprintf(lbuf, sizeof(lbuf), "Transcode %s Mip%d",
-                              mCtx.GetCaps().supportsEtc2 ? "ETC2/EAC" : "BC1/BC5", ntcMip);
+                char lbuf[80];
+                std::snprintf(lbuf, sizeof(lbuf), "Transcode %s [%s] Mip%d",
+                              mCtx.GetCaps().supportsEtc2 ? "ETC2/EAC" : "BC1/BC5",
+                              NtcBitrateTierId(activeTier), ntcMip);
                 tel.texLab.metricsLabel = lbuf;
                 tel.texLab.metricsMeasured = false;
             }
@@ -768,7 +798,9 @@ void RendererApp::RenderFrame() {
             double sumA10Alb = 0.0, sumA10Nor = 0.0, sumA10Orm = 0.0;
             uint32_t a10Count = 0;
             bool allPathMeasured = true;
-            for (const auto& m : metas) {
+            for (size_t matIdx = 0; matIdx < metas.size(); ++matIdx) {
+                const auto& m = metas[matIdx];
+                const int ti = tierIdxForMat(matIdx);
                 if (m.hasAstc10x10) {
                     sumA10Alb += m.astc10x10.albedoPsnrDb;
                     sumA10Nor += m.astc10x10.normalAngErrDeg;
@@ -798,32 +830,32 @@ void RendererApp::RenderFrame() {
                     st.sizeKb = static_cast<float>(m.astc8x8.compressedBytes) / 1024.0f;
                 } else if (mode == TextureCompressionMode::NtcStreaming ||
                            mode == TextureCompressionMode::NtcTranscode) {
-                    if (m.hasNtc64Mip[ntcMip]) {
-                        st.albedoPsnrDb = m.ntc64[ntcMip].albedoPsnrDb;
-                        st.normalAngErrDeg = m.ntc64[ntcMip].normalAngErrDeg;
-                        st.ormPsnrDb = m.ntc64[ntcMip].ormPsnrDb;
-                        st.bppWithMips = m.ntc64[ntcMip].bppWithMips;
-                        st.sizeKb = static_cast<float>(m.ntc64[ntcMip].compressedBytes) / 1024.0f;
+                    if (m.hasNtcTier64[ti][ntcMip]) {
+                        st.albedoPsnrDb = m.ntcTier64[ti][ntcMip].albedoPsnrDb;
+                        st.normalAngErrDeg = m.ntcTier64[ti][ntcMip].normalAngErrDeg;
+                        st.ormPsnrDb = m.ntcTier64[ti][ntcMip].ormPsnrDb;
+                        st.bppWithMips = m.ntcTier64[ti][ntcMip].bppWithMips;
+                        st.sizeKb = static_cast<float>(m.ntcTier64[ti][ntcMip].compressedBytes) / 1024.0f;
                     } else {
                         allPathMeasured = false;
                     }
                 } else if (mode == TextureCompressionMode::NtcInline) {
                     if (ntcStats.usingFast32) {
-                        if (m.hasNtcFast32Mip[0]) {
-                            st.albedoPsnrDb = m.ntcFast32[0].albedoPsnrDb;
-                            st.normalAngErrDeg = m.ntcFast32[0].normalAngErrDeg;
-                            st.ormPsnrDb = m.ntcFast32[0].ormPsnrDb;
-                            st.bppWithMips = m.ntcFast32[0].bppWithMips;
-                            st.sizeKb = static_cast<float>(m.ntcFast32[0].compressedBytes) / 1024.0f;
+                        if (m.hasNtcTierFast32[ti][0]) {
+                            st.albedoPsnrDb = m.ntcTierFast32[ti][0].albedoPsnrDb;
+                            st.normalAngErrDeg = m.ntcTierFast32[ti][0].normalAngErrDeg;
+                            st.ormPsnrDb = m.ntcTierFast32[ti][0].ormPsnrDb;
+                            st.bppWithMips = m.ntcTierFast32[ti][0].bppWithMips;
+                            st.sizeKb = static_cast<float>(m.ntcTierFast32[ti][0].compressedBytes) / 1024.0f;
                         } else {
                             allPathMeasured = false;
                         }
-                    } else if (m.hasNtc64Mip[0]) {
-                        st.albedoPsnrDb = m.ntc64[0].albedoPsnrDb;
-                        st.normalAngErrDeg = m.ntc64[0].normalAngErrDeg;
-                        st.ormPsnrDb = m.ntc64[0].ormPsnrDb;
-                        st.bppWithMips = m.ntc64[0].bppWithMips;
-                        st.sizeKb = static_cast<float>(m.ntc64[0].compressedBytes) / 1024.0f;
+                    } else if (m.hasNtcTier64[ti][0]) {
+                        st.albedoPsnrDb = m.ntcTier64[ti][0].albedoPsnrDb;
+                        st.normalAngErrDeg = m.ntcTier64[ti][0].normalAngErrDeg;
+                        st.ormPsnrDb = m.ntcTier64[ti][0].ormPsnrDb;
+                        st.bppWithMips = m.ntcTier64[ti][0].bppWithMips;
+                        st.sizeKb = static_cast<float>(m.ntcTier64[ti][0].compressedBytes) / 1024.0f;
                     } else {
                         allPathMeasured = false;
                     }
@@ -1094,8 +1126,9 @@ void RendererApp::RenderFrame() {
             const auto& ntc = mScene.GetNtcDecodeStats();
             char tbuf[256];
             std::snprintf(tbuf, sizeof(tbuf),
-                          " | texMode=%d budget=%d rawRef=%d activeLat=%.2fMiB cache=%.2fMiB totalTex=%.2fMiB ntcBackend=[%s]",
+                          " | texMode=%d tier=%s budget=%d rawRef=%d activeLat=%.2fMiB cache=%.2fMiB totalTex=%.2fMiB ntcBackend=[%s]",
                           static_cast<int>(mScene.GetActiveTexCompressionMode()),
+                          ntc.valid ? NtcBitrateTierId(ntc.bitrateTier) : "none",
                           mem.budgetModeActive ? 1 : 0,
                           mem.rawReferenceResident ? 1 : 0,
                           static_cast<double>(mem.activeLatentWeightsBytes) / (1024.0 * 1024.0),

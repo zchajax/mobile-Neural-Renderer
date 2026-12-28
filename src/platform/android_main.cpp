@@ -212,6 +212,12 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
                 }
             }
 
+            const std::string ntcTier = readExtra(intent, midGetStr, "ntc_tier");
+            if (ntcTier == "medium" || ntcTier == "med") s.ntcBitrateTier = mnr::NtcBitrateTier::Medium;
+            else if (ntcTier == "high" || ntcTier == "hq") s.ntcBitrateTier = mnr::NtcBitrateTier::High;
+            else if (ntcTier == "low" || ntcTier == "compact") s.ntcBitrateTier = mnr::NtcBitrateTier::Low;
+            else if (ntcTier == "mixed" || ntcTier == "moba") s.ntcBitrateTier = mnr::NtcBitrateTier::Mixed;
+
             const std::string scale = readExtra(intent, midGetStr, "scale");
             if (!scale.empty()) {
                 char* endPtr = nullptr;
@@ -252,9 +258,9 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
                     outCam.camPitch = v[5];
                 }
             }
-            if (!scene.empty() || !texMode.empty() || !ntcBe.empty() || !ntcMip.empty() || !inlineFast.empty() || !texBudget.empty()) {
-                MNR_LOG_INFO("Android Intent overrides: scene='%s' tex_mode='%s' ntc_backend='%s' ntc_mip='%s' inline_fast='%s' tex_budget='%s' scale='%s' split='%s' loupe='%s'",
-                             scene.c_str(), texMode.c_str(), ntcBe.c_str(), ntcMip.c_str(), inlineFast.c_str(),
+            if (!scene.empty() || !texMode.empty() || !ntcBe.empty() || !ntcMip.empty() || !ntcTier.empty() || !inlineFast.empty() || !texBudget.empty()) {
+                MNR_LOG_INFO("Android Intent overrides: scene='%s' tex_mode='%s' ntc_backend='%s' ntc_mip='%s' ntc_tier='%s' inline_fast='%s' tex_budget='%s' scale='%s' split='%s' loupe='%s'",
+                             scene.c_str(), texMode.c_str(), ntcBe.c_str(), ntcMip.c_str(), ntcTier.c_str(), inlineFast.c_str(),
                              texBudget.c_str(), scale.c_str(), split.c_str(), loupe.c_str());
             }
         }

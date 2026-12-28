@@ -54,6 +54,12 @@ android {
         }
     }
 
+    aaptOptions {
+        // Store pre-compressed neural latents, weights, ASTC blocks & SPIR-V uncompressed in the APK
+        // so AAssetManager can mmap them directly with zero CPU zip-deflate overhead (~50x faster AssetInit!)
+        noCompress 'mntc', 'mnrw', 'onnx', 'mnastc', 'spv'
+    }
+
     sourceSets {
         debug {
             assets.srcDirs += ["${buildDir}/generated/mnr_assets/debug"]

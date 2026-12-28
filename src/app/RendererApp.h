@@ -129,6 +129,7 @@ private:
     TextureCompressionMode mLastTexCompressionMode = TextureCompressionMode::Uncompressed;
     int mLastNtcBackendPref = 0;
     int mLastNtcTargetMip = 0;
+    NtcBitrateTier mLastNtcBitrateTier = NtcBitrateTier::Medium;
     bool mLastNtcInlineFast32 = false;
     bool mLastTexBudgetMode = false;
     bool mLastUseFp16Hint = true;

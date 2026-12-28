@@ -52,10 +52,27 @@ enum class TextureCompressionMode : int {
     Astc4x4 = 1,      // True Arm ASTC 4x4 hardware baseline (32 bpp w/ mips)
     Astc6x6 = 2,      // True Arm ASTC 6x6 hardware baseline (~14.3 bpp w/ mips)
     Astc8x8 = 3,      // True Arm ASTC 8x8 hardware baseline (~8.0 bpp w/ mips — exposes clear block artifacts)
-    NtcStreaming = 4, // Unified .mntc NPU/GPU decode -> uncompressed cache (160 MB Mip0 / 40 MB Mip1)
-    NtcTranscode = 5, // Unified .mntc NPU/GPU decode -> GPU online ETC2/EAC (mobile) or BC1/BC5 (PC) HW block cache (32 MB / 8 MB!)
+    NtcStreaming = 4, // Unified .mntc NPU/GPU decode -> uncompressed cache (160 MiB Mip0 / 40 MiB Mip1)
+    NtcTranscode = 5, // Unified .mntc NPU/GPU decode -> GPU online ETC2/EAC (mobile) or BC1/BC5 (PC) HW block cache (32 MiB / 8 MiB!)
     NtcInline = 6     // Unified .mntc zero-cache per-pixel GPU shader decode (~7.17 MiB active latents, no pre-decode pass)
 };
+
+enum class NtcBitrateTier : int {
+    Medium = 0, // 4.78 bpp INT4 (512/256/128) — Balanced default (7.17 MiB / 12 mats)
+    High   = 1, // 9.53 bpp INT8 (512/256/128) — Hero / Lobby HQ (14.29 MiB / 12 mats)
+    Low    = 2, // 2.40 bpp INT8 (256/128/64)  — Props / Map Ground (3.61 MiB / 12 mats)
+    Mixed  = 3  // MOBA Mixed-Tier: 4 Hero mats High + 4 Medium + 4 Props Low (ONE shared NPU decoder!)
+};
+
+inline const char* NtcBitrateTierId(NtcBitrateTier tier) {
+    switch (tier) {
+        case NtcBitrateTier::High:   return "high";
+        case NtcBitrateTier::Low:    return "low";
+        case NtcBitrateTier::Mixed:  return "mixed";
+        case NtcBitrateTier::Medium:
+        default:                     return "medium";
+    }
+}
 
 enum class GiMode : int {
     Off = 0,               // Direct lighting only (no ambient / no GI)
@@ -137,6 +154,7 @@ struct RenderSettings {
     float normalMapStrength = 1.0f;
     int ntcBackendPref = 0;       // 0=Auto(NPU->GPU FP16), 1=GPU Compute FP16(No-NPU), 2=NPU Single-Graph, 3=GPU Compute FP32
     int ntcTargetMip = 0;         // Unified .mntc Tier Cap: 0=1024px Flagship, 1=512px Low-End(1/4 Cost), 2=256px Ultra-Low(1/16)
+    NtcBitrateTier ntcBitrateTier = NtcBitrateTier::Medium; // Per-asset bitrate tier: Medium(4.78) / High(9.53) / Low(2.40) / Mixed MOBA
     bool ntcInlineFast32 = false; // False: 64-wide Quality (10,752 MACs/px); True: 32-wide Fast Mobile (2,304 MACs/px, 4.67x fewer MACs)
     bool requestNtcBenchmark = false; // One-shot trigger to run cold-start decode/transcode benchmark across all 12 materials
 

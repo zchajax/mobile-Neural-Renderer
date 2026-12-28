@@ -28,7 +28,9 @@ struct NtcDecodeStats {
     bool isInlineZeroCache = false;
     bool hasStageBreakdown = false;       // False when single-submit GPU batch ran without Vulkan timestamps
     bool stageTimingFromGpuTimestamps = false;
+    bool npuGpuOverlapped = false;        // True when NPU tile inference overlapped concurrently with GPU strip transcode
     bool postBakeLatentsReleased = false; // True in Production Budget Mode after HW transcode freed latents/weights/NPU
+    NtcBitrateTier bitrateTier = NtcBitrateTier::Medium;
     uint32_t materialCount = 0;
     uint32_t decodedRes = 0;
     uint32_t targetMip = 0;
@@ -42,7 +44,8 @@ struct NtcDecodeStats {
     float totalDecodeMs = 0.0f;           // Wall-clock pre-decode/transcode time (0 when Inline has no pre-decode pass)
     float decodeOnlyMs = -1.0f;           // < 0 when unavailable (fused batch without GPU timestamps)
     float mipGenOnlyMs = -1.0f;           // < 0 when unavailable
-    float transcodeOnlyMs = -1.0f;        // < 0 when unavailable
+    float transcodeOnlyMs = -1.0f;        // < 0 when unavailable (tail GPU flush when npuGpuOverlapped==true)
+    float overlappedGpuWorkMs = -1.0f;    // GPU strip transcode work executed concurrently behind NPU tiles
     float avgPerMaterialMs = 0.0f;
     float avgPerTileMs = 0.0f;
     float npuInferMs = 0.0f;
@@ -70,7 +73,9 @@ public:
     ~NtcDecoder() = default;
 
     // Load shared decoder weights (.mnrw + optional fast32 .mnrw) and all .mntc latents into GPU SSBOs.
-    bool Initialize(VulkanContext& ctx, const std::vector<std::string>& materialSlots);
+    bool Initialize(VulkanContext& ctx,
+                    const std::vector<std::string>& materialSlots,
+                    NtcBitrateTier tier = NtcBitrateTier::Medium);
 
     // Mode 1 (NTC-Streaming): Decode all materials into uncompressed physical 2D_ARRAY cache.
     bool DecodeAllMaterials(VulkanContext& ctx,
@@ -106,6 +111,7 @@ public:
     bool HasDecodedCache() const { return mCacheValid; }
     bool HasTranscodedCache() const { return mTranscodeValid; }
     bool HasFastWeights() const { return mFastWeightsBuf.IsValid(); }
+    NtcBitrateTier GetBitrateTier() const { return mBitrateTier; }
     size_t GetActiveLatentWeightsBytes() const;
     size_t GetResidentCacheVramBytes() const;
     size_t GetResidentNpuSlotBytes() const;
@@ -126,6 +132,7 @@ private:
         uint32_t g0ByteOffset = 0;
         uint32_t g1ByteOffset = 0;
         uint32_t g2ByteOffset = 0;
+        uint32_t gridConfig = 0; // g0Shift | (g1Shift<<4) | (g2Shift<<8) | (isInt8<<12)
         uint32_t fileBytes = 0;
         std::array<float, 8> outScale{};
         std::array<float, 8> outBias{};
@@ -193,10 +200,15 @@ private:
 
     bool CreateComputePipelines(VulkanContext& ctx);
     void DestroyComputePipelines(VulkanContext& ctx);
+    VkPipeline EnsureGpuDecodePipeline(VulkanContext& ctx, bool wantFp16, bool& outActualFp16);
+    bool EnsurePackUnpackPipelines(VulkanContext& ctx);
+    VkPipeline EnsureTranscodePipeline(VulkanContext& ctx, bool& outUseEtc2);
     bool AllocateCacheArrays(VulkanContext& ctx, uint32_t outRes, uint32_t layerCount);
     void DestroyCacheArrays(VulkanContext& ctx);
     void DestroyTranscodeArrays(VulkanContext& ctx);
     void UpdateDecodeOutputViews(VulkanContext& ctx, VkImageView albView, VkImageView norView, VkImageView ormView);
+    void UpdateUnpackScratchViews(VulkanContext& ctx, int scratchIdx,
+                                  VkImageView albView, VkImageView norView, VkImageView ormView);
 
     bool CreateScratchTarget(VulkanContext& ctx, uint32_t outRes, ScratchMaterialTarget& out);
     void DestroyScratchTarget(VulkanContext& ctx, ScratchMaterialTarget& s);
@@ -210,16 +222,19 @@ private:
 
     bool DecodeViaGpuCompute(VulkanContext& ctx, uint32_t outRes, uint32_t mipLevel, bool useFp16);
     bool DecodeViaNpuTiles(VulkanContext& ctx, NeuralJobScheduler* scheduler, uint32_t outRes, uint32_t mipLevel);
-    bool DecodeSingleMaterialToScratch(VulkanContext& ctx, NeuralJobScheduler* scheduler,
-                                       uint32_t matIdx, uint32_t outRes, uint32_t mipLevel,
-                                       bool useNpu, bool useFp16, ScratchMaterialTarget& scratch,
-                                       double& ioNpuMs);
     void GenerateCacheMipmaps(VulkanContext& ctx, VkCommandBuffer cmd);
 
     bool mInitialized = false;
     bool mLatentsResident = false;
     bool mHasRg8Storage = false;
+    NtcBitrateTier mBitrateTier = NtcBitrateTier::Medium;
     float mAssetInitMs = 0.0f;
+    float mGpuDecFp16CompileMs = 0.0f;
+    float mGpuDecFp32CompileMs = 0.0f;
+    float mPackUnpackCompileMs = 0.0f;
+    float mTranscodeEtc2CompileMs = 0.0f;
+    float mTranscodeBcCompileMs = 0.0f;
+    float mNpuRuntimeInitMs = 0.0f;
     bool mCacheValid = false;
     uint32_t mCacheRes = 0;
     uint32_t mCacheLayers = 0;
@@ -265,6 +280,9 @@ private:
     VkPipelineLayout mDecodePipeLayout = VK_NULL_HANDLE;
     VkPipeline mDecodeFp32Pipe = VK_NULL_HANDLE;
     VkPipeline mDecodeFp16Pipe = VK_NULL_HANDLE;
+    bool mCanDecodeFp16 = false;
+    bool mCanTranscodeEtc2 = false;
+    bool mCanTranscodeBc = false;
     VkDescriptorSet mDecodeDescSet = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout mPackDescLayout = VK_NULL_HANDLE;
@@ -275,13 +293,13 @@ private:
     VkDescriptorSetLayout mUnpackDescLayout = VK_NULL_HANDLE;
     VkPipelineLayout mUnpackPipeLayout = VK_NULL_HANDLE;
     VkPipeline mUnpackPipe = VK_NULL_HANDLE;
-    VkDescriptorSet mUnpackDescSets[2]{};
+    VkDescriptorSet mUnpackDescSets[2][2]{}; // [scratchIdx][npuSlot]
 
     VkDescriptorSetLayout mTranscodeDescLayout = VK_NULL_HANDLE;
     VkPipelineLayout mTranscodePipeLayout = VK_NULL_HANDLE;
     VkPipeline mTranscodeEtc2Pipe = VK_NULL_HANDLE;
     VkPipeline mTranscodeBcPipe = VK_NULL_HANDLE;
-    VkDescriptorSet mTranscodeDescSet = VK_NULL_HANDLE;
+    VkDescriptorSet mTranscodeDescSets[2]{}; // [scratchIdx]
 
     // Single-Graph NPU runtime (compiled ONCE for 256x256 tile across all materials!)
     std::unique_ptr<INeuralRuntime> mNpuRuntime;

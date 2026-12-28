@@ -505,6 +505,8 @@ void NeuralFeaturePass::ApplyRuntimePackage(VulkanContext& ctx,
         mCurrentLightingVersion = GetCurrentLightingVersion(*fc);
         mStats.lightingVersion = mCurrentLightingVersion;
         mStats.execMode = GetRequestedExecMode(*fc);
+    } else {
+        mStats.lightingVersion = mCurrentLightingVersion;
     }
     LogExecutionTrace("runtime_init");
 }

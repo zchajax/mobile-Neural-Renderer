@@ -571,6 +571,22 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                 settings.texCompressionMode = static_cast<TextureCompressionMode>(tmIdx);
                             }
                             ImGui::Checkbox("Production Budget Mode (Zero-Residual VRAM)", &settings.texBudgetMode);
+                            const bool isNtcAny =
+                                (settings.texCompressionMode == TextureCompressionMode::NtcStreaming ||
+                                 settings.texCompressionMode == TextureCompressionMode::NtcTranscode ||
+                                 settings.texCompressionMode == TextureCompressionMode::NtcInline);
+                            if (isNtcAny) {
+                                const char* bitrateTiers[] = {
+                                    "Medium (4.78 bpp INT4 | Balanced 7.2 MiB)",
+                                    "High   (9.53 bpp INT8 | Hero HQ 14.3 MiB)",
+                                    "Low    (2.40 bpp INT8 | Props 3.6 MiB)",
+                                    "Mixed  (MOBA: 4 HQ + 4 Med + 4 Low, 1 NPU)"
+                                };
+                                int btIdx = std::clamp(static_cast<int>(settings.ntcBitrateTier), 0, 3);
+                                if (ImGui::Combo("Bitrate Tier", &btIdx, bitrateTiers, 4)) {
+                                    settings.ntcBitrateTier = static_cast<NtcBitrateTier>(btIdx);
+                                }
+                            }
                             const bool isNtcCacheMode =
                                 (settings.texCompressionMode == TextureCompressionMode::NtcStreaming ||
                                  settings.texCompressionMode == TextureCompressionMode::NtcTranscode);
@@ -668,8 +684,11 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                     if (ntc.hasStageBreakdown && ntc.stageTimingFromGpuTimestamps) {
                                         ImGui::Text("Pre-Bake: %.1f ms wall (GPU-TS Dec %.1f + Mip %.1f + HW %.1f ms)",
                                                     ntc.totalDecodeMs, ntc.decodeOnlyMs, ntc.mipGenOnlyMs, ntc.transcodeOnlyMs);
+                                    } else if (ntc.hasStageBreakdown && ntc.npuGpuOverlapped) {
+                                        ImGui::Text("Pre-Bake: %.1f ms wall (NPU+GPU Overlapped | NPU %.1f + Tail %.1f ms)",
+                                                    ntc.totalDecodeMs, ntc.npuInferMs, ntc.transcodeOnlyMs);
                                     } else if (ntc.hasStageBreakdown) {
-                                        ImGui::Text("Pre-Bake: %.1f ms wall (Dec+Mip %.1f + HW %.1f ms)",
+                                        ImGui::Text("Pre-Bake: %.1f ms wall (NPU %.1f + Tail %.1f ms)",
                                                     ntc.totalDecodeMs, ntc.decodeOnlyMs, ntc.transcodeOnlyMs);
                                     } else {
                                         ImGui::Text("Pre-Bake: %.1f ms wall (stage breakdown N/A: fused batch)",

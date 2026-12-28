@@ -508,6 +508,26 @@ void Scene::LoadPbrLabManifest() {
             meta.ntc64[0] = meta.ntc;
             meta.hasNtc64Mip[0] = true;
         }
+        const char* tierNames[3] = {"medium", "high", "low"};
+        for (int ti = 0; ti < 3; ++ti) {
+            for (int lvl = 0; lvl < 3; ++lvl) {
+                char k64[48], k32[48];
+                std::snprintf(k64, sizeof(k64), "ntc_%s_mip%d", tierNames[ti], lvl);
+                std::snprintf(k32, sizeof(k32), "ntc_%s_fast32_mip%d", tierNames[ti], lvl);
+                meta.hasNtcTier64[ti][lvl] = parseMetricsBlock(k64, meta.ntcTier64[ti][lvl]);
+                meta.hasNtcTierFast32[ti][lvl] = parseMetricsBlock(k32, meta.ntcTierFast32[ti][lvl]);
+            }
+        }
+        for (int lvl = 0; lvl < 3; ++lvl) {
+            if (!meta.hasNtcTier64[0][lvl] && meta.hasNtc64Mip[lvl]) {
+                meta.ntcTier64[0][lvl] = meta.ntc64[lvl];
+                meta.hasNtcTier64[0][lvl] = true;
+            }
+            if (!meta.hasNtcTierFast32[0][lvl] && meta.hasNtcFast32Mip[lvl]) {
+                meta.ntcTierFast32[0][lvl] = meta.ntcFast32[lvl];
+                meta.hasNtcTierFast32[0][lvl] = true;
+            }
+        }
         {
             size_t kp = block.find("\"ntc\"");
             if (kp != std::string::npos) {
@@ -752,8 +772,10 @@ void Scene::LogTexLabExecutionTrace() const {
     const std::string fbReasonClean = isAnyNtc ? sanitize(ntc.fallbackReason) : std::string();
     const uint32_t res = isAnyNtc ? ntc.decodedRes : GetActivePbrArraySet().resolution;
     const uint32_t mip = isAnyNtc ? ntc.targetMip : 0u;
-    MNR_LOG_INFO("MNR_EXEC_TRACE feature=ntc mode=%s requested_backend=%s actual_backend=\"%s\" is_hw_npu=%d is_ext_rt=%d fp16=%d fast32=%d zero_copy=%d mip=%u res=%u fell_back=%d loaded_mats=%u/%u budget_mode=%d raw_ref_resident=%d post_bake_released=%d has_stage_breakdown=%d has_stage_ts=%d disk_mib=%.2f active_latents_mib=%.2f cache_vram_mib=%.2f npu_slots_mib=%.2f ref_raw_mib=%.2f total_texlab_mib=%.2f peak_tmp_mib=%.2f wall_ms=%.2f dec_ms=%.2f mip_ms=%.2f enc_ms=%.2f fallback_reason=\"%s\"",
+    const char* tierId = isAnyNtc ? NtcBitrateTierId(ntc.bitrateTier) : "none";
+    MNR_LOG_INFO("MNR_EXEC_TRACE feature=ntc mode=%s tier=%s requested_backend=%s actual_backend=\"%s\" is_hw_npu=%d is_ext_rt=%d fp16=%d fast32=%d zero_copy=%d overlapped=%d mip=%u res=%u fell_back=%d loaded_mats=%u/%u budget_mode=%d raw_ref_resident=%d post_bake_released=%d has_stage_breakdown=%d has_stage_ts=%d disk_mib=%.2f active_latents_mib=%.2f cache_vram_mib=%.2f npu_slots_mib=%.2f ref_raw_mib=%.2f total_texlab_mib=%.2f peak_tmp_mib=%.2f asset_init_ms=%.2f wall_ms=%.2f dec_ms=%.2f mip_ms=%.2f enc_ms=%.2f gpu_overlap_ms=%.2f fallback_reason=\"%s\"",
                  modeId,
+                 tierId,
                  reqBeStr,
                  actualBe.c_str(),
                  (isAnyNtc && ntc.usingHardwareNpu) ? 1 : 0,
@@ -761,6 +783,7 @@ void Scene::LogTexLabExecutionTrace() const {
                  (isAnyNtc && ntc.usingFp16Compute) ? 1 : 0,
                  (isAnyNtc && ntc.usingFast32) ? 1 : 0,
                  (isAnyNtc && ntc.usingZeroCopy) ? 1 : 0,
+                 (isAnyNtc && ntc.npuGpuOverlapped) ? 1 : 0,
                  mip, res,
                  (isAnyNtc && ntc.fellBackFromRequest) ? 1 : 0,
                  mem.loadedMaterialCount, mem.expectedMaterialCount,
@@ -776,10 +799,12 @@ void Scene::LogTexLabExecutionTrace() const {
                  static_cast<double>(mem.referenceRawVramBytes) / (1024.0 * 1024.0),
                  static_cast<double>(mem.totalResidentTexLabVramBytes) / (1024.0 * 1024.0),
                  static_cast<double>(mem.transientPeakVramBytes) / (1024.0 * 1024.0),
+                 isAnyNtc ? ntc.assetInitMs : 0.0f,
                  isAnyNtc ? ntc.totalDecodeMs : GetActivePbrArraySet().loadTimeMs,
                  isAnyNtc ? ntc.decodeOnlyMs : -1.0f,
                  isAnyNtc ? ntc.mipGenOnlyMs : -1.0f,
                  isAnyNtc ? ntc.transcodeOnlyMs : -1.0f,
+                 isAnyNtc ? ntc.overlappedGpuWorkMs : -1.0f,
                  fbReasonClean.c_str());
 }
 
@@ -793,7 +818,8 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                                      bool forceNtcRedecode,
                                      bool ntcInlineFast32,
                                      bool budgetMode,
-                                     bool keepRawReference) {
+                                     bool keepRawReference,
+                                     NtcBitrateTier ntcTier) {
     if (mPreset != ScenePreset::TextureCompressionLab || mPbrLabMaterials.empty()) {
         mActiveTexMode = mode;
         return false;
@@ -824,14 +850,18 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
     if (isAnyNtc) {
         freeUnusedAstcSets(-1);
         auto ensureDecoderLatents = [&]() -> bool {
-            if (mNtcDecoder.IsInitialized() && mNtcDecoder.HasLatentsResident()) return true;
+            if (mNtcDecoder.IsInitialized() && mNtcDecoder.HasLatentsResident() &&
+                mNtcDecoder.GetBitrateTier() == ntcTier) {
+                return true;
+            }
             // Clear non-owning view BEFORE Initialize() destroys prior transcoded/decoded caches
             mNtcViewSet = PbrTextureArraySet{};
             std::vector<std::string> slots;
             slots.reserve(mPbrLabMaterials.size());
             for (const auto& m : mPbrLabMaterials) slots.push_back(m.slot);
-            if (!mNtcDecoder.Initialize(ctx, slots)) {
-                MNR_LOG_WARN("NtcDecoder unavailable (missing assets/ntc_lab/ntc/*.mntc); staying on Uncompressed.");
+            if (!mNtcDecoder.Initialize(ctx, slots, ntcTier)) {
+                MNR_LOG_WARN("NtcDecoder unavailable for tier=%s (missing .mntc assets); staying on Uncompressed.",
+                             NtcBitrateTierId(ntcTier));
                 if (EnsurePbrModeLoaded(ctx, TextureCompressionMode::Uncompressed)) {
                     mActiveTexMode = TextureCompressionMode::Uncompressed;
                 }
@@ -844,6 +874,7 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
         if (mode == TextureCompressionMode::NtcStreaming) {
             const bool needDecode = forceNtcRedecode || !mNtcDecoder.HasDecodedCache() ||
                                     (mLastNtcDecodedMode != mode) ||
+                                    (mLastNtcBitrateTier != ntcTier) ||
                                     (mLastNtcBackendPref != ntcBackendPref) ||
                                     (mLastNtcTargetMip != clampedMip) ||
                                     (mLastNtcAllowFp16 != allowFp16Compute);
@@ -859,6 +890,7 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                 }
                 mLastNtcBackendPref = ntcBackendPref;
                 mLastNtcTargetMip = clampedMip;
+                mLastNtcBitrateTier = ntcTier;
                 mLastNtcAllowFp16 = allowFp16Compute;
                 mLastNtcDecodedMode = mode;
             }
@@ -883,6 +915,7 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
         if (mode == TextureCompressionMode::NtcTranscode) {
             const bool needTranscode = forceNtcRedecode || !mNtcDecoder.HasTranscodedCache() ||
                                        (mLastNtcDecodedMode != mode) ||
+                                       (mLastNtcBitrateTier != ntcTier) ||
                                        (mLastNtcBackendPref != ntcBackendPref) ||
                                        (mLastNtcTargetMip != clampedMip) ||
                                        (mLastNtcAllowFp16 != allowFp16Compute);
@@ -898,6 +931,7 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                 }
                 mLastNtcBackendPref = ntcBackendPref;
                 mLastNtcTargetMip = clampedMip;
+                mLastNtcBitrateTier = ntcTier;
                 mLastNtcAllowFp16 = allowFp16Compute;
                 mLastNtcDecodedMode = mode;
             }
@@ -924,6 +958,7 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
 
         // Mode 3: Zero-Cache NTC-Inline (~7.17 MiB active latents+weights, no decoded texture cache, no pre-decode pass)
         const bool needInline = forceNtcRedecode || (mLastNtcDecodedMode != mode) ||
+                                (mLastNtcBitrateTier != ntcTier) ||
                                 (mLastNtcInlineFast32 != ntcInlineFast32) ||
                                 (mLastNtcAllowFp16 != allowFp16Compute) ||
                                 !mNtcDecoder.HasLatentsResident() ||
@@ -938,6 +973,7 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
                 return false;
             }
             mLastNtcInlineFast32 = ntcInlineFast32;
+            mLastNtcBitrateTier = ntcTier;
             mLastNtcAllowFp16 = allowFp16Compute;
             mLastNtcDecodedMode = mode;
         }
@@ -987,7 +1023,8 @@ bool Scene::ReloadNtcAssets(VulkanContext& ctx,
                             bool allowFp16Compute,
                             bool ntcInlineFast32,
                             bool budgetMode,
-                            bool keepRawReference) {
+                            bool keepRawReference,
+                            NtcBitrateTier ntcTier) {
     if (mPreset != ScenePreset::TextureCompressionLab || mPbrLabMaterials.empty()) {
         return false;
     }
@@ -999,16 +1036,17 @@ bool Scene::ReloadNtcAssets(VulkanContext& ctx,
     mNtcDecoder.Destroy(ctx);
     mLastNtcBackendPref = -1;
     mLastNtcTargetMip = -1;
+    mLastNtcBitrateTier = NtcBitrateTier::Medium;
     mLastNtcAllowFp16 = true;
     mLastNtcInlineFast32 = false;
-    mTexBudgetMode = false;
+    mTexBudgetMode = budgetMode;
     mLastNtcDecodedMode = TextureCompressionMode::Uncompressed;
     LoadPbrLabManifest();
     if (!wasNtc) return true;
     return SwitchPbrCompressionMode(ctx, prevMode,
                                     runtimeMgr, scheduler, ntcBackendPref, ntcTargetMip,
                                     allowFp16Compute, true, ntcInlineFast32,
-                                    budgetMode, keepRawReference);
+                                    budgetMode, keepRawReference, ntcTier);
 }
 
 uint32_t Scene::UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices) {
@@ -2085,6 +2123,7 @@ void Scene::Destroy(VulkanContext& ctx) {
     mNtcDecoder.Destroy(ctx);
     mLastNtcBackendPref = -1;
     mLastNtcTargetMip = -1;
+    mLastNtcBitrateTier = NtcBitrateTier::Medium;
     mLastNtcAllowFp16 = true;
     mLastNtcInlineFast32 = false;
     mTexBudgetMode = false;
