@@ -1,0 +1,284 @@
+{
+  "device": "NVIDIA GeForce RTX 4080 SUPER",
+  "seen_slots": [
+    "00_metal_plate",
+    "01_corrugated_iron",
+    "03_molded_plastic",
+    "04_anti_skid_rubber",
+    "05_walnut_wood",
+    "07_red_brick",
+    "10_herringbone_wool",
+    "11_brown_leather"
+  ],
+  "unseen_slots": [
+    "02_rusty_metal",
+    "06_weathered_planks",
+    "08_marble_mosaic",
+    "09_floral_jacquard"
+  ],
+  "joint_steps": 2600,
+  "encode_steps": 2200,
+  "tiers": {
+    "high": {
+      "summary": {
+        "avg_albedo_psnr_db": 33.94,
+        "avg_normal_ang_err_deg": 3.425,
+        "avg_orm_psnr_db": 32.58,
+        "avg_ao_psnr_db": 31.75,
+        "avg_roughness_psnr_db": 33.36,
+        "avg_metallic_psnr_db": 39.56,
+        "avg_encode_sec": 27.25,
+        "bpp": 9.5
+      },
+      "per_material": {
+        "02_rusty_metal": {
+          "albedo_psnr_db": 34.49,
+          "normal_psnr_db": 38.73,
+          "normal_ang_err_deg": 1.956,
+          "orm_psnr_db": 34.01,
+          "ao_psnr_db": 29.72,
+          "roughness_psnr_db": 39.74,
+          "metallic_psnr_db": 47.05,
+          "mip1_albedo_psnr_db": 36.19,
+          "mip1_normal_ang_err_deg": 1.484,
+          "mip1_orm_psnr_db": 36.71,
+          "bytes": 1245312,
+          "bpp_total_with_mips": 9.5,
+          "encode_sec": 27.0
+        },
+        "06_weathered_planks": {
+          "albedo_psnr_db": 35.35,
+          "normal_psnr_db": 32.46,
+          "normal_ang_err_deg": 3.923,
+          "orm_psnr_db": 35.09,
+          "ao_psnr_db": 33.22,
+          "roughness_psnr_db": 33.9,
+          "metallic_psnr_db": 43.49,
+          "mip1_albedo_psnr_db": 39.01,
+          "mip1_normal_ang_err_deg": 2.053,
+          "mip1_orm_psnr_db": 37.57,
+          "bytes": 1245312,
+          "bpp_total_with_mips": 9.5,
+          "encode_sec": 27.15
+        },
+        "08_marble_mosaic": {
+          "albedo_psnr_db": 33.03,
+          "normal_psnr_db": 32.98,
+          "normal_ang_err_deg": 3.355,
+          "orm_psnr_db": 33.68,
+          "ao_psnr_db": 34.07,
+          "roughness_psnr_db": 30.77,
+          "metallic_psnr_db": 42.54,
+          "mip1_albedo_psnr_db": 36.23,
+          "mip1_normal_ang_err_deg": 1.852,
+          "mip1_orm_psnr_db": 37.03,
+          "bytes": 1245312,
+          "bpp_total_with_mips": 9.5,
+          "encode_sec": 27.25
+        },
+        "09_floral_jacquard": {
+          "albedo_psnr_db": 32.9,
+          "normal_psnr_db": 31.74,
+          "normal_ang_err_deg": 4.466,
+          "orm_psnr_db": 27.54,
+          "ao_psnr_db": 30.01,
+          "roughness_psnr_db": 29.02,
+          "metallic_psnr_db": 25.17,
+          "mip1_albedo_psnr_db": 39.68,
+          "mip1_normal_ang_err_deg": 2.254,
+          "mip1_orm_psnr_db": 32.1,
+          "bytes": 1245312,
+          "bpp_total_with_mips": 9.5,
+          "encode_sec": 27.6
+        }
+      }
+    },
+    "medium": {
+      "summary": {
+        "avg_albedo_psnr_db": 33.61,
+        "avg_normal_ang_err_deg": 3.482,
+        "avg_orm_psnr_db": 32.43,
+        "avg_ao_psnr_db": 31.71,
+        "avg_roughness_psnr_db": 33.07,
+        "avg_metallic_psnr_db": 39.55,
+        "avg_encode_sec": 27.2,
+        "bpp": 4.75
+      },
+      "per_material": {
+        "02_rusty_metal": {
+          "albedo_psnr_db": 34.06,
+          "normal_psnr_db": 38.68,
+          "normal_ang_err_deg": 1.972,
+          "orm_psnr_db": 33.97,
+          "ao_psnr_db": 29.7,
+          "roughness_psnr_db": 39.52,
+          "metallic_psnr_db": 47.27,
+          "mip1_albedo_psnr_db": 35.81,
+          "mip1_normal_ang_err_deg": 1.497,
+          "mip1_orm_psnr_db": 36.67,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75,
+          "encode_sec": 27.12
+        },
+        "06_weathered_planks": {
+          "albedo_psnr_db": 35.04,
+          "normal_psnr_db": 32.19,
+          "normal_ang_err_deg": 4.046,
+          "orm_psnr_db": 34.9,
+          "ao_psnr_db": 33.16,
+          "roughness_psnr_db": 33.54,
+          "metallic_psnr_db": 43.3,
+          "mip1_albedo_psnr_db": 38.69,
+          "mip1_normal_ang_err_deg": 2.133,
+          "mip1_orm_psnr_db": 37.36,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75,
+          "encode_sec": 27.12
+        },
+        "08_marble_mosaic": {
+          "albedo_psnr_db": 32.6,
+          "normal_psnr_db": 32.88,
+          "normal_ang_err_deg": 3.395,
+          "orm_psnr_db": 33.31,
+          "ao_psnr_db": 33.98,
+          "roughness_psnr_db": 30.25,
+          "metallic_psnr_db": 42.44,
+          "mip1_albedo_psnr_db": 35.76,
+          "mip1_normal_ang_err_deg": 1.885,
+          "mip1_orm_psnr_db": 36.52,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75,
+          "encode_sec": 27.33
+        },
+        "09_floral_jacquard": {
+          "albedo_psnr_db": 32.75,
+          "normal_psnr_db": 31.67,
+          "normal_ang_err_deg": 4.515,
+          "orm_psnr_db": 27.52,
+          "ao_psnr_db": 30.0,
+          "roughness_psnr_db": 28.97,
+          "metallic_psnr_db": 25.18,
+          "mip1_albedo_psnr_db": 39.39,
+          "mip1_normal_ang_err_deg": 2.286,
+          "mip1_orm_psnr_db": 32.1,
+          "bytes": 622720,
+          "bpp_total_with_mips": 4.75,
+          "encode_sec": 27.24
+        }
+      }
+    },
+    "low": {
+      "summary": {
+        "avg_albedo_psnr_db": 30.3,
+        "avg_normal_ang_err_deg": 4.607,
+        "avg_orm_psnr_db": 30.23,
+        "avg_ao_psnr_db": 29.61,
+        "avg_roughness_psnr_db": 30.55,
+        "avg_metallic_psnr_db": 39.15,
+        "avg_encode_sec": 26.51,
+        "bpp": 2.38
+      },
+      "per_material": {
+        "02_rusty_metal": {
+          "albedo_psnr_db": 31.87,
+          "normal_psnr_db": 36.64,
+          "normal_ang_err_deg": 2.514,
+          "orm_psnr_db": 32.48,
+          "ao_psnr_db": 28.18,
+          "roughness_psnr_db": 38.04,
+          "metallic_psnr_db": 47.64,
+          "mip1_albedo_psnr_db": 34.27,
+          "mip1_normal_ang_err_deg": 2.045,
+          "mip1_orm_psnr_db": 34.43,
+          "bytes": 311424,
+          "bpp_total_with_mips": 2.38,
+          "encode_sec": 27.46
+        },
+        "06_weathered_planks": {
+          "albedo_psnr_db": 30.76,
+          "normal_psnr_db": 29.08,
+          "normal_ang_err_deg": 5.519,
+          "orm_psnr_db": 31.62,
+          "ao_psnr_db": 30.34,
+          "roughness_psnr_db": 29.63,
+          "metallic_psnr_db": 42.83,
+          "mip1_albedo_psnr_db": 35.53,
+          "mip1_normal_ang_err_deg": 3.055,
+          "mip1_orm_psnr_db": 35.42,
+          "bytes": 311424,
+          "bpp_total_with_mips": 2.38,
+          "encode_sec": 26.52
+        },
+        "08_marble_mosaic": {
+          "albedo_psnr_db": 28.45,
+          "normal_psnr_db": 29.91,
+          "normal_ang_err_deg": 4.509,
+          "orm_psnr_db": 29.72,
+          "ao_psnr_db": 30.98,
+          "roughness_psnr_db": 26.34,
+          "metallic_psnr_db": 40.95,
+          "mip1_albedo_psnr_db": 32.97,
+          "mip1_normal_ang_err_deg": 2.716,
+          "mip1_orm_psnr_db": 33.36,
+          "bytes": 311424,
+          "bpp_total_with_mips": 2.38,
+          "encode_sec": 25.99
+        },
+        "09_floral_jacquard": {
+          "albedo_psnr_db": 30.13,
+          "normal_psnr_db": 29.36,
+          "normal_ang_err_deg": 5.888,
+          "orm_psnr_db": 27.11,
+          "ao_psnr_db": 28.93,
+          "roughness_psnr_db": 28.19,
+          "metallic_psnr_db": 25.17,
+          "mip1_albedo_psnr_db": 38.02,
+          "mip1_normal_ang_err_deg": 3.019,
+          "mip1_orm_psnr_db": 31.21,
+          "bytes": 311424,
+          "bpp_total_with_mips": 2.38,
+          "encode_sec": 26.06
+        }
+      }
+    }
+  },
+  "same_4mat_references": {
+    "astc6x6": {
+      "avg_albedo_psnr_db": 39.37,
+      "avg_normal_ang_err_deg": 2.287,
+      "avg_orm_psnr_db": 37.98,
+      "bpp": 14.34
+    },
+    "astc8x8": {
+      "avg_albedo_psnr_db": 35.56,
+      "avg_normal_ang_err_deg": 2.929,
+      "avg_orm_psnr_db": 35.23,
+      "bpp": 8.0
+    },
+    "astc10x10": {
+      "avg_albedo_psnr_db": 33.49,
+      "avg_normal_ang_err_deg": 3.292,
+      "avg_orm_psnr_db": 33.54,
+      "bpp": 5.21
+    },
+    "ntc_high_mip0": {
+      "avg_albedo_psnr_db": 35.93,
+      "avg_normal_ang_err_deg": 3.071,
+      "avg_orm_psnr_db": 34.09,
+      "bpp": 9.5
+    },
+    "ntc64_mip0": {
+      "avg_albedo_psnr_db": 35.4,
+      "avg_normal_ang_err_deg": 3.133,
+      "avg_orm_psnr_db": 33.9,
+      "bpp": 4.75
+    },
+    "ntc_low_mip0": {
+      "avg_albedo_psnr_db": 31.02,
+      "avg_normal_ang_err_deg": 4.428,
+      "avg_orm_psnr_db": 30.95,
+      "bpp": 2.38
+    }
+  },
+  "total_wall_sec": 453.9
+}

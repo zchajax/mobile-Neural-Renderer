@@ -682,6 +682,74 @@ def main() -> int:
             f"warm_delta={in64_heat_delta:+.4f} (need > +0.08)",
         )
 
+        # 4g. Wave 2 Multi-Tier Bitrate Scaling (High 9.53 bpp INT8 / Medium 4.78 bpp INT4 / Low 2.41 bpp INT8 / Mixed MOBA)
+        #     + NPU/DirectML Interleaved Strip Async Overlap verification!
+        tl_hi_p = work_dir / "texlab_cu_ntc_high.png"
+        tl_lo_p = work_dir / "texlab_cu_ntc_low.png"
+        tl_mx_p = work_dir / "texlab_cu_ntc_mixed.png"
+        tl_hi_tr_npu_p = work_dir / "texlab_cu_tr_high_npu.png"
+        tl_hi_tr_gpu_p = work_dir / "texlab_cu_tr_high_gpu.png"
+        tl_in_raw_m0_p = work_dir / "texlab_m0_raw.png"
+        tl_in_hi_p = work_dir / "texlab_m0_in64_high.png"
+        tl_in_lo_p = work_dir / "texlab_m0_in64_low.png"
+        texlab_mip0_cam = "-1.125,1.85,-0.33,1.15,0.0,0.0"
+        out_hi = run_capture(exe, tl_hi_p, ["--scene", "texlab", "--tex-mode", "ntc", "--ntc-tier", "high", "--ntc-backend", "gpu", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        out_lo = run_capture(exe, tl_lo_p, ["--scene", "texlab", "--tex-mode", "ntc", "--ntc-tier", "low", "--ntc-backend", "gpu", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        out_mx = run_capture(exe, tl_mx_p, ["--scene", "texlab", "--tex-mode", "ntc", "--ntc-tier", "mixed", "--ntc-backend", "gpu", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        out_tr_hi_npu = run_capture(exe, tl_hi_tr_npu_p, ["--scene", "texlab", "--tex-mode", "ntc_transcode", "--ntc-tier", "high", "--ntc-backend", "npu", "--tex-budget", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_hi_tr_gpu_p, ["--scene", "texlab", "--tex-mode", "ntc_transcode", "--ntc-tier", "high", "--ntc-backend", "gpu", "--tex-budget", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_in_raw_m0_p, ["--scene", "texlab", "--tex-mode", "raw", "--cam", texlab_mip0_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_in_hi_p, ["--scene", "texlab", "--tex-mode", "ntc_inline", "--ntc-tier", "high", "--tex-budget", "--cam", texlab_mip0_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_in_lo_p, ["--scene", "texlab", "--tex-mode", "ntc_inline", "--ntc-tier", "low", "--tex-budget", "--cam", texlab_mip0_cam, "--view", "final"], scale=1.0, frames=6)
+        tr_hi = last_trace(out_hi, "ntc")
+        tr_lo = last_trace(out_lo, "ntc")
+        tr_mx = last_trace(out_mx, "ntc")
+        tr_hi_npu = last_trace(out_tr_hi_npu, "ntc")
+        psnr_hi_raw = compute_psnr(raw_t, load_rgb01(tl_hi_p))
+        psnr_lo_raw = compute_psnr(raw_t, load_rgb01(tl_lo_p))
+        psnr_mx_raw = compute_psnr(raw_t, load_rgb01(tl_mx_p))
+        psnr_hi_tr_par = compute_psnr(load_rgb01(tl_hi_tr_npu_p), load_rgb01(tl_hi_tr_gpu_p))
+        raw_m0 = load_rgb01(tl_in_raw_m0_p)
+        psnr_in_hi_box = compute_psnr(box3(raw_m0), box3(load_rgb01(tl_in_hi_p)))
+        psnr_in_lo_box = compute_psnr(box3(raw_m0), box3(load_rgb01(tl_in_lo_p)))
+        check_gate(
+            failures, "Wave2: NTC Bitrate Tiers High > Medium > Low",
+            tr_hi.get("tier") == "high" and tr_lo.get("tier") == "low" and tr_mx.get("tier") == "mixed"
+            and float(tr_hi.get("disk_mib", "0")) > 13.5
+            and float(tr_lo.get("disk_mib", "99")) < 4.0
+            and psnr_hi_raw > psnr_ntc_raw + 0.5 and psnr_ntc_raw > psnr_lo_raw + 0.5
+            and psnr_lo_raw >= 33.0 and psnr_mx_raw >= 36.0,
+            f"High({tr_hi.get('disk_mib')}MiB)={psnr_hi_raw:.2f}dB > Med={psnr_ntc_raw:.2f}dB > Low({tr_lo.get('disk_mib')}MiB)={psnr_lo_raw:.2f}dB | Mixed({tr_mx.get('disk_mib')}MiB)={psnr_mx_raw:.2f}dB",
+        )
+        tl_hi_tr_m1_npu_p = work_dir / "texlab_cu_tr_mx_m1_npu.png"
+        tl_hi_tr_m1_gpu_p = work_dir / "texlab_cu_tr_mx_m1_gpu.png"
+        tl_in_mx_f32_p = work_dir / "texlab_m0_in32_mixed.png"
+        out_tr_m1_npu = run_capture(exe, tl_hi_tr_m1_npu_p, ["--scene", "texlab", "--tex-mode", "ntc_transcode", "--ntc-tier", "mixed", "--ntc-mip", "1", "--ntc-backend", "npu", "--tex-budget", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        run_capture(exe, tl_hi_tr_m1_gpu_p, ["--scene", "texlab", "--tex-mode", "ntc_transcode", "--ntc-tier", "mixed", "--ntc-mip", "1", "--ntc-backend", "gpu", "--tex-budget", "--cam", texlab_cam, "--view", "final"], scale=1.0, frames=6)
+        out_in_mx_f32 = run_capture(exe, tl_in_mx_f32_p, ["--scene", "texlab", "--tex-mode", "ntc_inline", "--ntc-tier", "mixed", "--ntc-inline-fast", "--tex-budget", "--cam", texlab_mip0_cam, "--view", "final"], scale=1.0, frames=6)
+        tr_m1_npu = last_trace(out_tr_m1_npu, "ntc")
+        tr_in_mx_f32 = last_trace(out_in_mx_f32, "ntc")
+        psnr_m1_tr_par = compute_psnr(load_rgb01(tl_hi_tr_m1_npu_p), load_rgb01(tl_hi_tr_m1_gpu_p))
+        psnr_in_mx_f32_box = compute_psnr(box3(raw_m0), box3(load_rgb01(tl_in_mx_f32_p)))
+        check_gate(
+            failures, "Wave2: Overlapped NPU+GPU Transcode parity & budget",
+            tr_hi_npu.get("overlapped") == "1" and tr_hi_npu.get("tier") == "high"
+            and tr_hi_npu.get("post_bake_released") == "1"
+            and float(tr_hi_npu.get("total_texlab_mib", "999")) <= 32.5
+            and float(tr_hi_npu.get("asset_init_ms", "0")) > 20.0
+            and psnr_hi_tr_par >= 48.0
+            and tr_m1_npu.get("overlapped") == "1" and tr_m1_npu.get("tier") == "mixed"
+            and float(tr_m1_npu.get("total_texlab_mib", "999")) <= 8.5
+            and psnr_m1_tr_par >= 48.0,
+            f"Mip0 High: total={tr_hi_npu.get('total_texlab_mib')}MiB, init={tr_hi_npu.get('asset_init_ms')}ms, NPUvsGPU={psnr_hi_tr_par:.2f}dB | Mip1 Mixed: total={tr_m1_npu.get('total_texlab_mib')}MiB, NPUvsGPU={psnr_m1_tr_par:.2f}dB",
+        )
+        check_gate(
+            failures, "Wave2: NTC-Inline High (INT8), Low (256px) & Mixed Fast32 shaders",
+            psnr_in_hi_box >= 34.0 and psnr_in_lo_box >= 29.0 and psnr_in_hi_box > psnr_in_lo_box + 1.5
+            and tr_in_mx_f32.get("fast32") == "1" and tr_in_mx_f32.get("tier") == "mixed" and psnr_in_mx_f32_box >= 29.0,
+            f"Mip0 close-up Inline64 box3 High={psnr_in_hi_box:.2f} dB > Low={psnr_in_lo_box:.2f} dB | Mixed Fast32={psnr_in_mx_f32_box:.2f} dB",
+        )
+
         if args.full:
             print("\n=== 5. Moving-Camera Async NPU Parity & 4K GPU Budget Gates ===")
             mv_a_p = work_dir / "mv_async_gi.png"
