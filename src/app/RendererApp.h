@@ -169,7 +169,6 @@ private:
     bool mLastShadowsEnabled = true;
     bool mLastTaaEnabled = false;
     bool mLastViewUsedJitter = false;
-    bool mIndirectGiHasData = false;
     bool mReferenceColorFullRes = false;
     rhi::Extent2D mPendingExtent{1280, 720};
     bool mPendingResize = false;

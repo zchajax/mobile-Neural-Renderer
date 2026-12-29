@@ -6,8 +6,6 @@
 #include <imgui.h>
 #endif
 
-#include <algorithm>
-
 namespace mnr {
 
 class TemplateExperimentModule::EdgeProbePass final : public IRenderPass {
@@ -50,95 +48,72 @@ public:
         return true;
     }
 
-    void OnResize(rhi::IRhiDevice& device, const RenderTargets& /*targets*/, rhi::Format /*outputFormat*/) override {
-        DestroyOutput(device);
-    }
-
-    void Execute(FrameContext& fc) override {
-        if (!fc.device || !fc.cmd || !fc.targets || fc.frameIndex >= kMaxFramesInFlight) {
-            return fc.Fail("TemplateEdgeProbePass: invalid frame context");
-        }
-        const auto ext = fc.targets->renderExtent;
-        if (ext.width == 0 || ext.height == 0 || !fc.targets->sceneColor.IsValid()) {
-            return fc.Fail("TemplateEdgeProbePass: invalid render targets");
-        }
-        if (!EnsureOutput(*fc.device, ext)) {
-            return fc.Fail("TemplateEdgeProbePass: failed to allocate output texture");
-        }
-
-        const uint32_t fi = fc.frameIndex;
-        if (mBoundSceneColor[fi] != fc.targets->sceneColor || mBoundOutTex[fi] != mOutputTex) {
-            using E = rhi::BindGroupEntry;
-            fc.device->UpdateBindGroup(mGroups[fi], {
-                E::Texture(0, fc.targets->sceneColor),
-                E::StorageTex(1, mOutputTex),
-            });
-            mBoundSceneColor[fi] = fc.targets->sceneColor;
-            mBoundOutTex[fi] = mOutputTex;
-        }
-
-        fc.cmd->TransitionTexture(fc.targets->sceneColor, rhi::ResourceState::ShaderRead);
-        fc.cmd->TransitionTexture(mOutputTex, rhi::ResourceState::StorageReadWrite);
-        fc.cmd->BindComputePipeline(mPipeline);
-        fc.cmd->BindGroup(0, mGroups[fi]);
-        const glm::vec4 pc{mGain ? *mGain : 2.0f, static_cast<float>(ext.width), static_cast<float>(ext.height), 0.0f};
-        fc.cmd->PushConstants(rhi::ShaderStage::Compute, 0, sizeof(pc), &pc);
-        fc.cmd->Dispatch((ext.width + 7u) / 8u, (ext.height + 7u) / 8u, 1u);
-        fc.cmd->TransitionTexture(mOutputTex, rhi::ResourceState::ShaderRead);
-
-        if (fc.debugViews) {
-            fc.debugViews->Publish("TemplateExp / EdgeMagnitude", mOutputTex, DebugVizMode::HeatmapScaled, 1.0f);
-        }
-    }
-
-    void Destroy(rhi::IRhiDevice& device) override {
-        DestroyOutput(device);
-        device.DestroyPipeline(mPipeline);
-        for (auto& g : mGroups) device.DestroyBindGroup(g);
-        device.DestroyBindGroupLayout(mLayout);
-    }
-
-    void ReleaseOutput(rhi::IRhiDevice& device) { DestroyOutput(device); }
-    uint64_t GetAllocatedBytes() const { return mAllocatedBytes; }
-
-private:
-    bool EnsureOutput(rhi::IRhiDevice& device, rhi::Extent2D ext) {
-        if (mOutputTex.IsValid() && mOutExtent == ext) return true;
-        if (mOutputTex.IsValid()) {
-            // Unexpected mid-frame extent change without OnResize: drain in-flight GPU references first
-            device.WaitIdle();
-            DestroyOutput(device);
-        }
-        const rhi::TextureUsage usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
-                                        rhi::TextureUsage::TransferSrc;
-        mOutputTex = device.CreateTexture({
-            ext.width, ext.height, 1, 1, rhi::TextureType::Tex2D,
-            rhi::Format::R16G16B16A16_Float, usage, "TemplateExp_EdgeMag"
-        });
-        if (!mOutputTex.IsValid()) return false;
-        mOutExtent = ext;
-        mAllocatedBytes = static_cast<uint64_t>(ext.width) * static_cast<uint64_t>(ext.height) * 8ull;
-        return true;
-    }
-
-    void DestroyOutput(rhi::IRhiDevice& device) {
-        device.DestroyTexture(mOutputTex);
-        mOutExtent = {0, 0};
-        mAllocatedBytes = 0;
+    void OnResize(rhi::IRhiDevice& /*device*/, const RenderTargets& /*targets*/, rhi::Format /*outputFormat*/) override {
         for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
             mBoundSceneColor[fi] = {};
             mBoundOutTex[fi] = {};
         }
     }
 
+    void Setup(RenderGraphBuilder& b, const FrameContext& fc) override {
+        if (!fc.targets || fc.targets->renderExtent.width == 0 || fc.targets->renderExtent.height == 0) return;
+        const auto ext = fc.targets->renderExtent;
+        const rhi::TextureUsage usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
+                                        rhi::TextureUsage::TransferSrc;
+        b.Read("SceneColor", rhi::ResourceState::ShaderRead);
+        b.CreateTransient("TemplateExp.EdgeMag",
+                          {ext.width, ext.height, 1, 1, rhi::TextureType::Tex2D,
+                           rhi::Format::R16G16B16A16_Float, usage, "RG_TemplateExp_EdgeMag"},
+                          rhi::ResourceState::StorageReadWrite);
+        b.PublishDebugView("TemplateExp / EdgeMagnitude", "TemplateExp.EdgeMag",
+                           DebugVizMode::HeatmapScaled, 1.0f);
+    }
+
+    void Execute(FrameContext& fc) override {
+        if (!fc.device || !fc.cmd || !fc.targets || !fc.blackboard || fc.frameIndex >= kMaxFramesInFlight) {
+            return fc.Fail("TemplateEdgeProbePass: invalid frame context");
+        }
+        const auto ext = fc.targets->renderExtent;
+        const rhi::TextureHandle sceneColor = fc.blackboard->SceneColor();
+        const rhi::TextureHandle outTex = fc.blackboard->GetTexture("TemplateExp.EdgeMag");
+        if (ext.width == 0 || ext.height == 0 || !sceneColor.IsValid() || !outTex.IsValid()) {
+            return fc.Fail("TemplateEdgeProbePass: missing blackboard textures");
+        }
+
+        const uint32_t fi = fc.frameIndex;
+        if (mBoundSceneColor[fi] != sceneColor || mBoundOutTex[fi] != outTex) {
+            using E = rhi::BindGroupEntry;
+            fc.device->UpdateBindGroup(mGroups[fi], {
+                E::Texture(0, sceneColor),
+                E::StorageTex(1, outTex),
+            });
+            mBoundSceneColor[fi] = sceneColor;
+            mBoundOutTex[fi] = outTex;
+        }
+
+        fc.cmd->BindComputePipeline(mPipeline);
+        fc.cmd->BindGroup(0, mGroups[fi]);
+        const glm::vec4 pc{mGain ? *mGain : 2.0f, static_cast<float>(ext.width), static_cast<float>(ext.height), 0.0f};
+        fc.cmd->PushConstants(rhi::ShaderStage::Compute, 0, sizeof(pc), &pc);
+        fc.cmd->Dispatch((ext.width + 7u) / 8u, (ext.height + 7u) / 8u, 1u);
+    }
+
+    void Destroy(rhi::IRhiDevice& device) override {
+        device.DestroyPipeline(mPipeline);
+        for (auto& g : mGroups) device.DestroyBindGroup(g);
+        device.DestroyBindGroupLayout(mLayout);
+        for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+            mBoundSceneColor[fi] = {};
+            mBoundOutTex[fi] = {};
+        }
+    }
+
+private:
     const bool* mEnabled = nullptr;
     const float* mGain = nullptr;
     rhi::BindGroupLayoutHandle mLayout;
     rhi::BindGroupHandle mGroups[kMaxFramesInFlight]{};
     rhi::PipelineHandle mPipeline;
-    rhi::TextureHandle mOutputTex;
-    rhi::Extent2D mOutExtent{0, 0};
-    uint64_t mAllocatedBytes = 0;
     rhi::TextureHandle mBoundSceneColor[kMaxFramesInFlight]{};
     rhi::TextureHandle mBoundOutTex[kMaxFramesInFlight]{};
 };
@@ -155,17 +130,9 @@ bool TemplateExperimentModule::RegisterPasses(RenderGraph& graph, const ModuleIn
     return mPass != nullptr;
 }
 
-void TemplateExperimentModule::OnPreFrame(FrameContext& fc) {
-    // Reclaim VRAM cleanly when toggled off at runtime so disabled modules always stay at 0 B
-    if (!mEnabled && mPass && mPass->GetAllocatedBytes() > 0 && fc.device) {
-        fc.device->WaitIdle();
-        mPass->ReleaseOutput(*fc.device);
-    }
-}
-
 void TemplateExperimentModule::DrawUi(const ModuleUiContext& ui) {
 #if defined(MNR_ENABLE_IMGUI)
-    ImGui::TextDisabled("Zero-invasion research module starter (disabled = 0 B VRAM)");
+    ImGui::TextDisabled("Zero-invasion RenderGraph v2 module (disabled = 0 B VRAM via TransientTexturePool)");
     ImGui::Checkbox("Enable Edge Probe", &mEnabled);
     if (mEnabled) {
         ImGui::SliderFloat("Edge Gain", &mGain, 0.1f, 20.0f, "%.2f");
@@ -176,9 +143,6 @@ void TemplateExperimentModule::DrawUi(const ModuleUiContext& ui) {
                 else ui.debugViews->Select("TemplateExp / EdgeMagnitude");
             }
         }
-        if (mPass) {
-            ImGui::TextDisabled("VRAM: %.2f MiB", static_cast<double>(mPass->GetAllocatedBytes()) / (1024.0 * 1024.0));
-        }
     }
 #else
     (void)ui;
@@ -186,11 +150,6 @@ void TemplateExperimentModule::DrawUi(const ModuleUiContext& ui) {
 }
 
 void TemplateExperimentModule::ReportTelemetry(TelemetrySink& sink) const {
-    if (!mPass) return;
-    const uint64_t resident = mPass->GetAllocatedBytes();
-    if (resident > 0) {
-        sink.RecordMemory("TemplateExp", "resident", resident);
-    }
     if (mEnabled) {
         sink.RecordTag("TemplateExp", "active", "1");
         sink.RecordMetric("TemplateExp", "gain", mGain);

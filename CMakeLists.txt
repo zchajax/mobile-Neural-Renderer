@@ -41,6 +41,8 @@ set(MNR_CORE_SOURCES
     src/core/TelemetrySink.cpp
     src/rhi/RhiTypes.cpp
     src/render_graph/DebugViewRegistry.cpp
+    src/render_graph/ResourceBlackboard.cpp
+    src/render_graph/TransientTexturePool.cpp
     src/render_graph/RenderGraph.cpp
     src/scene/Camera.cpp
     src/scene/DynamicGiLab.cpp

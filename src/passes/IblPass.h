@@ -23,6 +23,7 @@ public:
 
     bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void Setup(RenderGraphBuilder& b, const FrameContext& fc) override;
     void Execute(FrameContext& fc) override;
     void Destroy(rhi::IRhiDevice& device) override;
 
@@ -69,6 +70,7 @@ private:
     rhi::BindGroupHandle mGenGroups[kMaxFramesInFlight]{};
     std::array<rhi::BindGroupHandle, kPrefilterMips> mPrefilterGroups{};
     rhi::BindGroupHandle mApplyGroups[kMaxFramesInFlight][kViewSlots]{};
+    rhi::TextureHandle mBoundIndirectGi[kMaxFramesInFlight][kViewSlots]{};
 
     rhi::PipelineHandle mGenPipeline;
     rhi::PipelineHandle mPrefilterPipeline;

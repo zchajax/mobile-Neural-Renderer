@@ -16,6 +16,7 @@ public:
 
     bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void Setup(RenderGraphBuilder& b, const FrameContext& fc) override;
     void Execute(FrameContext& fc) override;
     void Destroy(rhi::IRhiDevice& device) override;
 
@@ -29,13 +30,15 @@ private:
         glm::vec4 direction;
     };
 
-    void UpdateDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets);
+    void UpdateStaticSamplers(rhi::IRhiDevice& device, const RenderTargets& targets);
 
     rhi::BindGroupLayoutHandle mBindLayout;
-    // Prefilter sets for 4 possible HDR input sources: [0]=hist0, [1]=hist1, [2]=neuralOutput, [3]=sceneColor
-    rhi::BindGroupHandle mPrefilterGroups[4]{};
-    // Blur sets: [0]=ping->pong (H), [1]=pong->ping (V)
-    rhi::BindGroupHandle mBlurGroups[2]{};
+    rhi::BindGroupHandle mPrefilterGroups[kMaxFramesInFlight]{};
+    rhi::BindGroupHandle mBlurGroups[kMaxFramesInFlight][2]{};
+    rhi::TextureHandle mBoundPrefilterSrc[kMaxFramesInFlight]{};
+    rhi::TextureHandle mBoundPrefilterDst[kMaxFramesInFlight]{};
+    rhi::TextureHandle mBoundBlurSrc[kMaxFramesInFlight][2]{};
+    rhi::TextureHandle mBoundBlurDst[kMaxFramesInFlight][2]{};
     rhi::PipelineHandle mPrefilterPipeline;
     rhi::PipelineHandle mBlurPipeline;
 };

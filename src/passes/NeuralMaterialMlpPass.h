@@ -15,6 +15,7 @@ public:
 
     bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void Setup(RenderGraphBuilder& b, const FrameContext& fc) override;
     void Execute(FrameContext& fc) override;
     void Destroy(rhi::IRhiDevice& device) override;
 
@@ -29,7 +30,8 @@ private:
     void UpdateTargetDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets);
 
     rhi::BindGroupLayoutHandle mBindLayout;
-    rhi::BindGroupHandle mBindGroup;
+    rhi::BindGroupHandle mBindGroups[kMaxFramesInFlight]{};
+    rhi::TextureHandle mBoundOutTex[kMaxFramesInFlight]{};
     rhi::PipelineHandle mPipeline;
 };
 

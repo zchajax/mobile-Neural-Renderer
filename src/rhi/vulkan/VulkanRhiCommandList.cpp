@@ -22,6 +22,7 @@ void VulkanCommandList::Reset(VkCommandBuffer cmd) {
 }
 
 void VulkanCommandList::TransitionTexture(TextureHandle tex, ResourceState newState) {
+    if (newState == ResourceState::Undefined) return;
     auto* slot = mDev.GetTexture(tex);
     if (!slot || !slot->gpu.IsValid()) return;
 
@@ -72,14 +73,15 @@ void VulkanCommandList::TransitionTexture(TextureHandle tex, ResourceState newSt
     slot->state = newState;
 }
 
-void VulkanCommandList::BufferBarrier(BufferHandle buf, BufferBarrierKind kind) {
-    VulkanRhiDevice::BufferSlot* slot = buf.IsValid() ? mDev.GetBuffer(buf) : nullptr;
-    if (buf.IsValid() && (!slot || !slot->gpu.IsValid())) return;
+namespace {
 
-    VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    VkAccessFlags srcAccess = VK_ACCESS_SHADER_WRITE_BIT;
-    VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    VkAccessFlags dstAccess = VK_ACCESS_SHADER_READ_BIT;
+void GetBufferBarrierStageAccess(BufferBarrierKind kind,
+                                 VkPipelineStageFlags& srcStage, VkAccessFlags& srcAccess,
+                                 VkPipelineStageFlags& dstStage, VkAccessFlags& dstAccess) {
+    srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    srcAccess = VK_ACCESS_SHADER_WRITE_BIT;
+    dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    dstAccess = VK_ACCESS_SHADER_READ_BIT;
 
     switch (kind) {
         case BufferBarrierKind::ComputeWriteToComputeRead:
@@ -131,6 +133,17 @@ void VulkanCommandList::BufferBarrier(BufferHandle buf, BufferBarrierKind kind) 
             dstAccess = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
             break;
     }
+}
+
+} // namespace
+
+void VulkanCommandList::BufferBarrier(BufferHandle buf, BufferBarrierKind kind) {
+    VulkanRhiDevice::BufferSlot* slot = buf.IsValid() ? mDev.GetBuffer(buf) : nullptr;
+    if (buf.IsValid() && (!slot || !slot->gpu.IsValid())) return;
+
+    VkPipelineStageFlags srcStage = 0, dstStage = 0;
+    VkAccessFlags srcAccess = 0, dstAccess = 0;
+    GetBufferBarrierStageAccess(kind, srcStage, srcAccess, dstStage, dstAccess);
 
     if (!buf.IsValid()) {
         VkMemoryBarrier mb{};
@@ -151,6 +164,145 @@ void VulkanCommandList::BufferBarrier(BufferHandle buf, BufferBarrierKind kind) 
     bb.offset = 0;
     bb.size = slot->gpu.size;
     vkCmdPipelineBarrier(mCmd, srcStage, dstStage, 0, 0, nullptr, 1, &bb, 0, nullptr);
+}
+
+void VulkanCommandList::TransitionBatch(const TextureBarrierDesc* texBarriers, uint32_t texCount,
+                                        const BufferBarrierDesc* bufBarriers, uint32_t bufCount) {
+    if (!texBarriers) texCount = 0;
+    if (!bufBarriers) bufCount = 0;
+    if (texCount == 0 && bufCount == 0) return;
+
+    if (mInRenderPass) {
+        MNR_LOG_ERROR("VulkanCommandList::TransitionBatch called inside an active render pass; ignored.");
+        return;
+    }
+
+    std::vector<VkImageMemoryBarrier> imgBarriers;
+    std::vector<std::pair<VulkanRhiDevice::TextureSlot*, ResourceState>> pendingStates;
+    std::vector<TextureHandle> queuedHandles;
+    std::vector<VkBufferMemoryBarrier> vkBufBarriers;
+    std::vector<VkMemoryBarrier> memBarriers;
+    imgBarriers.reserve(texCount);
+    pendingStates.reserve(texCount);
+    queuedHandles.reserve(texCount);
+    vkBufBarriers.reserve(bufCount);
+
+    VkPipelineStageFlags combinedSrc = 0;
+    VkPipelineStageFlags combinedDst = 0;
+
+    auto flushPending = [&]() {
+        if (imgBarriers.empty() && vkBufBarriers.empty() && memBarriers.empty()) return;
+        vkCmdPipelineBarrier(
+            mCmd, combinedSrc, combinedDst, 0,
+            static_cast<uint32_t>(memBarriers.size()), memBarriers.empty() ? nullptr : memBarriers.data(),
+            static_cast<uint32_t>(vkBufBarriers.size()), vkBufBarriers.empty() ? nullptr : vkBufBarriers.data(),
+            static_cast<uint32_t>(imgBarriers.size()), imgBarriers.empty() ? nullptr : imgBarriers.data());
+        for (auto& ps : pendingStates) {
+            ps.first->state = ps.second;
+        }
+        imgBarriers.clear();
+        pendingStates.clear();
+        queuedHandles.clear();
+        vkBufBarriers.clear();
+        memBarriers.clear();
+        combinedSrc = 0;
+        combinedDst = 0;
+    };
+
+    for (uint32_t i = 0; i < texCount; ++i) {
+        const auto& tb = texBarriers[i];
+        if (tb.newState == ResourceState::Undefined) continue;
+        auto* slot = mDev.GetTexture(tb.texture);
+        if (!slot || !slot->gpu.IsValid()) continue;
+
+        // If the same texture appears twice in one batch, flush first so oldLayout -> newLayout chains legally
+        if (std::find(queuedHandles.begin(), queuedHandles.end(), tb.texture) != queuedHandles.end()) {
+            flushPending();
+        }
+
+        const bool isDepth = IsDepthFormat(slot->desc.format);
+        const VkImageLayout oldLayout = VulkanRhiDevice::GetTextureVkLayout(*slot);
+        const VkImageLayout newLayout = ToVkLayout(tb.newState, isDepth);
+
+        const bool needsSameLayoutBarrier =
+            (newLayout == VK_IMAGE_LAYOUT_GENERAL) ||
+            (newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) ||
+            (newLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
+            (newLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        if (oldLayout == newLayout && !needsSameLayoutBarrier) {
+            slot->state = tb.newState;
+            continue;
+        }
+
+        VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkAccessFlags srcAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            srcAccess = 0;
+        } else {
+            GetStageAccessForState(slot->state, isDepth, srcStage, srcAccess);
+        }
+
+        VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkAccessFlags dstAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        GetStageAccessForState(tb.newState, isDepth, dstStage, dstAccess);
+
+        VkImageMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.srcAccessMask = srcAccess;
+        barrier.dstAccessMask = dstAccess;
+        barrier.oldLayout = oldLayout;
+        barrier.newLayout = newLayout;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = slot->gpu.handle;
+        barrier.subresourceRange.aspectMask = slot->gpu.aspect;
+        barrier.subresourceRange.baseMipLevel = 0;
+        barrier.subresourceRange.levelCount = slot->gpu.mipLevels;
+        barrier.subresourceRange.baseArrayLayer = 0;
+        barrier.subresourceRange.layerCount = slot->gpu.arrayLayers;
+
+        imgBarriers.push_back(barrier);
+        pendingStates.emplace_back(slot, tb.newState);
+        queuedHandles.push_back(tb.texture);
+        combinedSrc |= srcStage;
+        combinedDst |= dstStage;
+    }
+
+    for (uint32_t i = 0; i < bufCount; ++i) {
+        const auto& bbDesc = bufBarriers[i];
+        VkPipelineStageFlags srcStage = 0, dstStage = 0;
+        VkAccessFlags srcAccess = 0, dstAccess = 0;
+        GetBufferBarrierStageAccess(bbDesc.kind, srcStage, srcAccess, dstStage, dstAccess);
+
+        if (!bbDesc.buffer.IsValid()) {
+            VkMemoryBarrier mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.srcAccessMask = srcAccess;
+            mb.dstAccessMask = dstAccess;
+            memBarriers.push_back(mb);
+            combinedSrc |= srcStage;
+            combinedDst |= dstStage;
+            continue;
+        }
+        auto* slot = mDev.GetBuffer(bbDesc.buffer);
+        if (!slot || !slot->gpu.IsValid()) continue;
+
+        VkBufferMemoryBarrier bb{};
+        bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        bb.srcAccessMask = srcAccess;
+        bb.dstAccessMask = dstAccess;
+        bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.buffer = slot->gpu.handle;
+        bb.offset = 0;
+        bb.size = slot->gpu.size;
+        vkBufBarriers.push_back(bb);
+        combinedSrc |= srcStage;
+        combinedDst |= dstStage;
+    }
+
+    flushPending();
 }
 
 void VulkanCommandList::TransitionBufferForExternalRuntime(BufferHandle buf, bool gpuWrote) {

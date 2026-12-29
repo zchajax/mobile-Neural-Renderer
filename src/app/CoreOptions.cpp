@@ -872,6 +872,75 @@ bool RunCoreInfraSelfTest(std::string* outReport) {
               "SceneFactoryRegistry register & duplicate rejection");
     }
 
+    // 10. R3 ResourceBlackboard publish, SeedFromRenderTargets & BeginFrame stale-handle clear
+    {
+        ResourceBlackboard bb;
+        RenderTargets rt{};
+        rt.sceneColor = rhi::TextureHandle{11};
+        rt.depth = rhi::TextureHandle{22};
+        rt.dummyBlack = rhi::TextureHandle{33};
+        bb.BeginFrame();
+        bb.SeedFromRenderTargets(rt, rhi::TextureHandle{44});
+        bb.PublishTexture("Custom.Out", rhi::TextureHandle{55});
+        bb.MarkPersistentReset("Gtao.History");
+        check(bb.SceneColor() == rhi::TextureHandle{11} &&
+              bb.Depth() == rhi::TextureHandle{22} &&
+              bb.DummyBlack() == rhi::TextureHandle{33} &&
+              bb.GetTexture("Backbuffer") == rhi::TextureHandle{44} &&
+              bb.GetTexture("Custom.Out") == rhi::TextureHandle{55} &&
+              bb.WasPersistentReset("Gtao.History") &&
+              !bb.WasPersistentReset("Neural.History0"),
+              "ResourceBlackboard seeding, publish & persistent reset flags");
+        bb.BeginFrame();
+        check(!bb.HasTexture("Custom.Out") && !bb.WasPersistentReset("Gtao.History") && bb.TextureCount() == 0,
+              "ResourceBlackboard BeginFrame clears stale handles");
+    }
+
+    // 11. R3 TransientTexturePool byte estimation & interval aliasing planner
+    {
+        const rhi::TextureDesc dRgba16f{640, 360, 1, 1, rhi::TextureType::Tex2D,
+                                        rhi::Format::R16G16B16A16_Float,
+                                        rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled, "t0"};
+        const rhi::TextureDesc dR8{640, 360, 1, 1, rhi::TextureType::Tex2D,
+                                   rhi::Format::R8_Unorm,
+                                   rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled, "t1"};
+        const rhi::TextureDesc dInvalid{0, 360, 1, 1, rhi::TextureType::Tex2D,
+                                        rhi::Format::R16G16B16A16_Float,
+                                        rhi::TextureUsage::Storage, "bad"};
+        check(TransientTexturePool::EstimateTextureBytes(dRgba16f) == 640ull * 360ull * 8ull &&
+              TransientTexturePool::EstimateTextureBytes(dR8) == 640ull * 360ull * 1ull &&
+              TransientTexturePool::EstimateTextureBytes(dInvalid) == 0ull,
+              "TransientTexturePool EstimateTextureBytes accuracy & invalid guard");
+
+        const TexturePoolKey kA = TexturePoolKey::FromDesc(dRgba16f);
+        const TexturePoolKey kB = TexturePoolKey::FromDesc(dR8);
+        std::vector<TransientIntervalRequest> reqs = {
+            {kA, 0, 2}, // slot 0
+            {kA, 3, 5}, // non-overlapping -> aliases slot 0!
+            {kA, 2, 4}, // overlaps [0,2] and [3,5] -> slot 1
+            {kB, 0, 1}, // different format -> MUST NOT alias slot 0/1 -> slot 2
+            {kB, 2, 3}, // non-overlapping with kB [0,1] -> aliases slot 2!
+        };
+        std::vector<uint32_t> slots;
+        const uint32_t physCount = TransientTexturePool::PlanTransientIntervals(reqs, slots);
+        check(physCount == 3u && slots.size() == 5u &&
+              slots[0] == slots[1] && slots[2] != slots[0] &&
+              slots[3] != slots[0] && slots[3] != slots[2] && slots[4] == slots[3],
+              "TransientTexturePool PlanTransientIntervals aliasing & key isolation");
+    }
+
+    // 12. R3 RenderGraph AddLambdaPass deterministic stage ordering
+    {
+        RenderGraph g;
+        g.AddLambdaPass(RenderStage::PostProcess, 5, "lambda_post", nullptr, nullptr, nullptr);
+        g.AddLambdaPass(RenderStage::AmbientOcclusion, 0, "lambda_ao", nullptr, nullptr, nullptr);
+        const auto& ord = g.GetOrderedPasses();
+        check(ord.size() == 2 &&
+              std::string(ord[0]->GetName()) == "lambda_ao" &&
+              std::string(ord[1]->GetName()) == "lambda_post",
+              "RenderGraph AddLambdaPass stage ordering");
+    }
+
     if (outReport) *outReport = log.str();
     return allOk;
 }

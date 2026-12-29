@@ -1,6 +1,7 @@
 #include "passes/NeuralGiPass.h"
 #include "core/Log.h"
 #include "neural/NeuralWeightBank.h"
+#include "render_graph/RenderGraph.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
@@ -377,7 +378,9 @@ bool NeuralGiPass::OnFeatureInitialize(rhi::IRhiDevice& device, const RenderTarg
         mApplyGroups[s] = device.CreateBindGroup({mApplyLayout, {}, "GiApplyGroup"});
         mInfillGroups[s] = device.CreateBindGroup({mInfillLayout, {}, "GiInfillGroup"});
         mInfillGroupsFp16[s] = device.CreateBindGroup({mInfillLayout, {}, "GiInfillFp16Group"});
-        mUpsampleGroups[s] = device.CreateBindGroup({mUpsampleLayout, {}, "GiUpsampleGroup"});
+        for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+            mUpsampleGroups[fi][s] = device.CreateBindGroup({mUpsampleLayout, {}, "GiUpsampleGroup"});
+        }
 
         mParamsUbos[s] = device.CreateBuffer({
             sizeof(GiParamsUbo), rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true, "GiPackUBO"
@@ -486,9 +489,11 @@ void NeuralGiPass::OnTensorSlotsAllocated(rhi::IRhiDevice& device,
             E::Uniform(0, mApplyUbos[s], sizeof(GiParamsUbo)),
             E::StorageBuf(10, mFallbackWeightsFp16Buf),
         });
-        device.UpdateBindGroup(mUpsampleGroups[s], {
-            E::Uniform(0, mApplyUbos[s], sizeof(GiParamsUbo)),
-        });
+        for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+            device.UpdateBindGroup(mUpsampleGroups[fi][s], {
+                E::Uniform(0, mApplyUbos[s], sizeof(GiParamsUbo)),
+            });
+        }
     }
 }
 
@@ -536,18 +541,33 @@ void NeuralGiPass::UpdateStaticDescriptors(rhi::IRhiDevice& device, const Render
         device.UpdateBindGroup(mInfillGroups[s], infillStatic);
         device.UpdateBindGroup(mInfillGroupsFp16[s], infillStatic);
 
-        device.UpdateBindGroup(mUpsampleGroups[s], {
-            E::Texture(1, targets.depth),
-            E::Texture(2, targets.normalRoughness),
-            E::Texture(3, targets.albedo),
-            E::Texture(4, targets.aoBuffer),
-            E::Texture(5, mResolveGi),
-            E::Texture(6, mResolveNorm),
-            E::StorageTex(7, targets.sceneColor),
-            E::StorageTex(8, targets.indirectGi),
-        });
+        const rhi::TextureHandle giPlaceholder = targets.dummyBlack.IsValid() ? targets.dummyBlack : targets.sceneColor;
+        for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+            device.UpdateBindGroup(mUpsampleGroups[fi][s], {
+                E::Texture(1, targets.depth),
+                E::Texture(2, targets.normalRoughness),
+                E::Texture(3, targets.albedo),
+                E::Texture(4, targets.aoBuffer),
+                E::Texture(5, mResolveGi),
+                E::Texture(6, mResolveNorm),
+                E::StorageTex(7, targets.sceneColor),
+                E::StorageTex(8, giPlaceholder),
+            });
+            mBoundIndirectGi[fi][s] = giPlaceholder;
+        }
     }
     UpdateLightmapDescriptors(device);
+}
+
+void NeuralGiPass::Setup(RenderGraphBuilder& b, const FrameContext& fc) {
+    if (!fc.targets) return;
+    const uint32_t rw = std::max(1u, fc.targets->renderExtent.width);
+    const uint32_t rh = std::max(1u, fc.targets->renderExtent.height);
+    const rhi::TextureUsage storageUsage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
+                                           rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
+    b.CreateTransient("IndirectGI",
+                      {rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, storageUsage, "RG_IndirectGI"},
+                      rhi::ResourceState::Undefined);
 }
 
 void NeuralGiPass::OnFeaturePreFrame(FrameContext& fc) {
@@ -780,19 +800,36 @@ void NeuralGiPass::RecordGpuApply(FrameContext& fc, uint32_t slotIdx,
     fc.cmd->BindGroup(0, useFp16 ? mInfillGroupsFp16[slotIdx] : mInfillGroups[slotIdx]);
     fc.cmd->DispatchIndirect(queueBuf, 0);
 
-    fc.cmd->TransitionTexture(mResolveGi, rhi::ResourceState::ShaderRead);
-    fc.cmd->TransitionTexture(mResolveNorm, rhi::ResourceState::ShaderRead);
+    const rhi::TextureHandle indirectGiTex = fc.blackboard ? fc.blackboard->GetTexture("IndirectGI") : targets.indirectGi;
+    if (!indirectGiTex.IsValid()) {
+        return fc.Fail("NeuralGiPass: missing transient IndirectGI texture");
+    }
+    const uint32_t fi = fc.frameIndex % kMaxFramesInFlight;
+    if (mBoundIndirectGi[fi][slotIdx] != indirectGiTex) {
+        fc.device->UpdateBindGroup(mUpsampleGroups[fi][slotIdx], {
+            rhi::BindGroupEntry::StorageTex(8, indirectGiTex),
+        });
+        mBoundIndirectGi[fi][slotIdx] = indirectGiTex;
+    }
 
-    // Stage 3.3: Ultra-light Lightmass-style depth/normal-aware full-res GI apply
-    fc.cmd->TransitionTexture(targets.sceneColor, rhi::ResourceState::StorageReadWrite);
-    fc.cmd->TransitionTexture(targets.indirectGi, rhi::ResourceState::StorageReadWrite);
+    // Stage 3.3: Ultra-light Lightmass-style depth/normal-aware full-res GI apply (single batched barrier)
+    const rhi::TextureBarrierDesc preUpsampleBarriers[4] = {
+        {mResolveGi, rhi::ResourceState::ShaderRead},
+        {mResolveNorm, rhi::ResourceState::ShaderRead},
+        {targets.sceneColor, rhi::ResourceState::StorageReadWrite},
+        {indirectGiTex, rhi::ResourceState::StorageReadWrite},
+    };
+    fc.cmd->TransitionBatch(preUpsampleBarriers, 4);
 
     fc.cmd->BindComputePipeline(mUpsamplePipeline);
-    fc.cmd->BindGroup(0, mUpsampleGroups[slotIdx]);
+    fc.cmd->BindGroup(0, mUpsampleGroups[fi][slotIdx]);
     fc.cmd->Dispatch((targets.renderExtent.width + 7) / 8, (targets.renderExtent.height + 7) / 8, 1);
 
-    fc.cmd->TransitionTexture(targets.sceneColor, rhi::ResourceState::ShaderRead);
-    fc.cmd->TransitionTexture(targets.indirectGi, rhi::ResourceState::ShaderRead);
+    const rhi::TextureBarrierDesc postUpsampleBarriers[2] = {
+        {targets.sceneColor, rhi::ResourceState::ShaderRead},
+        {indirectGiTex, rhi::ResourceState::ShaderRead},
+    };
+    fc.cmd->TransitionBatch(postUpsampleBarriers, 2);
 }
 
 void NeuralGiPass::OnFeatureDestroy(rhi::IRhiDevice& device) {
@@ -812,7 +849,12 @@ void NeuralGiPass::OnFeatureDestroy(rhi::IRhiDevice& device) {
     for (auto& g : mApplyGroups) device.DestroyBindGroup(g);
     for (auto& g : mInfillGroups) device.DestroyBindGroup(g);
     for (auto& g : mInfillGroupsFp16) device.DestroyBindGroup(g);
-    for (auto& g : mUpsampleGroups) device.DestroyBindGroup(g);
+    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+        for (uint32_t s = 0; s < kSlotCount; ++s) {
+            device.DestroyBindGroup(mUpsampleGroups[fi][s]);
+            mBoundIndirectGi[fi][s] = {};
+        }
+    }
 
     device.DestroyBindGroupLayout(mPackLayout);
     device.DestroyBindGroupLayout(mFallbackLayout);

@@ -23,6 +23,8 @@ public:
     // Resource transitions & barriers (Vulkan emits explicit pipeline barriers; Metal handles hazards/barriers)
     virtual void TransitionTexture(TextureHandle tex, ResourceState newState) = 0;
     virtual void BufferBarrier(BufferHandle buf, BufferBarrierKind kind) = 0;
+    virtual void TransitionBatch(const TextureBarrierDesc* texBarriers, uint32_t texCount,
+                                 const BufferBarrierDesc* bufBarriers = nullptr, uint32_t bufCount = 0) = 0;
 
     // Intent-based GPU <-> external NPU/host runtime ownership handoff (ownership state tracked inside RHI resource)
     virtual void TransitionBufferForExternalRuntime(BufferHandle buf, bool gpuWrote = true) = 0;

@@ -1,6 +1,9 @@
 #include "passes/NeuralUpscalePass.h"
 #include "core/Log.h"
+#include "render_graph/RenderGraph.h"
 #include "scene/Camera.h"
+
+#include <algorithm>
 
 namespace mnr {
 
@@ -15,7 +18,9 @@ bool NeuralUpscalePass::Initialize(rhi::IRhiDevice& device, const RenderTargets&
     bgl.entries.push_back({7, rhi::BindingType::Sampler,        1, rhi::ShaderStage::Compute});
     mBindLayout = device.CreateBindGroupLayout(bgl);
 
-    for (auto& g : mBindGroups) g = device.CreateBindGroup({mBindLayout, {}, "NeuralUpscaleBG"});
+    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+        mBindGroups[fi] = device.CreateBindGroup({mBindLayout, {}, "NeuralUpscaleBG"});
+    }
 
     mPipeline = device.CreateComputePipeline({"neural_upscale.comp", {mBindLayout}, sizeof(PushConstants), "NSS_FP32"});
     if (!mPipeline.IsValid()) return false;
@@ -34,23 +39,26 @@ bool NeuralUpscalePass::Initialize(rhi::IRhiDevice& device, const RenderTargets&
 
 void NeuralUpscalePass::UpdateTargetDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets) {
     using E = rhi::BindGroupEntry;
-    for (int ping = 0; ping < 2; ++ping) {
-        device.UpdateBindGroup(mBindGroups[ping], {
+    const rhi::TextureHandle placeholder = targets.dummyBlack.IsValid() ? targets.dummyBlack : targets.sceneColor;
+    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+        device.UpdateBindGroup(mBindGroups[fi], {
             E::Texture(0, targets.sceneColor),
-            E::Texture(1, targets.neuralHistory[1 - ping]),
+            E::Texture(1, placeholder),
             E::Texture(2, targets.motionVectors),
             E::Texture(3, targets.depth),
             E::Texture(4, targets.normalRoughness),
-            E::StorageTex(5, targets.neuralHistory[ping]),
+            E::StorageTex(5, placeholder),
             E::Sampler(7, targets.linearSampler),
         });
+        mBoundReadHist[fi] = placeholder;
+        mBoundWriteHist[fi] = placeholder;
     }
 }
 
 void NeuralUpscalePass::BindWeightBuffer(rhi::IRhiDevice& device, rhi::BufferHandle weightBuf) {
     const uint64_t sz = device.GetBufferSize(weightBuf);
-    for (int ping = 0; ping < 2; ++ping) {
-        device.UpdateBindGroup(mBindGroups[ping], {rhi::BindGroupEntry::StorageBuf(6, weightBuf, sz)});
+    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+        device.UpdateBindGroup(mBindGroups[fi], {rhi::BindGroupEntry::StorageBuf(6, weightBuf, sz)});
     }
 }
 
@@ -58,18 +66,53 @@ void NeuralUpscalePass::OnResize(rhi::IRhiDevice& device, const RenderTargets& t
     UpdateTargetDescriptors(device, targets);
 }
 
-void NeuralUpscalePass::Execute(FrameContext& fc) {
-    auto& targets = *fc.targets;
-    const uint32_t writeIdx = targets.historyIndex;
-    rhi::TextureHandle readTex = targets.CurrentHistoryRead();
-    rhi::TextureHandle writeTex = targets.CurrentHistoryWrite();
+void NeuralUpscalePass::Setup(RenderGraphBuilder& b, const FrameContext& fc) {
+    if (!fc.targets) return;
+    const uint32_t dw = std::max(1u, fc.targets->displayExtent.width);
+    const uint32_t dh = std::max(1u, fc.targets->displayExtent.height);
+    const rhi::TextureUsage storageUsage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
+                                           rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
+    const rhi::TextureDesc histDesc0{dw, dh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, storageUsage, "RG_NeuralHist0"};
+    const rhi::TextureDesc histDesc1{dw, dh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, storageUsage, "RG_NeuralHist1"};
+    b.AcquirePersistent("Neural.History0", histDesc0, {0.0f, 0.0f, 0.0f, 1.0f}, true, false);
+    b.AcquirePersistent("Neural.History1", histDesc1, {0.0f, 0.0f, 0.0f, 1.0f}, true, false);
 
-    fc.cmd->TransitionTexture(readTex, rhi::ResourceState::ShaderRead);
-    fc.cmd->TransitionTexture(writeTex, rhi::ResourceState::StorageReadWrite);
+    const uint32_t writeIdx = fc.targets->historyIndex;
+    b.Read("SceneColor", rhi::ResourceState::ShaderRead);
+    b.Read(writeIdx == 0 ? "Neural.History1" : "Neural.History0", rhi::ResourceState::ShaderRead);
+    b.Write(writeIdx == 0 ? "Neural.History0" : "Neural.History1", rhi::ResourceState::StorageReadWrite);
+}
+
+void NeuralUpscalePass::Execute(FrameContext& fc) {
+    if (!fc.targets || !fc.blackboard || fc.frameIndex >= kMaxFramesInFlight) {
+        return fc.Fail("NeuralUpscalePass: invalid frame context");
+    }
+    auto& targets = *fc.targets;
+    const uint32_t fi = fc.frameIndex;
+    const uint32_t writeIdx = targets.historyIndex;
+    const rhi::TextureHandle readTex  = fc.blackboard->GetTexture(writeIdx == 0 ? "Neural.History1" : "Neural.History0");
+    const rhi::TextureHandle writeTex = fc.blackboard->GetTexture(writeIdx == 0 ? "Neural.History0" : "Neural.History1");
+    if (!readTex.IsValid() || !writeTex.IsValid()) {
+        return fc.Fail("NeuralUpscalePass: missing pooled neural history textures");
+    }
+    if (fc.blackboard->WasPersistentReset("Neural.History0") ||
+        fc.blackboard->WasPersistentReset("Neural.History1")) {
+        targets.historyValid = false;
+    }
+
+    if (mBoundReadHist[fi] != readTex || mBoundWriteHist[fi] != writeTex) {
+        using E = rhi::BindGroupEntry;
+        fc.device->UpdateBindGroup(mBindGroups[fi], {
+            E::Texture(1, readTex),
+            E::StorageTex(5, writeTex),
+        });
+        mBoundReadHist[fi] = readTex;
+        mBoundWriteHist[fi] = writeTex;
+    }
 
     const bool useFp16 = mPipelineFp16.IsValid() && (!fc.settings || fc.settings->useFp16Hint);
     fc.cmd->BindComputePipeline(useFp16 ? mPipelineFp16 : mPipeline);
-    fc.cmd->BindGroup(0, mBindGroups[writeIdx]);
+    fc.cmd->BindGroup(0, mBindGroups[fi]);
 
     PushConstants pc{};
     pc.renderSizeInvSize = {
@@ -99,7 +142,11 @@ void NeuralUpscalePass::Execute(FrameContext& fc) {
 void NeuralUpscalePass::Destroy(rhi::IRhiDevice& device) {
     device.DestroyPipeline(mPipeline);
     device.DestroyPipeline(mPipelineFp16);
-    for (auto& g : mBindGroups) device.DestroyBindGroup(g);
+    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+        device.DestroyBindGroup(mBindGroups[fi]);
+        mBoundReadHist[fi] = {};
+        mBoundWriteHist[fi] = {};
+    }
     device.DestroyBindGroupLayout(mBindLayout);
 }
 

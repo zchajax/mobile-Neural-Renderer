@@ -18,6 +18,7 @@ public:
 
     bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void Setup(RenderGraphBuilder& b, const FrameContext& fc) override;
     void Execute(FrameContext& fc) override;
     void Destroy(rhi::IRhiDevice& device) override;
 
@@ -31,8 +32,10 @@ private:
     void UpdateDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets);
 
     rhi::BindGroupLayoutHandle mBindLayout;
-    // 4 sets: [0..1] = source sceneColor (ping 0/1), [2..3] = source neuralOutput (ping 0/1)
-    rhi::BindGroupHandle mBindGroups[4]{};
+    rhi::BindGroupHandle mBindGroups[kMaxFramesInFlight]{};
+    rhi::TextureHandle mBoundSrc[kMaxFramesInFlight]{};
+    rhi::TextureHandle mBoundReadHist[kMaxFramesInFlight]{};
+    rhi::TextureHandle mBoundWriteHist[kMaxFramesInFlight]{};
     rhi::PipelineHandle mPipeline;
 };
 

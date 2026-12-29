@@ -1,10 +1,29 @@
 #include "passes/CompositePass.h"
 #include "core/Log.h"
 #include "render_graph/DebugViewRegistry.h"
+#include "render_graph/RenderGraph.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
 namespace mnr {
+
+namespace {
+
+const char* ResolveCompositeNeuralName(const FrameContext& fc, bool& outActive) {
+    outActive = false;
+    if (!fc.settings || !fc.targets) return nullptr;
+    if (fc.settings->neuralMode == NeuralMode::TemporalUpscale || fc.settings->enableTaa) {
+        outActive = true;
+        return (fc.targets->historyIndex == 0) ? "Neural.History0" : "Neural.History1";
+    }
+    if (fc.settings->neuralMode == NeuralMode::InlineMaterialMlp) {
+        outActive = true;
+        return "Neural.Output";
+    }
+    return nullptr;
+}
+
+} // namespace
 
 bool CompositePass::BuildPipeline(rhi::IRhiDevice& device, rhi::Format outputFormat) {
     device.DestroyPipeline(mPipeline);
@@ -37,10 +56,11 @@ bool CompositePass::Initialize(rhi::IRhiDevice& device, const RenderTargets& tar
     mBindLayout = device.CreateBindGroupLayout(bgl);
 
     for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
-        for (int s = 0; s < 3; ++s) {
-            mBindGroups[fi][s] = device.CreateBindGroup({mBindLayout, {}, "CompositeBG"});
-            mBoundCustomTex[fi][s] = {};
-        }
+        mBindGroups[fi] = device.CreateBindGroup({mBindLayout, {}, "CompositeBG"});
+        mBoundNeuralTex[fi] = {};
+        mBoundBloomTex[fi] = {};
+        mBoundIndirectGiTex[fi] = {};
+        mBoundCustomTex[fi] = {};
     }
 
     if (!mBindLayout.IsValid() || !BuildPipeline(device, outputFormat)) {
@@ -51,31 +71,28 @@ bool CompositePass::Initialize(rhi::IRhiDevice& device, const RenderTargets& tar
 }
 
 void CompositePass::UpdateDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets) {
-    rhi::TextureHandle neuralTexs[3] = {
-        targets.neuralHistory[0],
-        targets.neuralHistory[1],
-        targets.neuralOutput
-    };
+    const rhi::TextureHandle fallback = targets.dummyBlack.IsValid() ? targets.dummyBlack : targets.sceneColor;
     for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
-        for (int s = 0; s < 3; ++s) {
-            using E = rhi::BindGroupEntry;
-            device.UpdateBindGroup(mBindGroups[fi][s], {
-                E::Texture(0, targets.sceneColor),
-                E::Texture(1, neuralTexs[s]),
-                E::Texture(2, targets.albedo),
-                E::Texture(3, targets.normalRoughness),
-                E::Texture(4, targets.motionVectors),
-                E::Texture(5, targets.depth),
-                E::Texture(6, targets.bloomPing),
-                E::Texture(7, targets.indirectGi),
-                E::Texture(8, targets.aoBuffer),
-                E::Sampler(9, targets.linearSampler),
-                E::Sampler(10, targets.nearestSampler),
-                E::Texture(11, targets.referenceColor.IsValid() ? targets.referenceColor : targets.indirectGi),
-                E::Texture(12, targets.sceneColor),
-            });
-            mBoundCustomTex[fi][s] = targets.sceneColor;
-        }
+        using E = rhi::BindGroupEntry;
+        device.UpdateBindGroup(mBindGroups[fi], {
+            E::Texture(0, targets.sceneColor),
+            E::Texture(1, fallback),
+            E::Texture(2, targets.albedo),
+            E::Texture(3, targets.normalRoughness),
+            E::Texture(4, targets.motionVectors),
+            E::Texture(5, targets.depth),
+            E::Texture(6, fallback),
+            E::Texture(7, fallback),
+            E::Texture(8, targets.aoBuffer),
+            E::Sampler(9, targets.linearSampler),
+            E::Sampler(10, targets.nearestSampler),
+            E::Texture(11, targets.referenceColor.IsValid() ? targets.referenceColor : fallback),
+            E::Texture(12, targets.sceneColor),
+        });
+        mBoundNeuralTex[fi] = fallback;
+        mBoundBloomTex[fi] = fallback;
+        mBoundIndirectGiTex[fi] = fallback;
+        mBoundCustomTex[fi] = targets.sceneColor;
     }
 }
 
@@ -86,31 +103,51 @@ void CompositePass::OnResize(rhi::IRhiDevice& device, const RenderTargets& targe
     UpdateDescriptors(device, targets);
 }
 
+void CompositePass::Setup(RenderGraphBuilder& b, const FrameContext& fc) {
+    bool resolvedActive = false;
+    const char* neuralName = ResolveCompositeNeuralName(fc, resolvedActive);
+    if (resolvedActive && neuralName && b.HasResource(neuralName)) {
+        b.Read(neuralName, rhi::ResourceState::ShaderRead);
+    }
+    if (b.HasResource("Bloom.Ping")) {
+        b.Read("Bloom.Ping", rhi::ResourceState::ShaderRead);
+    }
+    if (b.HasResource("IndirectGI")) {
+        b.Read("IndirectGI", rhi::ResourceState::ShaderRead);
+    }
+    if (b.HasResource("ReferenceColor")) {
+        b.Read("ReferenceColor", rhi::ResourceState::ShaderRead);
+    }
+}
+
 void CompositePass::Execute(FrameContext& fc) {
     if (!fc.backbufferTexture.IsValid() || fc.frameIndex >= kMaxFramesInFlight) return;
     auto& targets = *fc.targets;
     const uint32_t fi = fc.frameIndex;
+    const rhi::TextureHandle fallback = targets.dummyBlack.IsValid() ? targets.dummyBlack : targets.sceneColor;
 
-    uint32_t descIdx = 2;
     bool resolvedActive = false;
-    if (fc.settings->neuralMode == NeuralMode::TemporalUpscale || fc.settings->enableTaa) {
-        descIdx = targets.historyIndex;
-        resolvedActive = true;
-    } else if (fc.settings->neuralMode == NeuralMode::InlineMaterialMlp) {
-        descIdx = 2;
-        resolvedActive = true;
-    } else {
-        fc.cmd->TransitionTexture(targets.neuralOutput, rhi::ResourceState::ShaderRead);
+    const char* neuralName = ResolveCompositeNeuralName(fc, resolvedActive);
+    rhi::TextureHandle desiredNeuralTex = fallback;
+    if (resolvedActive && neuralName && fc.blackboard) {
+        const rhi::TextureHandle h = fc.blackboard->GetTexture(neuralName);
+        if (h.IsValid()) {
+            desiredNeuralTex = h;
+        } else {
+            resolvedActive = false;
+        }
     }
 
-    if (!fc.settings->enablePostProcess || !fc.settings->enableBloom) {
-        fc.cmd->TransitionTexture(targets.bloomPing, rhi::ResourceState::ShaderRead);
+    rhi::TextureHandle desiredBloomTex = fallback;
+    if (fc.settings && fc.settings->enablePostProcess && fc.settings->enableBloom && fc.blackboard) {
+        const rhi::TextureHandle h = fc.blackboard->GetTexture("Bloom.Ping");
+        if (h.IsValid()) desiredBloomTex = h;
     }
-    if (targets.indirectGi.IsValid()) {
-        fc.cmd->TransitionTexture(targets.indirectGi, rhi::ResourceState::ShaderRead);
-    }
-    if (targets.referenceColor.IsValid()) {
-        fc.cmd->TransitionTexture(targets.referenceColor, rhi::ResourceState::ShaderRead);
+
+    rhi::TextureHandle desiredGiTex = fallback;
+    if (fc.blackboard) {
+        const rhi::TextureHandle h = fc.blackboard->GetTexture("IndirectGI");
+        if (h.IsValid()) desiredGiTex = h;
     }
 
     // Resolve optional custom published debug view (race-free per-frame-slot binding 12 update)
@@ -131,11 +168,27 @@ void CompositePass::Execute(FrameContext& fc) {
             fc.cmd->TransitionTexture(desiredCustomTex, rhi::ResourceState::ShaderRead);
         }
     }
-    if (mBoundCustomTex[fi][descIdx] != desiredCustomTex && desiredCustomTex.IsValid()) {
-        fc.device->UpdateBindGroup(mBindGroups[fi][descIdx], {
-            rhi::BindGroupEntry::Texture(12, desiredCustomTex),
-        });
-        mBoundCustomTex[fi][descIdx] = desiredCustomTex;
+
+    std::vector<rhi::BindGroupEntry> updates;
+    updates.reserve(4);
+    if (mBoundNeuralTex[fi] != desiredNeuralTex && desiredNeuralTex.IsValid()) {
+        updates.push_back(rhi::BindGroupEntry::Texture(1, desiredNeuralTex));
+        mBoundNeuralTex[fi] = desiredNeuralTex;
+    }
+    if (mBoundBloomTex[fi] != desiredBloomTex && desiredBloomTex.IsValid()) {
+        updates.push_back(rhi::BindGroupEntry::Texture(6, desiredBloomTex));
+        mBoundBloomTex[fi] = desiredBloomTex;
+    }
+    if (mBoundIndirectGiTex[fi] != desiredGiTex && desiredGiTex.IsValid()) {
+        updates.push_back(rhi::BindGroupEntry::Texture(7, desiredGiTex));
+        mBoundIndirectGiTex[fi] = desiredGiTex;
+    }
+    if (mBoundCustomTex[fi] != desiredCustomTex && desiredCustomTex.IsValid()) {
+        updates.push_back(rhi::BindGroupEntry::Texture(12, desiredCustomTex));
+        mBoundCustomTex[fi] = desiredCustomTex;
+    }
+    if (!updates.empty()) {
+        fc.device->UpdateBindGroup(mBindGroups[fi], updates);
     }
 
     rhi::RenderPassBeginDesc rp{};
@@ -150,7 +203,7 @@ void CompositePass::Execute(FrameContext& fc) {
                          static_cast<float>(targets.displayExtent.height), 0.0f, 1.0f});
     fc.cmd->SetScissor({{0, 0}, targets.displayExtent});
     fc.cmd->BindGraphicsPipeline(mPipeline);
-    fc.cmd->BindGroup(0, mBindGroups[fi][descIdx]);
+    fc.cmd->BindGroup(0, mBindGroups[fi]);
 
     PushConstants pc{};
     pc.params = {
@@ -203,10 +256,11 @@ void CompositePass::Execute(FrameContext& fc) {
 void CompositePass::Destroy(rhi::IRhiDevice& device) {
     device.DestroyPipeline(mPipeline);
     for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
-        for (int s = 0; s < 3; ++s) {
-            device.DestroyBindGroup(mBindGroups[fi][s]);
-            mBoundCustomTex[fi][s] = {};
-        }
+        device.DestroyBindGroup(mBindGroups[fi]);
+        mBoundNeuralTex[fi] = {};
+        mBoundBloomTex[fi] = {};
+        mBoundIndirectGiTex[fi] = {};
+        mBoundCustomTex[fi] = {};
     }
     device.DestroyBindGroupLayout(mBindLayout);
 }

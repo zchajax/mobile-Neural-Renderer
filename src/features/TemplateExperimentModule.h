@@ -17,7 +17,6 @@ public:
 
     void RegisterOptions(OptionRegistry& opts) override;
     bool RegisterPasses(RenderGraph& graph, const ModuleInitContext& ctx) override;
-    void OnPreFrame(FrameContext& fc) override;
     void DrawUi(const ModuleUiContext& ui) override;
     void ReportTelemetry(TelemetrySink& sink) const override;
 

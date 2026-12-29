@@ -1,5 +1,6 @@
 #include "passes/IblPass.h"
 #include "core/Log.h"
+#include "render_graph/RenderGraph.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
@@ -146,6 +147,7 @@ bool IblPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, 
 
 void IblPass::UpdateApplyDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets) {
     using E = rhi::BindGroupEntry;
+    const rhi::TextureHandle giFallback = targets.dummyBlack.IsValid() ? targets.dummyBlack : targets.sceneColor;
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
         for (uint32_t v = 0; v < kViewSlots; ++v) {
             device.UpdateBindGroup(mApplyGroups[f][v], {
@@ -154,18 +156,27 @@ void IblPass::UpdateApplyDescriptors(rhi::IRhiDevice& device, const RenderTarget
                 E::Texture(2, targets.normalRoughness),
                 E::Texture(3, targets.albedo),
                 E::Texture(4, targets.aoBuffer),
-                E::Texture(5, targets.indirectGi),
+                E::Texture(5, giFallback),
                 E::Texture(6, mPrefilteredCube),
                 E::Texture(7, mBrdfLut),
                 E::StorageTex(8, targets.sceneColor),
                 E::Sampler(9, targets.linearSampler),
             });
+            mBoundIndirectGi[f][v] = giFallback;
         }
     }
 }
 
 void IblPass::OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
     UpdateApplyDescriptors(device, targets);
+}
+
+void IblPass::Setup(RenderGraphBuilder& b, const FrameContext& fc) {
+    const bool enabled = (fc.settings == nullptr) || fc.settings->enableIbl;
+    if (!enabled) return;
+    if (b.HasResource("IndirectGI")) {
+        b.Read("IndirectGI", rhi::ResourceState::ShaderRead);
+    }
 }
 
 void IblPass::RebuildProbeIfDirty(FrameContext& fc, int lightingProfile, const glm::vec3& probeCenter) {
@@ -254,7 +265,18 @@ void IblPass::Execute(FrameContext& fc) {
     const uint32_t rh = targets.renderExtent.height;
     const glm::mat4 vp = fc.camera ? fc.camera->GetViewProjJittered() : glm::mat4(1.0f);
     const glm::vec3 camPos = fc.camera ? fc.camera->GetPosition() : glm::vec3(0.0f, 2.0f, 6.0f);
-    const bool neuralGiActive = fc.HasFlag("IndirectGI.Active");
+    const bool neuralGiActive = fc.HasFlag("IndirectGI.Active") && (fc.viewRole == RenderViewRole::Main);
+    rhi::TextureHandle desiredGiTex = targets.dummyBlack.IsValid() ? targets.dummyBlack : targets.sceneColor;
+    if (neuralGiActive && fc.blackboard) {
+        const rhi::TextureHandle giTex = fc.blackboard->GetTexture("IndirectGI");
+        if (giTex.IsValid()) desiredGiTex = giTex;
+    }
+    if (mBoundIndirectGi[fi][vi] != desiredGiTex && desiredGiTex.IsValid()) {
+        fc.device->UpdateBindGroup(mApplyGroups[fi][vi], {
+            rhi::BindGroupEntry::Texture(5, desiredGiTex),
+        });
+        mBoundIndirectGi[fi][vi] = desiredGiTex;
+    }
 
     IblApplyUboGpu ubo{};
     ubo.invViewProj = glm::inverse(vp);
@@ -292,6 +314,7 @@ void IblPass::Destroy(rhi::IRhiDevice& device) {
         for (uint32_t v = 0; v < kViewSlots; ++v) {
             device.DestroyBindGroup(mApplyGroups[f][v]);
             device.DestroyBuffer(mApplyUbos[f][v]);
+            mBoundIndirectGi[f][v] = {};
         }
     }
     device.DestroyBindGroupLayout(mGenLayout);

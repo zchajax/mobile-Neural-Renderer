@@ -75,6 +75,7 @@ id<MTLBlitCommandEncoder> MetalCommandList::EnsureBlitEncoder() {
 }
 
 void MetalCommandList::TransitionTexture(TextureHandle tex, ResourceState newState) {
+    if (newState == ResourceState::Undefined) return;
     if (auto* t = mDev.GetTexture(tex)) {
         t->state = newState;
     }
@@ -86,6 +87,33 @@ void MetalCommandList::TransitionTexture(TextureHandle tex, ResourceState newSta
 void MetalCommandList::BufferBarrier(BufferHandle /*buf*/, BufferBarrierKind /*kind*/) {
     if (mComputeEnc) {
         [mComputeEnc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+}
+
+void MetalCommandList::TransitionBatch(const TextureBarrierDesc* texBarriers, uint32_t texCount,
+                                       const BufferBarrierDesc* bufBarriers, uint32_t bufCount) {
+    if (!texBarriers) texCount = 0;
+    if (!bufBarriers) bufCount = 0;
+    if (texCount == 0 && bufCount == 0) return;
+
+    if (mRenderEnc) {
+        MNR_LOG_ERROR("MetalCommandList::TransitionBatch called inside an active render pass; ignored.");
+        return;
+    }
+
+    MTLBarrierScope scope = 0;
+    for (uint32_t i = 0; i < texCount; ++i) {
+        if (texBarriers[i].newState == ResourceState::Undefined) continue;
+        if (auto* t = mDev.GetTexture(texBarriers[i].texture)) {
+            t->state = texBarriers[i].newState;
+            scope |= MTLBarrierScopeTextures;
+        }
+    }
+    if (bufCount > 0) {
+        scope |= MTLBarrierScopeBuffers;
+    }
+    if (mComputeEnc && scope != 0) {
+        [mComputeEnc memoryBarrierWithScope:scope];
     }
 }
 

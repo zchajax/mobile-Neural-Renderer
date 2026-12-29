@@ -23,6 +23,7 @@ public:
     glm::vec4 GetDebugColor() const override { return {0.95f, 0.68f, 0.15f, 1.0f}; }
 
     bool IsEnabled(const FrameContext& fc) const override;
+    void Setup(RenderGraphBuilder& b, const FrameContext& fc) override;
     static bool SceneHasGiModel(ScenePreset preset);
     bool HasUv2Lightmap() const { return mHasUv2Lightmap; }
     uint32_t GetLightmapRes() const { return mLightmapRes; }
@@ -102,7 +103,8 @@ private:
     std::array<rhi::BindGroupHandle, kSlotCount> mApplyGroups{};
     std::array<rhi::BindGroupHandle, kSlotCount> mInfillGroups{};
     std::array<rhi::BindGroupHandle, kSlotCount> mInfillGroupsFp16{};
-    std::array<rhi::BindGroupHandle, kSlotCount> mUpsampleGroups{};
+    rhi::BindGroupHandle mUpsampleGroups[kMaxFramesInFlight][kSlotCount]{};
+    rhi::TextureHandle mBoundIndirectGi[kMaxFramesInFlight][kSlotCount]{};
 
     rhi::PipelineHandle mPackPipeline;
     rhi::PipelineHandle mFallbackPipeline;

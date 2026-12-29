@@ -15,6 +15,8 @@ class NeuralWeightBank;
 class NeuralRuntimeManager;
 class NeuralJobScheduler;
 class DebugViewRegistry;
+class ResourceBlackboard;
+class RenderGraphBuilder;
 
 // Validate the full descriptor range. A valid allocation need not be mapped, and
 // UpdateBuffer's staging fallback requires TransferDst, which upload buffers lack.
@@ -57,8 +59,11 @@ struct RenderTargets {
 
     // Mobile Quarter-Resolution Bloom Ping-Pong Buffers
     rhi::Extent2D bloomExtent{320, 180};
-    rhi::TextureHandle bloomPing;        // R16G16B16A16_Float
-    rhi::TextureHandle bloomPong;        // R16G16B16A16_Float
+    rhi::TextureHandle bloomPing;        // Non-owning cached handle from TransientTexturePool ("Bloom.Ping")
+    rhi::TextureHandle bloomPong;        // Non-owning cached handle from TransientTexturePool ("Bloom.Pong")
+
+    // Always-valid 4x4 RGBA16F black fallback texture (128 B) for disabled optional pass bindings
+    rhi::TextureHandle dummyBlack;
 
     // Shared samplers
     rhi::SamplerHandle linearSampler;
@@ -97,6 +102,7 @@ struct FrameContext {
     NeuralRuntimeManager* neuralRuntime = nullptr;
     NeuralJobScheduler* neuralScheduler = nullptr;
     DebugViewRegistry* debugViews = nullptr;
+    ResourceBlackboard* blackboard = nullptr;
 
     // Semantic inter-pass frame flags (eliminates cross-pass #include coupling, e.g. "IndirectGI.Active")
     std::unordered_set<std::string> semanticFlags;
@@ -153,6 +159,10 @@ public:
     // Returns false if any mandatory GPU pipeline or resource failed to initialize.
     virtual bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) = 0;
     virtual void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) = 0;
+
+    // Optional declarative RenderGraph v2 setup phase (transient/persistent resource & barrier declarations).
+    // Legacy passes leave this empty and continue operating with zero changes.
+    virtual void Setup(RenderGraphBuilder& /*builder*/, const FrameContext& /*fc*/) {}
 
     virtual void Execute(FrameContext& fc) = 0;
     virtual void Destroy(rhi::IRhiDevice& device) = 0;

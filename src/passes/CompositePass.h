@@ -11,6 +11,7 @@ public:
 
     bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void Setup(RenderGraphBuilder& b, const FrameContext& fc) override;
     void Execute(FrameContext& fc) override;
     void Destroy(rhi::IRhiDevice& device) override;
 
@@ -27,9 +28,12 @@ private:
 
     rhi::Format mCurrentFormat = rhi::Format::Undefined;
     rhi::BindGroupLayoutHandle mBindLayout;
-    // Per-frame-slot sets: [frameIndex][0=neuralHistory0, 1=neuralHistory1, 2=neuralOutput]
-    rhi::BindGroupHandle mBindGroups[kMaxFramesInFlight][3]{};
-    rhi::TextureHandle mBoundCustomTex[kMaxFramesInFlight][3]{};
+    // Per-frame-slot bind group (bindings 1/6/7/12 dynamically follow blackboard / DebugViewRegistry handles)
+    rhi::BindGroupHandle mBindGroups[kMaxFramesInFlight]{};
+    rhi::TextureHandle mBoundNeuralTex[kMaxFramesInFlight]{};
+    rhi::TextureHandle mBoundBloomTex[kMaxFramesInFlight]{};
+    rhi::TextureHandle mBoundIndirectGiTex[kMaxFramesInFlight]{};
+    rhi::TextureHandle mBoundCustomTex[kMaxFramesInFlight]{};
     rhi::PipelineHandle mPipeline;
 };
 

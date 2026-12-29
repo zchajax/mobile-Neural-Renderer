@@ -289,6 +289,17 @@ using BindGroupLayoutHandle = Handle<BindGroupLayoutTag>;
 using BindGroupHandle       = Handle<BindGroupTag>;
 using PipelineHandle        = Handle<PipelineTag>;
 
+// Batched barrier descriptors for ICommandList::TransitionBatch (Vulkan single vkCmdPipelineBarrier / Metal parity)
+struct TextureBarrierDesc {
+    TextureHandle texture;
+    ResourceState newState = ResourceState::ShaderRead;
+};
+
+struct BufferBarrierDesc {
+    BufferHandle buffer;
+    BufferBarrierKind kind = BufferBarrierKind::ComputeWriteToComputeRead;
+};
+
 // ============================================================================
 // Resource & Pipeline Descriptors
 // ============================================================================

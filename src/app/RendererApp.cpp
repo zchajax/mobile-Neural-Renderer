@@ -329,16 +329,13 @@ void RendererApp::CreateRenderTargets(rhi::Extent2D displayExtent, float renderS
                                            rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
 
     mTargets.sceneColor = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, sceneColorUsage, "RT_SceneColor"});
-    mTargets.indirectGi = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, storageUsage, "RT_IndirectGI"});
     mTargets.albedo = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R8G8B8A8_Unorm, colorUsage, "RT_Albedo"});
     mTargets.normalRoughness = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, colorUsage, "RT_NormalRoughness"});
     mTargets.motionVectors = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, colorUsage, "RT_MotionVectorsUv2"});
     mTargets.depth = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::D32_Float,
                                              rhi::TextureUsage::DepthStencil | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc,
                                              "RT_Depth"});
-    mTargets.aoRaw = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R8_Unorm, storageUsage, "RT_GtaoRaw"});
     mTargets.aoBuffer = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R8_Unorm, storageUsage, "RT_GtaoDenoised"});
-    mTargets.aoHistory = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R8_Unorm, storageUsage, "RT_GtaoHistory"});
 
     uint32_t shadowRes = static_cast<uint32_t>(std::clamp(mSettings.shadowResolution, 512, 2048));
     mTargets.shadowExtent = {shadowRes, shadowRes};
@@ -349,44 +346,36 @@ void RendererApp::CreateRenderTargets(rhi::Extent2D displayExtent, float renderS
     uint32_t bw = std::max(32u, displayExtent.width / 4);
     uint32_t bh = std::max(32u, displayExtent.height / 4);
     mTargets.bloomExtent = {bw, bh};
-    mTargets.bloomPing = mDevice->CreateTexture({bw, bh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, storageUsage, "RT_BloomPing"});
-    mTargets.bloomPong = mDevice->CreateTexture({bw, bh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, storageUsage, "RT_BloomPong"});
 
-    for (int i = 0; i < 2; ++i) {
-        mTargets.neuralHistory[i] = mDevice->CreateTexture({
-            displayExtent.width, displayExtent.height, 1, 1, rhi::TextureType::Tex2D,
-            rhi::Format::R16G16B16A16_Float, storageUsage, i == 0 ? "RT_NeuralHist0" : "RT_NeuralHist1"
-        });
-    }
-    mTargets.neuralOutput = mDevice->CreateTexture({
-        displayExtent.width, displayExtent.height, 1, 1, rhi::TextureType::Tex2D,
-        rhi::Format::R16G16B16A16_Float, storageUsage, "RT_NeuralOutput"
-    });
+    // Tiny 4x4 RGBA16F black fallback (128 B) for disabled optional pass bindings;
+    // GTAO Raw/History, Bloom Ping/Pong, IndirectGI, and Neural History/Output are allocated on-demand by TransientTexturePool (0 B when off).
+    mTargets.dummyBlack = mDevice->CreateTexture({4, 4, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, storageUsage, "RT_DummyBlack"});
+    mTargets.aoRaw = {};
+    mTargets.aoHistory = {};
+    mTargets.bloomPing = {};
+    mTargets.bloomPong = {};
+    mTargets.indirectGi = {};
+    mTargets.neuralHistory[0] = {};
+    mTargets.neuralHistory[1] = {};
+    mTargets.neuralOutput = {};
 
     mTargets.backbufferCopy = mDevice->IsHeadless() ? mDevice->GetHeadlessBackbuffer() : rhi::TextureHandle{};
 
     mDevice->ImmediateSubmit([&](rhi::ICommandList& cmd) {
-        rhi::TextureHandle zeroImgs[6] = {
-            mTargets.neuralHistory[0], mTargets.neuralHistory[1], mTargets.neuralOutput,
-            mTargets.bloomPing, mTargets.bloomPong, mTargets.indirectGi
-        };
-        for (auto im : zeroImgs) {
-            cmd.ClearColorTexture(im, {0.0f, 0.0f, 0.0f, 1.0f});
-            cmd.TransitionTexture(im, rhi::ResourceState::ShaderRead);
-        }
-        rhi::TextureHandle aoImgs[3] = {mTargets.aoRaw, mTargets.aoBuffer, mTargets.aoHistory};
-        for (auto im : aoImgs) {
-            cmd.ClearColorTexture(im, {1.0f, 1.0f, 1.0f, 1.0f});
-            cmd.TransitionTexture(im, rhi::ResourceState::ShaderRead);
-        }
+        cmd.ClearColorTexture(mTargets.dummyBlack, {0.0f, 0.0f, 0.0f, 1.0f});
+        cmd.ClearColorTexture(mTargets.aoBuffer, {1.0f, 1.0f, 1.0f, 1.0f});
         cmd.ClearDepthTexture(mTargets.shadowMap, 1.0f);
-        cmd.TransitionTexture(mTargets.shadowMap, rhi::ResourceState::ShaderRead);
+        const rhi::TextureBarrierDesc initBarriers[3] = {
+            {mTargets.dummyBlack, rhi::ResourceState::ShaderRead},
+            {mTargets.aoBuffer, rhi::ResourceState::ShaderRead},
+            {mTargets.shadowMap, rhi::ResourceState::ShaderRead},
+        };
+        cmd.TransitionBatch(initBarriers, 3);
     });
 
     mTargets.historyIndex = 0;
     mTargets.historyValid = false;
     mTargets.aoHistoryValid = false;
-    mIndirectGiHasData = false;
     EnsureReferenceColorTarget();
 }
 
@@ -424,22 +413,24 @@ bool RendererApp::EnsureReferenceColorTarget() {
 void RendererApp::DestroyRenderTargets() {
     if (!mDevice) return;
     mDevice->DestroyTexture(mTargets.sceneColor);
-    mDevice->DestroyTexture(mTargets.indirectGi);
     mDevice->DestroyTexture(mTargets.referenceColor);
     mReferenceColorFullRes = false;
     mDevice->DestroyTexture(mTargets.albedo);
     mDevice->DestroyTexture(mTargets.normalRoughness);
     mDevice->DestroyTexture(mTargets.motionVectors);
     mDevice->DestroyTexture(mTargets.depth);
-    mDevice->DestroyTexture(mTargets.aoRaw);
     mDevice->DestroyTexture(mTargets.aoBuffer);
-    mDevice->DestroyTexture(mTargets.aoHistory);
     mDevice->DestroyTexture(mTargets.shadowMap);
-    mDevice->DestroyTexture(mTargets.bloomPing);
-    mDevice->DestroyTexture(mTargets.bloomPong);
-    mDevice->DestroyTexture(mTargets.neuralHistory[0]);
-    mDevice->DestroyTexture(mTargets.neuralHistory[1]);
-    mDevice->DestroyTexture(mTargets.neuralOutput);
+    mDevice->DestroyTexture(mTargets.dummyBlack);
+    // Pool-owned handles are destroyed via RenderGraph::PurgeTransientPool / DestroyAll
+    mTargets.aoRaw = {};
+    mTargets.aoHistory = {};
+    mTargets.bloomPing = {};
+    mTargets.bloomPong = {};
+    mTargets.indirectGi = {};
+    mTargets.neuralHistory[0] = {};
+    mTargets.neuralHistory[1] = {};
+    mTargets.neuralOutput = {};
     mTargets.backbufferCopy = {};
 }
 
@@ -507,6 +498,7 @@ bool RendererApp::HandlePendingResizeOrScaleChange() {
         mAppliedGiGridScaleMode = desiredGiGrid;
     }
 
+    mGraph.PurgeTransientPool(*mDevice);
     CreateRenderTargets(displayExtent, mAppliedRenderScale);
     mCamera.SetAspect(static_cast<float>(displayExtent.width) / static_cast<float>(displayExtent.height));
     mGraph.ResizeAll(*mDevice, mTargets, outFmt);
@@ -1123,13 +1115,6 @@ void RendererApp::RenderFrame() {
     cmd->ResetTimestamps(fi, mFrameNumber);
 
     const bool giActive = mGiPass && mGiPass->IsEnabled(fc);
-    if (giActive) {
-        mIndirectGiHasData = true;
-    } else if (mIndirectGiHasData) {
-        cmd->ClearColorTexture(mTargets.indirectGi, {0.0f, 0.0f, 0.0f, 1.0f});
-        cmd->TransitionTexture(mTargets.indirectGi, rhi::ResourceState::ShaderRead);
-        mIndirectGiHasData = false;
-    }
 
     if (!mGraph.ExecuteAll(fc)) {
         MNR_LOG_ERROR("RendererApp::RenderFrame: RenderGraph aborted mid-frame; cleaning up frame state");
@@ -1248,6 +1233,7 @@ void RendererApp::RenderFrame() {
             const auto mem = mScene.GetTexLabMemoryBreakdown();
             mTelemetry.RecordMemory("TexLab", "resident", mem.totalResidentTexLabVramBytes);
         }
+        mGraph.ReportTelemetry(mTelemetry);
         mModules.ReportAllTelemetry(mTelemetry);
     }
 

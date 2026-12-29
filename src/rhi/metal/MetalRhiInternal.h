@@ -69,6 +69,8 @@ public:
 
     void TransitionTexture(TextureHandle tex, ResourceState newState) override;
     void BufferBarrier(BufferHandle buf, BufferBarrierKind kind) override;
+    void TransitionBatch(const TextureBarrierDesc* texBarriers, uint32_t texCount,
+                         const BufferBarrierDesc* bufBarriers = nullptr, uint32_t bufCount = 0) override;
     void TransitionBufferForExternalRuntime(BufferHandle buf, bool gpuWrote = true) override;
     void TransitionBufferForGpu(BufferHandle buf, bool hostWrote = true) override;
 

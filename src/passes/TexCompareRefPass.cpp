@@ -24,6 +24,12 @@ bool TexCompareRefPass::Initialize(rhi::IRhiDevice& /*device*/, const RenderTarg
 
 void TexCompareRefPass::OnResize(rhi::IRhiDevice& /*device*/, const RenderTargets& /*targets*/, rhi::Format /*outputFormat*/) {}
 
+void TexCompareRefPass::Setup(RenderGraphBuilder& b, const FrameContext& fc) {
+    if (mGtaoPass && mGtaoPass->IsEnabled(fc)) {
+        mGtaoPass->Setup(b, fc);
+    }
+}
+
 void TexCompareRefPass::Execute(FrameContext& fc) {
     auto& targets = *fc.targets;
 
@@ -47,8 +53,11 @@ void TexCompareRefPass::Execute(FrameContext& fc) {
     }
 
     fc.cmd->CopyTexture(targets.sceneColor, targets.referenceColor, targets.renderExtent);
-    fc.cmd->TransitionTexture(targets.sceneColor, rhi::ResourceState::ShaderRead);
-    fc.cmd->TransitionTexture(targets.referenceColor, rhi::ResourceState::ShaderRead);
+    const rhi::TextureBarrierDesc endBarriers[2] = {
+        {targets.sceneColor, rhi::ResourceState::ShaderRead},
+        {targets.referenceColor, rhi::ResourceState::ShaderRead},
+    };
+    fc.cmd->TransitionBatch(endBarriers, 2);
 }
 
 void TexCompareRefPass::Destroy(rhi::IRhiDevice& /*device*/) {}
