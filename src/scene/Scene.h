@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scene/Mesh.h"
+#include "scene/DynamicGiLab.h"
 #include "scene/LightmapAtlas.h"
 #include "neural/NtcDecoder.h"
 #include "rhi/Rhi.h"
@@ -122,6 +123,7 @@ public:
 
     void Update(float dt, bool animate);
     void SetDeterministicTime(float timeSec);
+    void ApplyDynamicGiLabState(const LabState& now);
     void Destroy(rhi::IRhiDevice& device);
 
     const std::vector<GpuMesh>& GetMeshes() const { return mMeshes; }
@@ -160,6 +162,7 @@ private:
     void BuildSponzaAtriumScene(rhi::IRhiDevice& device);
     void BuildMaterialGalleryScene(rhi::IRhiDevice& device);
     void BuildTextureCompressionLabScene(rhi::IRhiDevice& device, bool texBudgetMode, bool preloadRawReference);
+    void BuildDynamicGiLabScene(rhi::IRhiDevice& device);
     void LogTexLabExecutionTrace() const;
 
     uint32_t UploadMesh(rhi::IRhiDevice& device, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices);

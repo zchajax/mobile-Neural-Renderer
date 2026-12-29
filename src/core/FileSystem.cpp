@@ -6,6 +6,13 @@
 #include <fstream>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <direct.h>
 #include <sys/stat.h>
 #else
@@ -126,6 +133,33 @@ bool FileSystem::WriteBinary(const std::string& path, const void* data, size_t s
 
 bool FileSystem::WriteText(const std::string& path, const std::string& text) {
     return WriteBinary(path, text.data(), text.size());
+}
+
+bool FileSystem::WriteBinaryAtomic(const std::string& path, const void* data, size_t sizeBytes) {
+    const std::string tmpPath = path + ".tmp";
+    if (!WriteBinary(tmpPath, data, sizeBytes)) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+#if defined(_WIN32)
+    if (!MoveFileExA(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        MNR_LOG_ERROR("Atomic MoveFileExA failed (err=%lu): %s -> %s",
+                      static_cast<unsigned long>(GetLastError()), tmpPath.c_str(), path.c_str());
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+#else
+    if (std::rename(tmpPath.c_str(), path.c_str()) != 0) {
+        MNR_LOG_ERROR("Atomic rename failed: %s -> %s", tmpPath.c_str(), path.c_str());
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+#endif
+    return true;
+}
+
+bool FileSystem::WriteTextAtomic(const std::string& path, const std::string& text) {
+    return WriteBinaryAtomic(path, text.data(), text.size());
 }
 
 bool FileSystem::EnsureDirectory(const std::string& dirPath) {

@@ -40,6 +40,7 @@ set(MNR_CORE_SOURCES
     src/rhi/RhiTypes.cpp
     src/render_graph/RenderGraph.cpp
     src/scene/Camera.cpp
+    src/scene/DynamicGiLab.cpp
     src/scene/Scene.cpp
     src/neural/NeuralWeightBank.cpp
     src/neural/NeuralJobScheduler.cpp
@@ -51,6 +52,7 @@ set(MNR_CORE_SOURCES
     src/passes/ShadowMapPass.cpp
     src/passes/TexCompareRefPass.cpp
     src/passes/GBufferPbrPass.cpp
+    src/passes/LabDirectPass.cpp
     src/passes/GtaoPass.cpp
     src/passes/NeuralFeaturePass.cpp
     src/passes/NeuralGiPass.cpp
@@ -62,6 +64,7 @@ set(MNR_CORE_SOURCES
     src/passes/BloomPass.cpp
     src/passes/CompositePass.cpp
     src/research/DatasetDumper.cpp
+    src/research/LabCapture.cpp
     src/research/BenchmarkRunner.cpp
     src/app/RendererApp.cpp
 )

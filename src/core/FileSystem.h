@@ -25,6 +25,8 @@ public:
     static bool ReadBinary(const std::string& path, std::vector<uint8_t>& outData);
     static bool WriteBinary(const std::string& path, const void* data, size_t sizeBytes);
     static bool WriteText(const std::string& path, const std::string& text);
+    static bool WriteBinaryAtomic(const std::string& path, const void* data, size_t sizeBytes);
+    static bool WriteTextAtomic(const std::string& path, const std::string& text);
     static bool EnsureDirectory(const std::string& dirPath);
     static std::string JoinPath(const std::string& a, const std::string& b);
 };

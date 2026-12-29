@@ -17,6 +17,10 @@ public:
     void SetAspect(float aspect);
     // Positions camera orbiting 'target' at 'distance' with initial spherical angles, then derives clean UE look angles
     void SetTarget(const glm::vec3& target, float distance, float orbitYawDeg, float orbitPitchDeg);
+    // Exact lookAt pose setter for calibrated DynamicGI_Lab cameras (preserves prevVP when resetHistory == false)
+    void SetLookAtPose(const glm::vec3& eye, const glm::vec3& target, bool resetHistory,
+                       const glm::vec3& up = {0.0f, 1.0f, 0.0f},
+                       float fovYDeg = 50.0f, float nearPlane = 0.1f, float farPlane = 200.0f);
 
     // UE Viewport controls (+deltaYaw = look/turn RIGHT, +deltaPitch = look UP)
     void RotateLook(float deltaYawDeg, float deltaPitchDeg);
@@ -86,6 +90,9 @@ private:
     glm::mat4 mPrevViewProjUnjittered{1.0f};
     glm::vec2 mJitterUv{0.0f};
     glm::vec2 mJitterPixels{0.0f};
+    bool mUseExactLookAt = false;
+    glm::vec3 mExactTarget{0.0f, 1.4f, 0.0f};
+    glm::vec3 mExactUp{0.0f, 1.0f, 0.0f};
     bool mFirstFrame = true;
 };
 

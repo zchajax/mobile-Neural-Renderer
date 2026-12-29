@@ -6,6 +6,11 @@
 
 namespace mnr {
 
+bool ShadowMapPass::IsEnabled(const FrameContext& fc) const {
+    if (fc.scene && fc.scene->GetPreset() == ScenePreset::DynamicGiLab) return false;
+    return fc.settings && fc.settings->enableShadows;
+}
+
 void ShadowMapPass::UpdateSceneLighting(const Scene& scene, const RenderSettings& settings, RenderTargets& targets) {
     glm::vec3 target(0.0f, 1.5f, 0.0f);
     float halfExtent = 8.5f;
@@ -67,6 +72,15 @@ void ShadowMapPass::UpdateSceneLighting(const Scene& scene, const RenderSettings
             zFar = 32.0f;
             camBackDist = 15.0f;
             break;
+        case ScenePreset::DynamicGiLab:
+            // Calibrated DynamicGI_Lab studio: strictly zero sun/sky/background energy and finite identity lightViewProj
+            targets.lightDir = glm::vec3(0.0f, 1.0f, 0.0f);
+            targets.sunRadiance = glm::vec3(0.0f);
+            targets.skyRadiance = glm::vec3(0.0f);
+            targets.skyClearColor = glm::vec3(0.0f);
+            targets.effectiveTodHour = 12.0f;
+            targets.lightViewProj = glm::mat4(1.0f);
+            return;
         case ScenePreset::SubPixelStress_NSS:
         default:
             targets.lightDir = useTod ? tod.sunDir : glm::normalize(glm::vec3(0.48f, 0.82f, 0.42f));
@@ -83,7 +97,10 @@ void ShadowMapPass::UpdateSceneLighting(const Scene& scene, const RenderSettings
     }
 
     glm::vec3 lightPos = target + targets.lightDir * camBackDist;
-    glm::mat4 view = glm::lookAt(lightPos, target, glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::vec3 upVec = (std::abs(targets.lightDir.y) > 0.99f)
+                                ? glm::vec3(0.0f, 0.0f, 1.0f)
+                                : glm::vec3(0.0f, 1.0f, 0.0f);
+    glm::mat4 view = glm::lookAt(lightPos, target, upVec);
     glm::mat4 proj = glm::orthoRH_ZO(-halfExtent, halfExtent, -halfExtent, halfExtent, zNear, zFar);
     proj[1][1] *= -1.0f; // Vulkan Y-down clip space (matched by SPIRV-Cross --flip-vert-y on Metal)
     targets.lightViewProj = proj * view;

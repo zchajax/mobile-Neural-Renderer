@@ -166,7 +166,8 @@ void ImGuiOverlay::BeginFrame(rhi::IRhiDevice& device, rhi::Extent2D displayExte
 }
 
 void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSettings& settings,
-                                      const NeuralWeightBank& weights, const UiTelemetry& t) {
+                                      const NeuralWeightBank& weights, const UiTelemetry& t,
+                                      LabControls* labControls) {
 #if defined(MNR_ENABLE_IMGUI)
     mWindowRects.clear();
     if (!mInitialized || !settings.showImGui) return;
@@ -174,6 +175,31 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
     const float pad = 10.0f * mUiScale;
     const float w = static_cast<float>(t.displayExtent.width);
     const float h = static_cast<float>(t.displayExtent.height);
+
+    // Unified built-in scene list shared by Top HUD cycle button and Scene dropdown (skips CustomGltf in cycle)
+    struct SceneMenuEntry {
+        ScenePreset preset;
+        const char* shortName;
+        const char* displayName;
+    };
+    static const SceneMenuEntry kBuiltInScenes[] = {
+        {ScenePreset::SubPixelStress_NSS,      "NSS",     "1: SubPixel Stress (NSS / Siemens Star)"},
+        {ScenePreset::CornellBox_GI,           "Cornell", "2: Cornell Box (GI / Area Light / Glass)"},
+        {ScenePreset::SponzaAtrium_MultiLight, "Sponza",  "3: Sponza Atrium (Multi-Light / Occlusion)"},
+        {ScenePreset::MaterialGallery_NTC,     "PBR",     "4: Material Gallery (5x5 PBR Spheres)"},
+        {ScenePreset::TextureCompressionLab,   "TexLab",  "5: Texture Compression Lab (12x CC0 PBR)"},
+        {ScenePreset::DynamicGiLab,            "GILab",   "6: DynamicGI_Lab (Calibrated Dynamic GI)"},
+    };
+    constexpr int kBuiltInSceneCount = static_cast<int>(sizeof(kBuiltInScenes) / sizeof(kBuiltInScenes[0]));
+    int curBuiltInIdx = -1;
+    const char* curShort = "glTF";
+    for (int i = 0; i < kBuiltInSceneCount; ++i) {
+        if (kBuiltInScenes[i].preset == settings.scenePreset) {
+            curBuiltInIdx = i;
+            curShort = kBuiltInScenes[i].shortName;
+            break;
+        }
+    }
 
     // =========================================================================
     // 1. Compact Top Floating HUD Bar (Thumb-friendly on Mobile, clean on 4K)
@@ -201,12 +227,11 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
             settings.enableLoupe = !settings.enableLoupe;
         }
         ImGui::SameLine();
-        const char* sceneShort[6] = {"NSS", "Cornell", "Sponza", "PBR", "TexLab", "glTF"};
-        int sIdx = static_cast<int>(settings.scenePreset);
         char sceneBtn[48];
-        std::snprintf(sceneBtn, sizeof(sceneBtn), "Scene: %s", sceneShort[(sIdx >= 0 && sIdx < 6) ? sIdx : 0]);
+        std::snprintf(sceneBtn, sizeof(sceneBtn), "Scene: %s", curShort);
         if (ImGui::Button(sceneBtn)) {
-            settings.scenePreset = static_cast<ScenePreset>((sIdx + 1) % 5);
+            int nextIdx = (curBuiltInIdx >= 0) ? ((curBuiltInIdx + 1) % kBuiltInSceneCount) : 0;
+            settings.scenePreset = kBuiltInScenes[nextIdx].preset;
             settings.requestSceneSwitch = true;
         }
         ImGui::SameLine();
@@ -731,16 +756,17 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
 
                 // ---------------- TAB 3: SCENE & CAMERA ----------------
                 if (ImGui::BeginTabItem("Scene")) {
-                    const char* scenePresets[] = {
-                        "1: SubPixel Stress (NSS / Siemens Star)",
-                        "2: Cornell Box (GI / Area Light / Glass)",
-                        "3: Sponza Atrium (Multi-Light / Occlusion)",
-                        "4: Material Gallery (5x5 PBR Spheres)",
-                        "5: Texture Compression Lab (12x CC0 PBR)"
+                    const char* sceneLabels[6] = {
+                        kBuiltInScenes[0].displayName,
+                        kBuiltInScenes[1].displayName,
+                        kBuiltInScenes[2].displayName,
+                        kBuiltInScenes[3].displayName,
+                        kBuiltInScenes[4].displayName,
+                        kBuiltInScenes[5].displayName
                     };
-                    int sIdx = std::clamp(static_cast<int>(settings.scenePreset), 0, 4);
-                    if (ImGui::Combo("Scene Preset", &sIdx, scenePresets, 5)) {
-                        settings.scenePreset = static_cast<ScenePreset>(sIdx);
+                    int sIdx = (curBuiltInIdx >= 0) ? curBuiltInIdx : 0;
+                    if (ImGui::Combo("Scene Preset", &sIdx, sceneLabels, kBuiltInSceneCount)) {
+                        settings.scenePreset = kBuiltInScenes[std::clamp(sIdx, 0, kBuiltInSceneCount - 1)].preset;
                         settings.requestSceneSwitch = true;
                     }
                     if (settings.scenePreset == ScenePreset::CustomGltf) {
@@ -766,7 +792,7 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
                     if (!mIsMobileUi) {
                         ImGui::Separator();
                         ImGui::TextWrapped("UE Controls: RMB/LMB Look | Alt+LMB Orbit | Alt+RMB Zoom | MMB Pan | WASD+QE Fly (Shift Fast) | RMB+Wheel Speed | F Focus");
-                        ImGui::TextDisabled("Hotkeys: 1-5 Scene | V Split | Z Loupe | H HUD");
+                        ImGui::TextDisabled("Hotkeys: 1-6 Scene | V Split | Z Loupe | H HUD");
                     } else {
                         ImGui::Separator();
                         ImGui::TextDisabled("Touch: Left Pad = Walk | Right Screen = Look");
@@ -839,6 +865,98 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
                     if (ImGui::Button("Dump G-Buffer Dataset")) settings.requestDatasetDump = true;
                     ImGui::SameLine();
                     if (ImGui::Button("Screenshot PNG")) settings.requestScreenshot = true;
+                    ImGui::EndTabItem();
+                }
+
+                // ---------------- TAB 5: DYNAMIC GI LAB (M1-M3 Calibration) ----------------
+                if (labControls && settings.scenePreset == ScenePreset::DynamicGiLab && ImGui::BeginTabItem("GI Lab")) {
+                    const auto& allCases = GetSupportedLabCaseNames();
+                    int caseIdx = 0;
+                    for (size_t i = 0; i < allCases.size(); ++i) {
+                        if (allCases[i] == labControls->caseName) { caseIdx = static_cast<int>(i); break; }
+                    }
+                    if (ImGui::BeginCombo("Case", labControls->caseName.c_str())) {
+                        for (size_t i = 0; i < allCases.size(); ++i) {
+                            bool sel = (static_cast<int>(i) == caseIdx);
+                            if (ImGui::Selectable(allCases[i].c_str(), sel)) {
+                                labControls->caseName = allCases[i];
+                                labControls->manualOverride = false;
+                                labControls->requestReset = true;
+                            }
+                            if (sel) ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+
+                    if (ImGui::Button(labControls->playing ? "Pause" : "Play")) {
+                        labControls->playing = !labControls->playing;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("-1")) { labControls->playing = false; labControls->requestStepDelta = -1; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("+1")) { labControls->playing = false; labControls->requestStepDelta = +1; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Reset")) { labControls->requestReset = true; }
+
+                    int lf = static_cast<int>(labControls->logicalFrame);
+                    if (ImGui::SliderInt("Frame", &lf, 0, static_cast<int>(LabControls::kSequenceLength - 1))) {
+                        labControls->playing = false;
+                        labControls->logicalFrame = static_cast<uint32_t>(std::clamp(lf, 0, static_cast<int>(LabControls::kSequenceLength - 1)));
+                    }
+                    ImGui::Checkbox("Lock Camera", &labControls->lockCamera);
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Cold History", &labControls->forceColdHistory);
+                    ImGui::Checkbox("Calibrate (Pure D)", &labControls->calibrateMode);
+
+                    if (ImGui::CollapsingHeader("Geometry & Lights (Manual)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        if (ImGui::SliderFloat("Door Open", &labControls->manualDoorOpen, 0.0f, 1.0f, "%.3f")) {
+                            labControls->manualOverride = true;
+                            labControls->playing = false;
+                        }
+                        if (ImGui::Checkbox("Maze Partition (ID 21)", &labControls->manualPartition)) {
+                            labControls->manualOverride = true;
+                        }
+                        if (ImGui::Checkbox("L0 Exterior", &labControls->manualLight0Enabled)) {
+                            labControls->manualOverride = true;
+                        }
+                        if (labControls->manualLight0Enabled) {
+                            if (ImGui::SliderFloat("L0 Scale", &labControls->manualLight0Scale, 0.0f, 3.0f, "%.2f")) {
+                                labControls->manualOverride = true;
+                            }
+                            if (ImGui::DragFloat3("L0 Pos", &labControls->manualLight0Pos.x, 0.05f, -3.8f, 6.2f, "%.2f")) {
+                                labControls->manualOverride = true;
+                            }
+                        }
+                        if (ImGui::SmallButton("L0=0")) { labControls->manualOverride = true; labControls->manualLight0Scale = 0.0f; }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("L0=1x")) { labControls->manualOverride = true; labControls->manualLight0Enabled = true; labControls->manualLight0Scale = 1.0f; }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("L0=2x")) { labControls->manualOverride = true; labControls->manualLight0Enabled = true; labControls->manualLight0Scale = 2.0f; }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Script Mode")) { labControls->manualOverride = false; }
+                    }
+
+                    if (ImGui::CollapsingHeader("Inspect & Capture", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        const char* inspNames[] = {
+                            "Lit Linear rho*(D+G)", "Direct D (E/pi)", "Indirect G (Solver)",
+                            "Object ID (R32_Uint)", "World Normal", "Reversed-Z Depth", "Linear Albedo"
+                        };
+                        int im = static_cast<int>(labControls->inspectMode);
+                        if (ImGui::Combo("Lab Inspect", &im, inspNames, 7)) {
+                            labControls->inspectMode = static_cast<LabInspectMode>(im);
+                        }
+                        if (ImGui::Button("Capture Current Frame")) {
+                            labControls->requestCaptureFrame = true;
+                        }
+                        if (t.labState) {
+                            ImGui::TextDisabled("f=%u (prev=%u) u=%.3f objs=%zu lights=%zu",
+                                                t.labState->logicalFrame, t.labState->previousLogicalFrame,
+                                                t.labState->doorOpen, t.labState->objects.size(), t.labState->lights.size());
+                            ImGui::TextDisabled("worldKey=0x%016llx solver=%s",
+                                                static_cast<unsigned long long>(t.labState->worldKey),
+                                                LabSolverName(t.labState->solver));
+                        }
+                    }
                     ImGui::EndTabItem();
                 }
 

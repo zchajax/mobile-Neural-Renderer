@@ -33,6 +33,10 @@ glm::vec3 Camera::GetUp() const {
 }
 
 void Camera::SetTarget(const glm::vec3& target, float distance, float orbitYawDeg, float orbitPitchDeg) {
+    mUseExactLookAt = false;
+    mFovYDeg = 50.0f;
+    mNearPlane = 0.1f;
+    mFarPlane = 200.0f;
     mPivot = target;
     mDistance = std::clamp(distance, 0.5f, 100.0f);
 
@@ -57,7 +61,34 @@ void Camera::SetTarget(const glm::vec3& target, float distance, float orbitYawDe
     mFirstFrame = true;
 }
 
+void Camera::SetLookAtPose(const glm::vec3& eye, const glm::vec3& target, bool resetHistory,
+                           const glm::vec3& up, float fovYDeg, float nearPlane, float farPlane) {
+    mPosition = eye;
+    mPivot = target;
+    mExactTarget = target;
+    mExactUp = (glm::length(up) > 1e-5f) ? glm::normalize(up) : glm::vec3(0.0f, 1.0f, 0.0f);
+    mUseExactLookAt = true;
+    mFovYDeg = fovYDeg;
+    mNearPlane = nearPlane;
+    mFarPlane = farPlane;
+
+    glm::vec3 delta = target - eye;
+    float dist = glm::length(delta);
+    mDistance = std::max(dist, 0.1f);
+    glm::vec3 dir = (dist > 1e-6f) ? (delta / dist) : glm::vec3(0.0f, 0.0f, -1.0f);
+    mPitchDeg = glm::degrees(std::asin(std::clamp(dir.y, -0.9999f, 0.9999f)));
+    mYawDeg = glm::degrees(std::atan2(dir.x, -dir.z));
+    mBaseYawDeg = mYawDeg;
+    mBasePitchDeg = mPitchDeg;
+    mBasePivot = mPivot;
+    mBaseDistance = mDistance;
+    if (resetHistory) {
+        mFirstFrame = true;
+    }
+}
+
 void Camera::RotateLook(float deltaYawDeg, float deltaPitchDeg) {
+    mUseExactLookAt = false;
     // UE5 RMB Free-Look: eye stays fixed, +deltaYaw looks RIGHT, +deltaPitch looks UP
     mYawDeg += deltaYawDeg;
     mPitchDeg = std::clamp(mPitchDeg + deltaPitchDeg, -89.0f, 89.0f);
@@ -65,6 +96,7 @@ void Camera::RotateLook(float deltaYawDeg, float deltaPitchDeg) {
 }
 
 void Camera::Orbit(float deltaYawDeg, float deltaPitchDeg) {
+    mUseExactLookAt = false;
     // UE5 Alt+LMB Orbit: same intuitive yaw/pitch sign as RotateLook, pivoting smoothly around mPivot
     mYawDeg += deltaYawDeg;
     mPitchDeg = std::clamp(mPitchDeg + deltaPitchDeg, -85.0f, 85.0f);
@@ -72,6 +104,7 @@ void Camera::Orbit(float deltaYawDeg, float deltaPitchDeg) {
 }
 
 void Camera::Pan(float deltaX, float deltaY) {
+    mUseExactLookAt = false;
     // UE5 MMB Pan: moves camera & focus pivot smoothly in the screen plane
     float scale = std::max(mDistance, 2.0f) * 0.0018f;
     glm::vec3 delta = (-GetRight() * deltaX + GetUp() * deltaY) * scale;
@@ -80,6 +113,7 @@ void Camera::Pan(float deltaX, float deltaY) {
 }
 
 void Camera::Dolly(float scrollDelta, bool orbitMode) {
+    mUseExactLookAt = false;
     if (orbitMode) {
         mDistance = std::clamp(mDistance * std::exp(-scrollDelta * 0.12f), 0.5f, 80.0f);
         mPosition = mPivot - GetForward() * mDistance;
@@ -91,6 +125,7 @@ void Camera::Dolly(float scrollDelta, bool orbitMode) {
 }
 
 void Camera::FlyMove(float forwardAmt, float rightAmt, float worldUpAmt, float dt, bool boost) {
+    mUseExactLookAt = false;
     // UE5 Viewport 3D Fly: W/S moves along exact 3D view ray, A/D strafes right, E/Q moves world up/down
     float speed = mFlySpeed * (boost ? 2.5f : 1.0f) * dt;
     glm::vec3 delta = (GetForward() * forwardAmt + GetRight() * rightAmt +
@@ -100,6 +135,7 @@ void Camera::FlyMove(float forwardAmt, float rightAmt, float worldUpAmt, float d
 }
 
 void Camera::MoveWalk(float forwardAmt, float rightAmt, float worldUpAmt, float dt) {
+    mUseExactLookAt = false;
     // Mobile virtual joystick walk: stays level horizontally while walking forward/strafe
     glm::vec3 fwd = GetForward();
     fwd.y = 0.0f;
@@ -126,6 +162,7 @@ void Camera::UpdateAutoOrbit(float dt, float speedDegPerSec) {
 }
 
 void Camera::SetDeterministicFrame(uint32_t frameIdx, uint32_t totalFrames) {
+    mUseExactLookAt = false;
     float t = totalFrames > 0 ? static_cast<float>(frameIdx) / static_cast<float>(totalFrames) : 0.0f;
     // Gentle deterministic sweep around each scene's curated viewpoint (stays inside Sponza nave too!)
     mPivot = mBasePivot;
@@ -160,7 +197,9 @@ glm::mat4 Camera::BuildReversedZProj() const {
 void Camera::PrepareFrame(uint64_t frameNumber, rhi::Extent2D renderExtent, bool enableJitter) {
     mPrevViewProjUnjittered = mFirstFrame ? glm::mat4(1.0f) : mViewProjUnjittered;
 
-    mView = glm::lookAt(mPosition, mPosition + GetForward(), glm::vec3(0.0f, 1.0f, 0.0f));
+    mView = mUseExactLookAt
+                ? glm::lookAt(mPosition, mExactTarget, mExactUp)
+                : glm::lookAt(mPosition, mPosition + GetForward(), glm::vec3(0.0f, 1.0f, 0.0f));
     mProjUnjittered = BuildReversedZProj();
     mViewProjUnjittered = mProjUnjittered * mView;
 

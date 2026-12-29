@@ -5,6 +5,7 @@
 #include "neural/NeuralBackend.h"
 #include "neural/NtcDecoder.h"
 #include "rhi/Rhi.h"
+#include "scene/DynamicGiLab.h"
 #include "scene/Scene.h"
 #include <string>
 #include <vector>
@@ -79,6 +80,7 @@ struct UiTelemetry {
     float giLightmapVramKb = 0.0f;
     TexLabTelemetry texLab;
     std::vector<RuntimeProbeEntry> runtimeProbes;
+    const LabState* labState = nullptr;
 };
 
 class ImGuiOverlay {
@@ -89,7 +91,8 @@ public:
 
     void BeginFrame(rhi::IRhiDevice& device, rhi::Extent2D displayExtent, float dt);
     void BuildResearchPanel(const rhi::IRhiDevice& device, RenderSettings& settings,
-                            const NeuralWeightBank& weights, const UiTelemetry& telemetry);
+                            const NeuralWeightBank& weights, const UiTelemetry& telemetry,
+                            LabControls* labControls = nullptr);
     void EndFrameAndRender(rhi::IRhiDevice& device, rhi::ICommandList& cmd);
 
     // Direct pointer forwarding for iOS (or custom touch platforms without built-in ImGui backend)

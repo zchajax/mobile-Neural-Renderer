@@ -230,6 +230,11 @@ PsOut main(PsIn i) {
         float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
         float3 F = FresnelSchlick(max(dot(N, V), 0.0), F0);
         ambient = (1.0 - F) * (1.0 - metallic) * diffuseEnv * albedo;
+    } else if (lightingProfile == 4) {
+        // DynamicGI_Lab calibrated G-Buffer pass: zero legacy sun/sky/ambient/specular;
+        // LabDirectPass evaluates exact Lambert direct lighting D and writes Lo = rho*(D+G).
+        Lo = float3(0.0, 0.0, 0.0);
+        ambient = float3(0.0, 0.0, 0.0);
     } else {
         // Default Studio / NSS / Material Gallery PBR lighting + directional shadow map (TOD-aware!)
         float3 sunDir = normalize(uFrame.sunDirIntensity.xyz);

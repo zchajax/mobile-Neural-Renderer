@@ -6,6 +6,7 @@
 #include "passes/GBufferPbrPass.h"
 #include "passes/GtaoPass.h"
 #include "passes/IblPass.h"
+#include "passes/LabDirectPass.h"
 #include "passes/NeuralGiPass.h"
 #include "passes/NeuralMaterialMlpPass.h"
 #include "passes/NeuralUpscalePass.h"
@@ -36,15 +37,34 @@ std::vector<PassTiming> ToPassTimings(const std::vector<rhi::ScopeTiming>& src) 
 
 bool RendererApp::Initialize(const AppConfig& config) {
     mSettings = config.initialSettings;
+    mLabControls = config.initialLabControls;
+    mLabDumpDir = config.labDumpDir;
+    mLabFixedSingleFrame = config.labFixedSingleFrame;
+    mLabCliSummary = config.labCliSummary;
+    mLabCaptureFrameSet.clear();
+    for (uint32_t f : config.labCaptureFrames) {
+        mLabCaptureFrameSet.insert(f);
+    }
+    mLabCapturedEntries.clear();
+    mLabCaptureFailed = false;
+    mHasLabPrevState = false;
+    mHasLabFrozenMeta = false;
     mIsMobileUi = config.isMobileUi;
     if (mIsMobileUi) {
         mSettings.cameraMode = CameraMode::UEFreeFly;
         mSettings.loupeFollowMouse = false;
         mJoystickVis.showRestingPad = true;
         // Mobile-optimized High defaults: Half-Res GTAO + 1/3 GI Grid + INT8 UV2 Lightmap (50% VRAM)
-        if (mSettings.qualityPreset == MobileQualityPreset::Custom) {
+        if (mSettings.qualityPreset == MobileQualityPreset::Custom &&
+            mSettings.scenePreset != ScenePreset::DynamicGiLab) {
             ApplyMobileQualityPreset(mSettings, MobileQualityPreset::High);
         }
+    }
+    if (mSettings.scenePreset == ScenePreset::DynamicGiLab) {
+        mSavedPreLabSettings = mSettings;
+        mHasSavedPreLabSettings = true;
+        mInLabMode = true;
+        mLabDef = BuildLabDefinition("room_v1", mLabControls.worldSeed);
     }
     mAppliedRenderScale = std::clamp(mSettings.renderScale, 0.25f, 1.0f);
     mAppliedGiGridScaleMode = std::clamp(mSettings.giGridScaleMode, 0, 2);
@@ -169,6 +189,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mShadowPass = mGraph.AddPass<ShadowMapPass>();
     mTexCompareRefPass = mGraph.AddPass<TexCompareRefPass>();
     mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
+    mLabDirectPass = mGraph.AddPass<LabDirectPass>();
     mGtaoPass = mGraph.AddPass<GtaoPass>();
     mGiPass = mGraph.AddPass<NeuralGiPass>();
     mGiPass->SetGridScaleMode(mAppliedGiGridScaleMode);
@@ -430,6 +451,31 @@ void RendererApp::RenderFrame() {
         mSettings.requestSceneSwitch = false;
         mNeuralScheduler.FlushAll();
         mDevice->WaitIdle();
+        if (mInLabMode && mSettings.scenePreset != ScenePreset::DynamicGiLab) {
+            const ScenePreset nextPreset = mSettings.scenePreset;
+            const bool keepUi = mSettings.showImGui;
+            if (mHasSavedPreLabSettings) {
+                mSettings = mSavedPreLabSettings;
+            }
+            mSettings.scenePreset = nextPreset;
+            mSettings.showImGui = keepUi;
+            mInLabMode = false;
+            mHasLabPrevState = false;
+            mHasLabFrozenMeta = false;
+            if (mLabDirectPass) {
+                mLabDirectPass->SetLabState(nullptr, LabInspectMode::LitFinal, true);
+                mLabDirectPass->ReleaseLabTargets(*mDevice);
+            }
+        } else if (!mInLabMode && mSettings.scenePreset == ScenePreset::DynamicGiLab) {
+            mSavedPreLabSettings = mSettings;
+            mHasSavedPreLabSettings = true;
+            mInLabMode = true;
+            mLabDef = BuildLabDefinition("room_v1", mLabControls.worldSeed);
+            mLabControls.logicalFrame = 0;
+            mLabControls.manualOverride = false;
+            mHasLabPrevState = false;
+            mHasLabFrozenMeta = false;
+        }
         const bool needRef = needTexRawCompareRef();
         mScene.LoadPreset(*mDevice, mSettings.scenePreset, mSettings.texBudgetMode,
                           mSettings.texCompressionMode, needRef);
@@ -645,7 +691,60 @@ void RendererApp::RenderFrame() {
 
     const float realDtSec = mTimer.Tick();
     const float dt = mDevice->IsHeadless() ? (1.0f / 60.0f) : realDtSec;
-    if (mBenchmark.IsActive()) {
+    const bool isDynamicGiLab = (mScene.GetPreset() == ScenePreset::DynamicGiLab);
+    if (isDynamicGiLab) {
+        if (mLabDef.worldSeed != mLabControls.worldSeed) {
+            mLabDef = BuildLabDefinition("room_v1", mLabControls.worldSeed);
+            mHasLabPrevState = false;
+        }
+        if (mLabControls.requestReset) {
+            mLabControls.requestReset = false;
+            mLabFixedSingleFrame = false;
+            mLabControls.logicalFrame = 0;
+            mLabControls.manualOverride = false;
+            mHasLabPrevState = false;
+        }
+        if (mLabControls.requestStepDelta != 0) {
+            int nextF = static_cast<int>(mLabControls.logicalFrame) + mLabControls.requestStepDelta;
+            mLabControls.logicalFrame = static_cast<uint32_t>(std::clamp(nextF, 0, static_cast<int>(LabControls::kSequenceLength - 1)));
+            mLabControls.requestStepDelta = 0;
+        }
+        if (mLabControls.calibrateMode) {
+            mSettings.enableShadows = false;
+            mSettings.enableGtao = false;
+            mSettings.enableIbl = false;
+            mSettings.enableTranslucency = false;
+            mSettings.enableBloom = false;
+            mSettings.enableTaa = false;
+            mSettings.enableJitter = false;
+            mSettings.enableTod = false;
+            mSettings.todAutoAdvance = false;
+            mSettings.neuralMode = NeuralMode::Off;
+            mSettings.giMode = GiMode::Off;
+        }
+
+        LabState now = EvalLabState(mLabDef, mLabControls.caseName, mLabControls.logicalFrame, &mLabControls);
+        const bool sequentialStep = mHasLabPrevState &&
+                                    (mLabPrevState.caseName == now.caseName) &&
+                                    (mLabPrevState.worldSeed == now.worldSeed) &&
+                                    ((now.logicalFrame == mLabPrevState.logicalFrame + 1) ||
+                                     (now.logicalFrame == mLabPrevState.logicalFrame));
+        const bool histReset = mLabFixedSingleFrame || mLabControls.forceColdHistory || !sequentialStep;
+        AttachLabPrevState(now, mHasLabPrevState ? &mLabPrevState : nullptr, histReset);
+        mScene.ApplyDynamicGiLabState(now);
+        if (mLabControls.lockCamera && !mLabControls.hasCustomCamOverride) {
+            mCamera.SetLookAtPose(
+                glm::vec3(now.camera.eye), glm::vec3(now.camera.target), histReset,
+                glm::vec3(now.camera.up),
+                static_cast<float>(now.camera.fovYDeg),
+                static_cast<float>(now.camera.nearPlane),
+                static_cast<float>(now.camera.farPlane));
+        }
+        mLabCurrState = std::move(now);
+        if (mLabDirectPass) {
+            mLabDirectPass->SetLabState(&mLabCurrState, mLabControls.inspectMode, true);
+        }
+    } else if (mBenchmark.IsActive()) {
         mCamera.SetDeterministicFrame(mBenchmark.GetCurrentFrame(), mBenchmark.GetTotalFrames());
         mScene.SetDeterministicTime(static_cast<float>(mBenchmark.GetCurrentFrame()) * (1.0f / 60.0f));
     } else {
@@ -679,6 +778,25 @@ void RendererApp::RenderFrame() {
         mTargets.aoHistoryValid = false;
     }
     mCamera.PrepareFrame(mFrameNumber, mTargets.renderExtent, useJitter);
+
+    if (isDynamicGiLab) {
+        mLastLabFrozenMeta.state = mLabCurrState;
+        mLastLabFrozenMeta.view = mCamera.GetView();
+        mLastLabFrozenMeta.projUnjittered = mCamera.GetProjUnjittered();
+        mLastLabFrozenMeta.projJittered = mCamera.GetProjJittered();
+        mLastLabFrozenMeta.viewProjUnjittered = mCamera.GetViewProjUnjittered();
+        mLastLabFrozenMeta.viewProjJittered = mCamera.GetViewProjJittered();
+        mLastLabFrozenMeta.invViewProjUnjittered = glm::inverse(mCamera.GetViewProjUnjittered());
+        mLastLabFrozenMeta.invViewProjJittered = glm::inverse(mCamera.GetViewProjJittered());
+        mLastLabFrozenMeta.prevViewProjUnjittered = mCamera.GetPrevViewProjUnjittered();
+        mLastLabFrozenMeta.jitterPixels = mCamera.GetJitterPixels();
+        mLastLabFrozenMeta.renderExtent = mTargets.renderExtent;
+        mLastLabFrozenMeta.displayExtent = mTargets.displayExtent;
+        mLastLabFrozenMeta.appliedSettings = mSettings;
+        mLastLabFrozenMeta.calibrateMode = mLabControls.calibrateMode;
+        mLastLabFrozenMeta.useExactAlbedoById = true;
+        mHasLabFrozenMeta = true;
+    }
 
     const auto passTimings = ToPassTimings(mDevice->GetProfiler().GetLastTimings());
 
@@ -863,9 +981,10 @@ void RendererApp::RenderFrame() {
             }
         }
         tel.runtimeProbes = mNeuralRuntime.GetProbeReport();
+        tel.labState = isDynamicGiLab ? &mLabCurrState : nullptr;
 
         mUi.BeginFrame(*mDevice, mTargets.displayExtent, dt);
-        mUi.BuildResearchPanel(*mDevice, mSettings, mWeights, tel);
+        mUi.BuildResearchPanel(*mDevice, mSettings, mWeights, tel, &mLabControls);
     }
 
     FrameContext fc{};
@@ -921,6 +1040,48 @@ void RendererApp::RenderFrame() {
     }
 
     mTargets.historyIndex = 1 - mTargets.historyIndex;
+
+    // DynamicGI_Lab: capture frozen frame and advance logical clock ONLY when GPU submission succeeded
+    if (isDynamicGiLab && endStatus == rhi::FrameStatus::Ready && mLabDirectPass && mHasLabFrozenMeta) {
+        if (!mLabDumpDir.empty()) {
+            const bool wantImages = (!mLabCaptureFrameSet.empty()) &&
+                                    (mLabCaptureFrameSet.count(mLabCurrState.logicalFrame) > 0);
+            LabCapturedFrameEntry entry{};
+            if (!LabCapture::CaptureFrame(*mDevice, mTargets, *mLabDirectPass, mLastLabFrozenMeta,
+                                          mLabDumpDir, wantImages, &entry)) {
+                mLabCaptureFailed = true;
+            } else {
+                mLabCapturedEntries.push_back(std::move(entry));
+            }
+        }
+        if (mLabControls.requestCaptureFrame) {
+            mLabControls.requestCaptureFrame = false;
+            char frameTag[32];
+            std::snprintf(frameTag, sizeof(frameTag), "%s_f%06u",
+                          mLabCurrState.caseName.c_str(), mLabCurrState.logicalFrame);
+            std::string capRoot = FileSystem::JoinPath(
+                FileSystem::JoinPath(FileSystem::GetWritableDir(), "lab_captures"),
+                frameTag);
+            LabCapturedFrameEntry entry{};
+            if (LabCapture::CaptureFrame(*mDevice, mTargets, *mLabDirectPass, mLastLabFrozenMeta,
+                                         capRoot, true, &entry) &&
+                LabCapture::WriteManifest(capRoot, mLastLabFrozenMeta, {entry}, "interactive_ui_capture")) {
+                mStatusBanner = "Captured GI Lab frame " + std::to_string(mLabCurrState.logicalFrame) + " -> " + capRoot;
+            } else {
+                mStatusBanner = "Failed to capture GI Lab frame!";
+            }
+        }
+
+        mLabPrevState = mLabCurrState;
+        mHasLabPrevState = true;
+        if (mLabControls.playing && !mLabFixedSingleFrame && !mLabControls.manualOverride) {
+            if (mDevice->IsHeadless()) {
+                ++mLabControls.logicalFrame;
+            } else {
+                mLabControls.logicalFrame = (mLabControls.logicalFrame + 1u) % LabControls::kSequenceLength;
+            }
+        }
+    }
 
     if (mBenchmark.IsActive()) {
         const NeuralFeatureStats giSt = (mGiPass && giActive) ? mGiPass->GetFeatureStats() : NeuralFeatureStats{};
@@ -1044,6 +1205,48 @@ bool RendererApp::DumpDataset(const std::string& outputDir) {
 
 bool RendererApp::SaveScreenshot(const std::string& pngPath) {
     return DatasetDumper::SaveScreenshotPng(*mDevice, mTargets, mSettings, pngPath);
+}
+
+bool RendererApp::FinalizeLabCapture() {
+    if (mLabDumpDir.empty()) return true;
+    if (mLabCaptureFailed || !mHasLabFrozenMeta || !mLabDirectPass) {
+        MNR_LOG_ERROR("FinalizeLabCapture: previous capture failed or no Lab frame rendered.");
+        return false;
+    }
+    // Manual Section 6.4: when --lab-capture is omitted, export full images for the final rendered frame
+    if (mLabCaptureFrameSet.empty()) {
+        LabCapturedFrameEntry finalEntry{};
+        if (!LabCapture::CaptureFrame(*mDevice, mTargets, *mLabDirectPass, mLastLabFrozenMeta,
+                                      mLabDumpDir, true, &finalEntry)) {
+            mLabCaptureFailed = true;
+            return false;
+        }
+        if (!mLabCapturedEntries.empty() &&
+            mLabCapturedEntries.back().logicalFrame == finalEntry.logicalFrame) {
+            mLabCapturedEntries.back() = std::move(finalEntry);
+        } else {
+            mLabCapturedEntries.push_back(std::move(finalEntry));
+        }
+    }
+    if (!mLabCaptureFrameSet.empty()) {
+        std::unordered_set<uint32_t> capturedImageFrames;
+        for (const auto& e : mLabCapturedEntries) {
+            if (e.hasImages) capturedImageFrames.insert(e.logicalFrame);
+        }
+        for (uint32_t reqFrame : mLabCaptureFrameSet) {
+            if (capturedImageFrames.count(reqFrame) == 0) {
+                MNR_LOG_ERROR("FinalizeLabCapture: requested --lab-capture frame %u was never rendered/captured!", reqFrame);
+                mLabCaptureFailed = true;
+                return false;
+            }
+        }
+    }
+    if (!LabCapture::WriteManifest(mLabDumpDir, mLastLabFrozenMeta, mLabCapturedEntries, mLabCliSummary)) {
+        mLabCaptureFailed = true;
+        return false;
+    }
+    MNR_LOG_INFO("Finalized DynamicGI_Lab run (%zu frames) -> %s", mLabCapturedEntries.size(), mLabDumpDir.c_str());
+    return true;
 }
 
 void RendererApp::Shutdown() {

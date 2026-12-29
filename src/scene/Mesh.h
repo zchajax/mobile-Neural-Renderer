@@ -51,6 +51,7 @@ struct PbrMaterial {
 
 struct SceneObject {
     uint32_t meshIndex = 0;
+    uint32_t stableId = 0; // Stable semantic object ID (0 = background/unassigned; 10..25 in DynamicGI_Lab)
     PbrMaterial material;
     glm::mat4 model{1.0f};
     glm::mat4 prevModel{1.0f};

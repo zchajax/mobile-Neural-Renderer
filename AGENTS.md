@@ -1,10 +1,11 @@
 # Mobile Neural Renderer (MNR) — Engineering & Audit Rules
 
-## 1. Mandatory Independent Red-Team Audit
-Every substantial change (RHI, RenderGraph, HLSL shaders, neural binary formats, or Android/iOS build scripts) **must** pass an independent read-only Red-Team subagent audit before committing:
-- Inspect `git diff` and new files strictly read-only.
-- Audit Vulkan 1.1 & Metal 2.4 parity (barriers, render-pass compatibility, resource lifetimes/ARC, semaphore/fence balance, mobile `<= 128 B` push constants, `<= 16` fragment samplers, FP16/NaN guards).
-- Fix all P0/P1 findings and re-verify before commit.
+## 1. Mandatory Independent Two-Track Red-Team Audit
+Every substantial change (RHI, RenderGraph, HLSL shaders, GI/NTC algorithms, binary formats, or Android/iOS build scripts) **must** pass an independent Red-Team subagent audit following [docs/REDTEAM_AUDIT_PLAYBOOK.md](docs/REDTEAM_AUDIT_PLAYBOOK.md) before committing:
+- **Never modify tracked repository files** during the audit (`git status` must stay identical); isolate all probe outputs and fault-injection runs under `%TEMP%`.
+- **Track A (Static Contract & Cross-Backend)**: Inspect full `git diff` and new files for Vulkan 1.1 & Metal 2.4 parity (barriers, render-pass compatibility, resource lifetimes/ARC, failure-path state invalidation, mobile `<= 128 B` push constants, `<= 16` fragment samplers, FP16/NaN guards).
+- **Track B (Active Non-Mutating Probing)**: Verify compiled SPIR-V/MSL reflection & capabilities, run Debug Vulkan Validation on new/edge scenarios, execute at least one fault-injection / negative-control test (corrupted/missing assets, `0x0`/odd sizes, zero-energy baseline, invalid CLI args), and run targeted numerical/seam/parity probes when geometry, shaders, or math changed.
+- Every finding must cite an **Evidence Tier** (`[Runtime-Reproduced]`, `[Offline-Recomputed]`, or `[Static-Code-Path]`). Fix all P0/P1 (and actionable P2) findings, rebuild, and re-verify before commit. Verdict must be explicit `SHIP` or `FIX_REQUIRED`.
 
 ## 2. Build & Verification Gates
 1. **Windows Release + Debug** (runs build-time `python/validate_shaders.py` gate automatically):

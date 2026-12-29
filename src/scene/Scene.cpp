@@ -1094,6 +1094,9 @@ void Scene::LoadPreset(rhi::IRhiDevice& ctx, ScenePreset preset,
             BuildTextureCompressionLabScene(ctx, texBudgetMode, preloadRaw);
             break;
         }
+        case ScenePreset::DynamicGiLab:
+            BuildDynamicGiLabScene(ctx);
+            break;
         case ScenePreset::CustomGltf:
         default:
             mPreset = ScenePreset::SubPixelStress_NSS;
@@ -1740,6 +1743,65 @@ void Scene::BuildMaterialGalleryScene(rhi::IRhiDevice& ctx) {
     MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
 }
 
+void Scene::BuildDynamicGiLabScene(rhi::IRhiDevice& ctx) {
+    Destroy(ctx);
+    mPreset = ScenePreset::DynamicGiLab;
+    mSceneName = "DynamicGI_Lab";
+    mLightingProfile = 4.0f; // Dedicated DynamicGI_Lab calibrated branch (zero legacy lighting)
+    CreateDefaultTextures(ctx); // Slot 0 = pure white 4x4 texture + dummy PBR descriptor arrays
+
+    // Upload ONE unit box [-0.5, +0.5]^3 (fullSize = 1,1,1); all Lab boxes scale via model = T*Ry*S
+    std::vector<Vertex> v;
+    std::vector<uint32_t> idx;
+    MakeBox(v, idx, 1.0f, 1.0f, 1.0f, 1.0f, nullptr, false);
+    UploadMesh(ctx, v, idx);
+
+    // Populate initial state for room_v1 door frame 0 so scene is immediately valid
+    const LabDefinition def = BuildLabDefinition("room_v1", 0);
+    const LabState initState = EvalLabState(def, "door", 0);
+    ApplyDynamicGiLabState(initState);
+
+    // Default C0 camera: eye=(6,1.8,0) -> target=(1,0.75,0)
+    mCameraTarget = {1.0f, 0.75f, 0.0f};
+    mCameraDistance = 5.10906058f;
+    mCameraYawDeg = 90.0f;
+    mCameraPitchDeg = 11.85977912f;
+    mElapsedTime = 0.0f;
+    MNR_LOG_INFO("Loaded scene preset: %s (%zu objects, layout=%s)",
+                 mSceneName.c_str(), mObjects.size(), initState.layoutVersion.c_str());
+}
+
+void Scene::ApplyDynamicGiLabState(const LabState& now) {
+    if (mPreset != ScenePreset::DynamicGiLab || mMeshes.empty()) return;
+    mObjects.clear();
+    mObjects.reserve(now.objects.size());
+    for (const auto& lo : now.objects) {
+        if (!lo.enabled) continue;
+        SceneObject o{};
+        o.meshIndex = 0;
+        o.stableId = lo.stableId;
+        o.material.baseColor = glm::vec4(
+            static_cast<float>(lo.linearAlbedo.r),
+            static_cast<float>(lo.linearAlbedo.g),
+            static_cast<float>(lo.linearAlbedo.b),
+            1.0f);
+        o.material.roughness = 1.0f;
+        o.material.metallic = 0.0f;
+        o.material.emissive = 0.0f;
+        o.material.textureIndex = 0; // Slot 0 = pure white
+        o.material.pbrArrayIndex = -1;
+        o.material.normalStrength = 0.0f;
+        o.model = lo.model;
+        o.prevModel = lo.prevModel;
+        o.animated = false;
+        o.basePos = glm::vec3(lo.center);
+        o.scale = glm::vec3(lo.fullSize);
+        o.rotationEulerDeg = {0.0f, static_cast<float>(lo.yawDeg), 0.0f};
+        mObjects.push_back(o);
+    }
+    mElapsedTime = static_cast<float>(now.timeSec);
+}
+
 void Scene::BuildTextureCompressionLabScene(rhi::IRhiDevice& ctx, bool texBudgetMode, bool preloadRawReference) {
     Destroy(ctx);
     mPreset = ScenePreset::TextureCompressionLab;
@@ -2059,6 +2121,7 @@ void Scene::UpdateTransforms(bool savePrev) {
 }
 
 void Scene::Update(float dt, bool animate) {
+    if (mPreset == ScenePreset::DynamicGiLab) return; // Driven deterministically via ApplyDynamicGiLabState
     if (animate) {
         mElapsedTime += dt;
     }
@@ -2066,6 +2129,7 @@ void Scene::Update(float dt, bool animate) {
 }
 
 void Scene::SetDeterministicTime(float timeSec) {
+    if (mPreset == ScenePreset::DynamicGiLab) return; // Driven deterministically via ApplyDynamicGiLabState
     mElapsedTime = timeSec;
     UpdateTransforms(true);
 }

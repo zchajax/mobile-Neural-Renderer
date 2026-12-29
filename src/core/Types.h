@@ -76,7 +76,8 @@ enum class ScenePreset : int {
     SponzaAtrium_MultiLight = 2,// Two-story Sponza-inspired colonnade courtyard with banners & multi-light occlusion
     MaterialGallery_NTC = 3,    // 5x5 Roughness/Metallic PBR sphere matrix + high-freq texture calibration panels
     TextureCompressionLab = 4,  // 12x high-detail CC0 multi-channel PBR materials for ASTC vs NTC stress testing
-    CustomGltf = 5              // External user-loaded glTF 2.0 / .glb scene
+    CustomGltf = 5,             // External user-loaded glTF 2.0 / .glb scene
+    DynamicGiLab = 6            // Calibrated Dynamic Neural GI verification studio (room_v1 + deterministic replay)
 };
 
 enum class TonemapMode : int {

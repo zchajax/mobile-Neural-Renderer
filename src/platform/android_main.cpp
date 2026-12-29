@@ -179,6 +179,25 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
             else if (scene == "sponza") s.scenePreset = mnr::ScenePreset::SponzaAtrium_MultiLight;
             else if (scene == "materials") s.scenePreset = mnr::ScenePreset::MaterialGallery_NTC;
             else if (scene == "texlab") s.scenePreset = mnr::ScenePreset::TextureCompressionLab;
+            else if (scene == "gilab") s.scenePreset = mnr::ScenePreset::DynamicGiLab;
+
+            const std::string labCase = readExtra(intent, midGetStr, "lab_case");
+            if (!labCase.empty() && mnr::IsValidLabCaseName(labCase)) {
+                cfg.initialLabControls.caseName = labCase;
+            }
+            const std::string labSeed = readExtra(intent, midGetStr, "lab_seed");
+            if (!labSeed.empty()) {
+                cfg.initialLabControls.worldSeed = static_cast<uint32_t>(std::strtoul(labSeed.c_str(), nullptr, 10));
+            }
+            const std::string labFrame = readExtra(intent, midGetStr, "lab_frame");
+            if (!labFrame.empty()) {
+                cfg.initialLabControls.logicalFrame = static_cast<uint32_t>(std::max(0, std::atoi(labFrame.c_str())));
+                cfg.initialLabControls.playing = false;
+                cfg.initialLabControls.forceColdHistory = true;
+            }
+            const std::string labCal = readExtra(intent, midGetStr, "lab_calibrate");
+            if (labCal == "0" || labCal == "false") cfg.initialLabControls.calibrateMode = false;
+            else if (labCal == "1" || labCal == "true") cfg.initialLabControls.calibrateMode = true;
 
             const std::string texMode = readExtra(intent, midGetStr, "tex_mode");
             if (texMode == "raw" || texMode == "uncompressed") s.texCompressionMode = mnr::TextureCompressionMode::Uncompressed;

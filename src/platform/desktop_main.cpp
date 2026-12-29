@@ -12,7 +12,9 @@
 #include <imm.h>
 #endif
 
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -62,7 +64,15 @@ void PrintHelp() {
         "  --height <px>           Display height (default 720)\n"
         "  --scale <0.25..1.0>     Internal render scale (default 0.5)\n"
         "  --gltf <path>           Load custom glTF 2.0 / .glb scene\n"
-        "  --scene <nss|cornell|sponza|materials|texlab> Select built-in benchmark scene\n"
+        "  --scene <nss|cornell|sponza|materials|texlab|gilab> Select built-in benchmark scene\n"
+        "  --lab-case <name>       DynamicGI_Lab case (door, black, off-open, off-closed, pan, maze, maze-closed, power, door-step, ...)\n"
+        "  --lab-seed <uint>       DynamicGI_Lab world seed (default 0 = room_v1)\n"
+        "  --lab-frame <f>         DynamicGI_Lab fixed cold-start frame (requires --frames 1)\n"
+        "  --lab-solver <none>     DynamicGI_Lab GI solver (default none)\n"
+        "  --lab-calibrate         Enforce calibrated DynamicGI_Lab pure-Lambert lighting switches\n"
+        "  --lab-dump <dir>        Write DynamicGI_Lab run directory (manifest.json + frames/)\n"
+        "  --lab-capture <f,...>   Comma-separated logical frames to read back full GPU images\n"
+        "  --lab-self-test         Run pure-CPU DynamicGI_Lab unit assertions and exit\n"
         "  --tex-mode <raw|astc4x4|astc6x6|astc8x8|ntc|ntc_transcode|ntc_inline> Select TexLab PBR mode\n"
         "  --ntc-backend <auto|gpu|npu|gpu32>      Select Mobile NTC tile decoder backend\n"
         "  --ntc-mip <0|1|2>                       Select unified .mntc device-tier mip cap (1024/512/256)\n"
@@ -118,8 +128,33 @@ int main(int argc, char** argv) {
     bool hasCustomCam = false;
     glm::vec3 camTarget{0.0f};
     float camDist = 6.0f, camYaw = 0.0f, camPitch = 0.0f;
+    bool hasExplicitFrames = false;
+    bool hasZeroDimRequest = false;
+    bool runLabSelfTest = false;
     struct ScheduledTodJump { uint32_t frame; float hour; };
     std::vector<ScheduledTodJump> todJumps;
+
+    auto parseStrictU32 = [](const std::string& tok, uint32_t& out) -> bool {
+        if (tok.empty()) return false;
+        for (unsigned char c : tok) {
+            if (c < '0' || c > '9') return false;
+        }
+        errno = 0;
+        char* endp = nullptr;
+        unsigned long long v = std::strtoull(tok.c_str(), &endp, 10);
+        if (errno == ERANGE || !endp || *endp != '\0' || v > UINT32_MAX) return false;
+        out = static_cast<uint32_t>(v);
+        return true;
+    };
+
+    {
+        std::string cliJoined;
+        for (int ci = 1; ci < argc; ++ci) {
+            if (ci > 1) cliJoined.push_back(' ');
+            cliJoined += argv[ci];
+        }
+        cfg.labCliSummary = std::move(cliJoined);
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -127,8 +162,26 @@ int main(int argc, char** argv) {
             return (i + 1 < argc) ? std::string(argv[++i]) : std::string();
         };
         if (a == "--help" || a == "-h") { PrintHelp(); return 0; }
-        else if (a == "--width") cfg.width = static_cast<uint32_t>(std::max(1, std::atoi(nextArg().c_str())));
-        else if (a == "--height") cfg.height = static_cast<uint32_t>(std::max(1, std::atoi(nextArg().c_str())));
+        else if (a == "--lab-self-test") { runLabSelfTest = true; }
+        else if (a == "--width") {
+            std::string ws = nextArg();
+            uint32_t wv = 0;
+            if (!parseStrictU32(ws, wv)) {
+                MNR_LOG_ERROR("Invalid --width '%s' (expected non-negative integer)", ws.c_str());
+                return 1;
+            }
+            if (wv == 0) hasZeroDimRequest = true;
+            cfg.width = std::max(1u, wv);
+        } else if (a == "--height") {
+            std::string hs = nextArg();
+            uint32_t hv = 0;
+            if (!parseStrictU32(hs, hv)) {
+                MNR_LOG_ERROR("Invalid --height '%s' (expected non-negative integer)", hs.c_str());
+                return 1;
+            }
+            if (hv == 0) hasZeroDimRequest = true;
+            cfg.height = std::max(1u, hv);
+        }
         else if (a == "--scale") cfg.initialSettings.renderScale = static_cast<float>(std::atof(nextArg().c_str()));
         else if (a == "--gltf") cfg.gltfPath = nextArg();
         else if (a == "--scene") {
@@ -138,6 +191,75 @@ int main(int argc, char** argv) {
             else if (s == "sponza") cfg.initialSettings.scenePreset = mnr::ScenePreset::SponzaAtrium_MultiLight;
             else if (s == "materials") cfg.initialSettings.scenePreset = mnr::ScenePreset::MaterialGallery_NTC;
             else if (s == "texlab") cfg.initialSettings.scenePreset = mnr::ScenePreset::TextureCompressionLab;
+            else if (s == "gilab") cfg.initialSettings.scenePreset = mnr::ScenePreset::DynamicGiLab;
+            else {
+                MNR_LOG_ERROR("Unknown --scene '%s'. Valid: nss, cornell, sponza, materials, texlab, gilab", s.c_str());
+                return 1;
+            }
+        } else if (a == "--lab-case") {
+            std::string lc = nextArg();
+            if (!mnr::IsValidLabCaseName(lc)) {
+                MNR_LOG_ERROR("Unknown --lab-case '%s'.", lc.c_str());
+                return 1;
+            }
+            cfg.initialLabControls.caseName = lc;
+        } else if (a == "--lab-seed") {
+            std::string ls = nextArg();
+            uint32_t v = 0;
+            if (!parseStrictU32(ls, v)) {
+                MNR_LOG_ERROR("Invalid --lab-seed '%s'", ls.c_str());
+                return 1;
+            }
+            cfg.initialLabControls.worldSeed = v;
+        } else if (a == "--lab-frame") {
+            std::string lf = nextArg();
+            uint32_t v = 0;
+            if (!parseStrictU32(lf, v)) {
+                MNR_LOG_ERROR("Invalid --lab-frame '%s'", lf.c_str());
+                return 1;
+            }
+            cfg.labFixedSingleFrame = true;
+            cfg.initialLabControls.logicalFrame = v;
+            cfg.initialLabControls.forceColdHistory = true;
+            cfg.initialLabControls.playing = false;
+        } else if (a == "--lab-solver") {
+            std::string sl = nextArg();
+            mnr::LabSolverMode sm = mnr::LabSolverMode::None;
+            if (!mnr::ParseLabSolverName(sl, sm)) {
+                MNR_LOG_ERROR("Unknown --lab-solver '%s'. Valid: none", sl.c_str());
+                return 1;
+            }
+            cfg.initialLabControls.solver = sm;
+        } else if (a == "--lab-calibrate") {
+            cfg.initialLabControls.calibrateMode = true;
+        } else if (a == "--lab-dump") {
+            cfg.labDumpDir = nextArg();
+            if (cfg.labDumpDir.empty()) {
+                MNR_LOG_ERROR("--lab-dump requires a directory path");
+                return 1;
+            }
+        } else if (a == "--lab-capture") {
+            std::string spec = nextArg();
+            if (spec.empty() || spec.back() == ',') {
+                MNR_LOG_ERROR("Invalid --lab-capture '%s' (expected comma-separated non-negative frame integers)", spec.c_str());
+                return 1;
+            }
+            size_t pos = 0;
+            while (pos < spec.size()) {
+                size_t comma = spec.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+                uint32_t fv = 0;
+                if (!parseStrictU32(tok, fv)) {
+                    MNR_LOG_ERROR("Invalid frame token '%s' in --lab-capture", tok.c_str());
+                    return 1;
+                }
+                cfg.labCaptureFrames.push_back(fv);
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        } else if (a.rfind("--lab-", 0) == 0) {
+            MNR_LOG_ERROR("Unknown DynamicGI_Lab option: %s", a.c_str());
+            return 1;
         } else if (a == "--tex-mode") {
             std::string tm = nextArg();
             if (tm == "raw" || tm == "uncompressed") cfg.initialSettings.texCompressionMode = mnr::TextureCompressionMode::Uncompressed;
@@ -242,7 +364,16 @@ int main(int argc, char** argv) {
             cfg.initialSettings.todAutoAdvance = true;
         }
         else if (a == "--no-vsync") cfg.vsync = false;
-        else if (a == "--frames") maxFrames = static_cast<uint32_t>(std::atoi(nextArg().c_str()));
+        else if (a == "--frames") {
+            std::string fs = nextArg();
+            uint32_t fv = 0;
+            if (!parseStrictU32(fs, fv) || fv == 0) {
+                MNR_LOG_ERROR("Invalid --frames '%s' (expected positive integer)", fs.c_str());
+                return 1;
+            }
+            maxFrames = fv;
+            hasExplicitFrames = true;
+        }
         else if (a == "--benchmark") benchmarkDir = nextArg();
         else if (a == "--dump-dataset") dumpDatasetDir = nextArg();
         else if (a == "--export-gi-layout") exportGiLayoutPath = nextArg();
@@ -280,7 +411,35 @@ int main(int argc, char** argv) {
             else if (v == "ao") cfg.initialSettings.debugView = mnr::DebugViewMode::AmbientOcclusion;
             else if (v == "ibl") cfg.initialSettings.debugView = mnr::DebugViewMode::SpecularIbl;
             else if (v == "texerr") cfg.initialSettings.debugView = mnr::DebugViewMode::CompressionError;
+        } else {
+            MNR_LOG_ERROR("Unknown CLI option '%s'. Run --help for valid arguments.", a.c_str());
+            return 1;
         }
+    }
+
+    if (runLabSelfTest) {
+        std::string report;
+        bool ok = mnr::RunDynamicGiLabCpuSelfTest(&report);
+        std::printf("%s", report.c_str());
+        return ok ? 0 : 1;
+    }
+
+    if (hasZeroDimRequest && (cfg.initialSettings.scenePreset == mnr::ScenePreset::DynamicGiLab ||
+                              !cfg.labDumpDir.empty())) {
+        MNR_LOG_ERROR("DynamicGI_Lab requires strictly positive --width and --height (>= 1).");
+        return 1;
+    }
+
+    if (cfg.labFixedSingleFrame) {
+        if (hasExplicitFrames && maxFrames != 1) {
+            MNR_LOG_ERROR("--lab-frame requires --frames 1 (got --frames %u).", maxFrames);
+            return 1;
+        }
+        maxFrames = 1;
+    }
+    if (!cfg.labDumpDir.empty() && cfg.initialSettings.scenePreset != mnr::ScenePreset::DynamicGiLab) {
+        MNR_LOG_ERROR("--lab-dump requires --scene gilab.");
+        return 1;
     }
 
     if (cfg.headless && maxFrames == 0) {
@@ -439,6 +598,10 @@ int main(int argc, char** argv) {
                 auto& s = st->app->GetSettings();
                 s.scenePreset = static_cast<mnr::ScenePreset>(key - GLFW_KEY_1);
                 s.requestSceneSwitch = true;
+            } else if (key == GLFW_KEY_6) {
+                auto& s = st->app->GetSettings();
+                s.scenePreset = mnr::ScenePreset::DynamicGiLab;
+                s.requestSceneSwitch = true;
             }
         });
 
@@ -466,6 +629,8 @@ int main(int argc, char** argv) {
     }
     input.app = &app;
     if (hasCustomCam) {
+        app.GetLabControls().hasCustomCamOverride = true;
+        app.GetLabControls().lockCamera = false;
         app.GetCamera().SetTarget(camTarget, camDist, camYaw, camPitch);
     }
 
@@ -552,11 +717,21 @@ int main(int argc, char** argv) {
         if (maxFrames > 0 && renderedFrames >= maxFrames) break;
     }
 
+    bool exitOk = true;
+    if (!cfg.labDumpDir.empty()) {
+        if (!app.FinalizeLabCapture()) {
+            exitOk = false;
+        }
+    }
     if (!dumpDatasetDir.empty()) {
-        app.DumpDataset(dumpDatasetDir);
+        if (!app.DumpDataset(dumpDatasetDir)) {
+            exitOk = false;
+        }
     }
     if (!screenshotPath.empty()) {
-        app.SaveScreenshot(screenshotPath);
+        if (!app.SaveScreenshot(screenshotPath)) {
+            exitOk = false;
+        }
     }
 
     app.Shutdown();
@@ -564,5 +739,5 @@ int main(int argc, char** argv) {
         glfwDestroyWindow(window);
         glfwTerminate();
     }
-    return 0;
+    return exitOk ? 0 : 1;
 }

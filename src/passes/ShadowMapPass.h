@@ -12,9 +12,7 @@ public:
     const char* GetName() const override { return "ShadowMapPass (D16 PCF)"; }
     glm::vec4 GetDebugColor() const override { return {0.42f, 0.38f, 0.72f, 1.0f}; }
 
-    bool IsEnabled(const FrameContext& fc) const override {
-        return fc.settings && fc.settings->enableShadows;
-    }
+    bool IsEnabled(const FrameContext& fc) const override;
 
     bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;

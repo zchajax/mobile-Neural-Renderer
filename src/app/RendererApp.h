@@ -8,13 +8,16 @@
 #include "neural/NeuralWeightBank.h"
 #include "render_graph/RenderGraph.h"
 #include "research/BenchmarkRunner.h"
+#include "research/LabCapture.h"
 #include "rhi/Rhi.h"
 #include "scene/Camera.h"
+#include "scene/DynamicGiLab.h"
 #include "scene/Scene.h"
 
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace mnr {
@@ -22,6 +25,7 @@ namespace mnr {
 class ShadowMapPass;
 class TexCompareRefPass;
 class GBufferPbrPass;
+class LabDirectPass;
 class GtaoPass;
 class NeuralGiPass;
 class IblPass;
@@ -48,6 +52,11 @@ struct AppConfig {
     std::string upscalerWeightsPath;
     std::string inlineMlpWeightsPath;
     RenderSettings initialSettings;
+    LabControls initialLabControls;
+    std::string labDumpDir;
+    std::vector<uint32_t> labCaptureFrames;
+    bool labFixedSingleFrame = false;
+    std::string labCliSummary;
     std::vector<const char*> extraPlatformExtensions;
     std::function<uint64_t(void*)> createVulkanSurfaceFn;
     void* nativeWindowHandle = nullptr;
@@ -69,6 +78,9 @@ public:
     bool IsBenchmarkFinished() const { return mBenchmark.IsFinished(); }
     bool DumpDataset(const std::string& outputDir);
     bool SaveScreenshot(const std::string& pngPath);
+    bool FinalizeLabCapture();
+    bool HasLabCaptureError() const { return mLabCaptureFailed; }
+    LabControls& GetLabControls() { return mLabControls; }
 
     // Unified Mobile Touch input API (Left half = Virtual Joystick movement, Right half = Look/Orbit)
     void SetVirtualJoystick(bool active, glm::vec2 originPx, glm::vec2 knobPx, float radiusPx, glm::vec2 axis);
@@ -105,6 +117,7 @@ private:
     ShadowMapPass* mShadowPass = nullptr;
     TexCompareRefPass* mTexCompareRefPass = nullptr;
     GBufferPbrPass* mGBufferPass = nullptr;
+    LabDirectPass* mLabDirectPass = nullptr;
     GtaoPass* mGtaoPass = nullptr;
     NeuralGiPass* mGiPass = nullptr;
     IblPass* mIblPass = nullptr;
@@ -146,6 +159,24 @@ private:
     glm::vec2 mJoystickAxis{0.0f};
     std::string mStatusBanner;
     bool mInitialized = false;
+
+    // DynamicGI_Lab deterministic replay & capture state
+    LabDefinition mLabDef;
+    LabControls mLabControls;
+    LabState mLabCurrState;
+    LabState mLabPrevState;
+    bool mHasLabPrevState = false;
+    bool mInLabMode = false;
+    bool mHasSavedPreLabSettings = false;
+    RenderSettings mSavedPreLabSettings;
+    LabFrozenFrameMeta mLastLabFrozenMeta;
+    bool mHasLabFrozenMeta = false;
+    std::string mLabDumpDir;
+    std::unordered_set<uint32_t> mLabCaptureFrameSet;
+    bool mLabFixedSingleFrame = false;
+    std::string mLabCliSummary;
+    std::vector<LabCapturedFrameEntry> mLabCapturedEntries;
+    bool mLabCaptureFailed = false;
 };
 
 } // namespace mnr
