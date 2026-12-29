@@ -1,0 +1,791 @@
+#include "app/CoreOptions.h"
+#include "core/FileSystem.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <sstream>
+
+namespace mnr {
+
+namespace {
+
+bool IsSafeAndroidLocalFilename(const std::string& name, const char* requiredSuffix) {
+    constexpr const char* kAllowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+    const size_t suffixLen = std::char_traits<char>::length(requiredSuffix);
+    if (name.empty() || name.size() > 96 || name.front() == '.') return false;
+    if (name.find_first_not_of(kAllowed) != std::string::npos) return false;
+    if (name.size() <= suffixLen) return false;
+    return name.compare(name.size() - suffixLen, suffixLen, requiredSuffix) == 0;
+}
+
+bool ParseCameraTuple(const std::string& raw, LaunchCameraOverride& out, std::string& err) {
+    if (raw.empty() || raw.back() == ',') {
+        err = "expected tx,ty,tz,dist,yaw,pitch with dist > 0.05";
+        return false;
+    }
+    float vals[6]{};
+    size_t pos = 0;
+    for (int idx = 0; idx < 6; ++idx) {
+        size_t comma = raw.find(',', pos);
+        if (idx < 5 && comma == std::string::npos) {
+            err = "expected 6 comma-separated floats (tx,ty,tz,dist,yaw,pitch)";
+            return false;
+        }
+        if (idx == 5 && comma != std::string::npos) {
+            err = "expected exactly 6 comma-separated floats (tx,ty,tz,dist,yaw,pitch)";
+            return false;
+        }
+        const std::string tok = (comma == std::string::npos) ? raw.substr(pos) : raw.substr(pos, comma - pos);
+        if (!OptionRegistry::ParseFloat(tok, vals[idx])) {
+            err = "invalid float token '" + tok + "' in camera tuple";
+            return false;
+        }
+        pos = comma + 1;
+    }
+    if (vals[3] <= 0.05f) {
+        err = "camera distance must be > 0.05";
+        return false;
+    }
+    out.hasCustomCam = true;
+    out.target = {vals[0], vals[1], vals[2]};
+    out.dist = vals[3];
+    out.yaw = vals[4];
+    out.pitch = vals[5];
+    return true;
+}
+
+} // namespace
+
+void RegisterRuntimeOptions(OptionRegistry& reg, RenderSettings& s, LabControls& lab) {
+    // --- Quality Preset & Scene (registered FIRST for deterministic Android Intent precedence) ---
+    reg.AddAction(
+        "Render", "render.quality",
+        [&s](const std::string& raw, std::string& err) -> bool {
+            if (raw == "low") ApplyMobileQualityPreset(s, MobileQualityPreset::Low);
+            else if (raw == "medium") ApplyMobileQualityPreset(s, MobileQualityPreset::Medium);
+            else if (raw == "high") ApplyMobileQualityPreset(s, MobileQualityPreset::High);
+            else if (raw == "ultra") ApplyMobileQualityPreset(s, MobileQualityPreset::Ultra);
+            else {
+                err = "valid values: low, medium, high, ultra";
+                return false;
+            }
+            return true;
+        },
+        "Apply mobile scalability preset (low|medium|high|ultra)", "--quality", "quality");
+
+    reg.AddEnum<ScenePreset>(
+        "Scene", "scene.preset", &s.scenePreset,
+        {
+            {"nss", ScenePreset::SubPixelStress_NSS},
+            {"cornell", ScenePreset::CornellBox_GI},
+            {"sponza", ScenePreset::SponzaAtrium_MultiLight},
+            {"materials", ScenePreset::MaterialGallery_NTC},
+            {"texlab", ScenePreset::TextureCompressionLab},
+            {"gilab", ScenePreset::DynamicGiLab},
+        },
+        "Built-in benchmark scene (nss|cornell|sponza|materials|texlab|gilab)", "--scene", "scene");
+
+    // --- Core Render / Post / Display ---
+    reg.AddFloat("Render", "render.scale", &s.renderScale, 0.25f, 1.0f, true,
+                 "Internal render scale [0.25..1.0]", "--scale", "scale");
+    reg.AddInt("Render", "render.fps_cap", &s.targetFpsCap, 0, 240, false,
+               "Target frame-rate cap (0=uncapped/VSync, 1..240)", "--fps-cap", "fps_cap");
+    reg.AddBool("Render", "render.fp16", &s.useFp16Hint,
+                "Enable FP16 GPU compute shader permutations", "--no-fp16", "fp16", true, false);
+    reg.AddBool("Render", "render.shadows", &s.enableShadows,
+                "Enable directional shadow map", "--no-shadows", "shadows", true, false);
+    reg.AddInt("Render", "render.shadow_res", &s.shadowResolution, 512, 2048, true,
+               "Shadow map resolution [512..2048]");
+    reg.AddBool("Render", "render.translucency", &s.enableTranslucency,
+                "Enable translucent glass/alpha pass", "--no-translucency", "", true, false);
+    reg.AddBool("Render", "render.taa", &s.enableTaa,
+                "Enable standalone Mobile TAA", "--taa", "taa", true, true);
+    reg.AddBool("Render", "render.jitter", &s.enableJitter,
+                "Enable Halton camera subpixel jitter");
+    reg.AddBool("Render", "render.animate", &s.animateScene,
+                "Animate dynamic objects in benchmark scenes");
+
+    reg.AddBool("Post", "post.enable", &s.enablePostProcess, "Enable post-processing");
+    reg.AddBool("Post", "post.bloom", &s.enableBloom,
+                "Enable quarter-res bloom", "--no-bloom", "", true, false);
+    reg.AddFloat("Post", "post.bloom_threshold", &s.bloomThreshold, 0.0f, 16.0f, true, "Bloom threshold");
+    reg.AddFloat("Post", "post.bloom_intensity", &s.bloomIntensity, 0.0f, 4.0f, true, "Bloom intensity");
+    reg.AddFloat("Post", "post.exposure", &s.exposure, 0.05f, 16.0f, true, "Exposure multiplier");
+    reg.AddBool("Post", "post.vignette", &s.enableVignette, "Enable vignette");
+    reg.AddEnum<TonemapMode>(
+        "Post", "post.tonemap", &s.tonemapMode,
+        {
+            {"aces", TonemapMode::ACES},
+            {"neutral", TonemapMode::Neutral},
+            {"reinhard", TonemapMode::Reinhard},
+            {"none", TonemapMode::None},
+        },
+        "Tonemapper (aces|neutral|reinhard|none)");
+
+    // --- GTAO & IBL ---
+    reg.AddBool("GTAO", "gtao.enable", &s.enableGtao,
+                "Enable Mobile Horizon-Based GTAO", "--no-gtao", "", true, false);
+    reg.AddBool("GTAO", "gtao.half_res", &s.gtaoHalfRes,
+                "Run Mobile Half-Res GTAO with bilateral upsample", "--gtao-half-res", "gtao_half_res", true, true);
+    reg.AddFloat("GTAO", "gtao.radius", &s.gtaoRadius, 0.05f, 5.0f, true, "GTAO world radius (m)");
+    reg.AddFloat("GTAO", "gtao.intensity", &s.gtaoIntensity, 0.0f, 4.0f, true, "GTAO intensity exponent");
+
+    reg.AddBool("IBL", "ibl.enable", &s.enableIbl,
+                "Enable Mobile Split-Sum Specular IBL", "--no-ibl", "", true, false);
+    reg.AddFloat("IBL", "ibl.intensity", &s.iblIntensity, 0.0f, 4.0f, true, "IBL specular intensity");
+
+    // --- Time of Day ---
+    reg.AddBool("TOD", "tod.enable", &s.enableTod,
+                "Enable dynamic Time-Of-Day lighting", "--tod", "", true, true);
+    reg.AddAction(
+        "TOD", "tod.hour",
+        [&s](const std::string& raw, std::string& err) -> bool {
+            float h = 10.2f;
+            if (!OptionRegistry::ParseFloat(raw, h)) {
+                err = "expected finite solar hour";
+                return false;
+            }
+            s.enableTod = true;
+            s.todHour = std::clamp(h, 5.0f, 20.0f);
+            return true;
+        },
+        "Enable TOD at exact solar hour [5.0..20.0]", "--tod-hour", "tod_hour");
+    reg.AddAction(
+        "TOD", "tod.auto",
+        [&s](const std::string& raw, std::string& err) -> bool {
+            bool on = true;
+            if (!OptionRegistry::ParseBool(raw, on)) {
+                err = "expected boolean";
+                return false;
+            }
+            s.todAutoAdvance = on;
+            if (on) s.enableTod = true;
+            return true;
+        },
+        "Enable automatic Time-Of-Day progression", "--tod-auto", "", true, "true");
+
+    // --- Neural GI ---
+    reg.AddEnum<GiMode>(
+        "NeuralGI", "gi.mode", &s.giMode,
+        {
+            {"off", GiMode::Off},
+            {"ambient", GiMode::AnalyticAmbient},
+            {"neural", GiMode::NeuralGi},
+        },
+        "GI mode (off|ambient|neural)", "--gi", "gi");
+    reg.AddEnumInt(
+        "NeuralGI", "gi.backend", &s.giBackendPref,
+        {
+            {"auto", 0}, {"gpu", 1}, {"dml", 2}, {"cpu", 3},
+            {"qnn", 4}, {"mtk", 5}, {"coreml", 6}, {"nnapi", 7},
+        },
+        "Neural GI runtime backend (auto|gpu|dml|cpu|qnn|mtk|coreml|nnapi)", "--gi-backend", "gi_backend");
+    reg.AddEnumInt(
+        "NeuralGI", "gi.grid_scale", &s.giGridScaleMode,
+        {{"high", 0}, {"medium", 1}, {"low", 2}},
+        "Neural GI coarse grid scale (high|medium|low)", "--gi-grid-scale", "gi_grid_scale");
+    reg.AddBool("NeuralGI", "gi.int8_lightmap", &s.giUseInt8Lightmap,
+                "Compress UV2 Lightmap to per-channel INT8", "--gi-int8", "gi_int8", true, true);
+    reg.AddBool("NeuralGI", "gi.async", &s.giAsyncPipelined,
+                "Async pipelined NPU/GPU execution (false = 0-frame sync)", "--gi-sync", "", true, false);
+    reg.AddFloat("NeuralGI", "gi.intensity", &s.giIntensity, 0.0f, 4.0f, true, "Indirect GI intensity");
+    reg.AddAction(
+        "NeuralGI", "gi.split",
+        [&s](const std::string& raw, std::string& err) -> bool {
+            bool on = true;
+            if (!OptionRegistry::ParseBool(raw, on)) {
+                err = "expected boolean";
+                return false;
+            }
+            s.giShowBaselineSplit = on;
+            if (on) s.debugView = DebugViewMode::SplitCompare;
+            return true;
+        },
+        "A/B split compares Direct vs Neural GI", "--gi-split", "", true, "true");
+
+    // --- TexLab / Mobile NTC ---
+    reg.AddEnum<TextureCompressionMode>(
+        "TexLab", "tex.mode", &s.texCompressionMode,
+        {
+            {"raw", TextureCompressionMode::Uncompressed},
+            {"uncompressed", TextureCompressionMode::Uncompressed},
+            {"astc4x4", TextureCompressionMode::Astc4x4},
+            {"astc6x6", TextureCompressionMode::Astc6x6},
+            {"astc8x8", TextureCompressionMode::Astc8x8},
+            {"ntc", TextureCompressionMode::NtcStreaming},
+            {"ntc_streaming", TextureCompressionMode::NtcStreaming},
+            {"ntc_transcode", TextureCompressionMode::NtcTranscode},
+            {"transcode", TextureCompressionMode::NtcTranscode},
+            {"ntc_inline", TextureCompressionMode::NtcInline},
+            {"inline", TextureCompressionMode::NtcInline},
+        },
+        "TexLab PBR compression mode (raw|astc4x4|astc6x6|astc8x8|ntc|ntc_transcode|ntc_inline)",
+        "--tex-mode", "tex_mode");
+    reg.AddEnumInt(
+        "TexLab", "ntc.backend", &s.ntcBackendPref,
+        {
+            {"auto", 0}, {"gpu", 1}, {"fp16", 1},
+            {"npu", 2}, {"dml", 2}, {"nnapi", 2},
+            {"gpu32", 3}, {"fp32", 3},
+        },
+        "Mobile NTC decoder backend (auto|gpu|npu|gpu32)", "--ntc-backend", "ntc_backend");
+    reg.AddInt("TexLab", "ntc.mip", &s.ntcTargetMip, 0, 2, true,
+               "Unified .mntc device-tier mip cap (0=1024, 1=512, 2=256)", "--ntc-mip", "ntc_mip");
+    reg.AddEnum<NtcBitrateTier>(
+        "TexLab", "ntc.tier", &s.ntcBitrateTier,
+        {
+            {"medium", NtcBitrateTier::Medium}, {"med", NtcBitrateTier::Medium},
+            {"high", NtcBitrateTier::High},     {"hq", NtcBitrateTier::High},
+            {"low", NtcBitrateTier::Low},       {"compact", NtcBitrateTier::Low},
+            {"mixed", NtcBitrateTier::Mixed},   {"moba", NtcBitrateTier::Mixed},
+        },
+        "NTC per-asset bitrate tier (medium|high|low|mixed)", "--ntc-tier", "ntc_tier");
+    reg.AddBool("TexLab", "ntc.inline_fast", &s.ntcInlineFast32,
+                "Use distilled Fast 32-wide MLP in NTC-Inline", "--ntc-inline-fast", "ntc_inline_fast", true, true);
+    reg.AddBool("TexLab", "tex.budget", &s.texBudgetMode,
+                "Production Budget Mode (zero-residual VRAM)", "--tex-budget", "tex_budget", true, true);
+    reg.AddAction(
+        "TexLab", "tex.split",
+        [&s](const std::string& raw, std::string& err) -> bool {
+            bool on = true;
+            if (!OptionRegistry::ParseBool(raw, on)) {
+                err = "expected boolean";
+                return false;
+            }
+            s.texSplitCompare = on;
+            if (on) s.debugView = DebugViewMode::SplitCompare;
+            return true;
+        },
+        "A/B split compares Raw vs Compressed PBR in TexLab", "--tex-split", "split", true, "true");
+
+    // --- Neural Upscale / Inline MLP & Debug Inspector ---
+    reg.AddEnum<NeuralMode>(
+        "Neural", "neural.mode", &s.neuralMode,
+        {
+            {"off", NeuralMode::Off},
+            {"upscale", NeuralMode::TemporalUpscale},
+            {"mlp", NeuralMode::InlineMaterialMlp},
+        },
+        "Neural upscale/post mode (off|upscale|mlp)", "--mode", "mode");
+    reg.AddFloat("Neural", "neural.strength", &s.neuralStrength, 0.0f, 2.0f, true, "Neural pass blend strength");
+    reg.AddFloat("Neural", "neural.temporal_blend", &s.temporalBlend, 0.0f, 0.99f, true, "Temporal history blend");
+
+    reg.AddEnum<DebugViewMode>(
+        "Debug", "debug.view", &s.debugView,
+        {
+            {"final", DebugViewMode::FinalComposite},
+            {"split", DebugViewMode::SplitCompare},
+            {"lowres", DebugViewMode::SceneColorLowRes},
+            {"albedo", DebugViewMode::Albedo},
+            {"normal", DebugViewMode::WorldNormal},
+            {"roughness", DebugViewMode::Roughness},
+            {"motion", DebugViewMode::MotionVectors},
+            {"depth", DebugViewMode::Depth},
+            {"error", DebugViewMode::ErrorHeatmap},
+            {"gi", DebugViewMode::IndirectGiOnly},
+            {"ao", DebugViewMode::AmbientOcclusion},
+            {"ibl", DebugViewMode::SpecularIbl},
+            {"texerr", DebugViewMode::CompressionError},
+        },
+        "Viewport debug view (final|split|lowres|albedo|normal|roughness|motion|depth|error|gi|ao|ibl|texerr)",
+        "--view", "view");
+    reg.AddBool("Debug", "debug.loupe", &s.enableLoupe,
+                "Enable 4x Twin Same-Pixel Magnifier Loupe", "--loupe", "loupe", true, true);
+    reg.AddFloat("Debug", "debug.split_pos", &s.splitPosition, 0.0f, 1.0f, true, "A/B split divider X [0..1]");
+    reg.AddBool("UI", "ui.show", &s.showImGui, "Show ImGui research overlay", "", "show_ui");
+
+    // --- DynamicGI_Lab Runtime Controls ---
+    reg.AddBool("DynamicGI_Lab", "lab.calibrate", &lab.calibrateMode,
+                "Enforce calibrated pure-Lambert lighting switches", "--lab-calibrate", "lab_calibrate", true, true);
+    reg.AddAction(
+        "DynamicGI_Lab", "lab.solver",
+        [&lab](const std::string& raw, std::string& err) -> bool {
+            LabSolverMode sm = LabSolverMode::None;
+            if (!ParseLabSolverName(raw, sm)) {
+                err = "unknown lab solver '" + raw + "' (valid: none)";
+                return false;
+            }
+            lab.solver = sm;
+            return true;
+        },
+        "DynamicGI_Lab GI solver (none)", "--lab-solver", "lab_solver");
+}
+
+void RegisterLaunchOptions(OptionRegistry& reg,
+                           AppConfig& cfg,
+                           LaunchExtras& extras,
+                           const LaunchOptionPolicy& policy) {
+    // Shared safe camera override (Desktop --cam / Android Intent cam)
+    reg.AddAction(
+        "App", "app.cam",
+        [&extras](const std::string& raw, std::string& err) -> bool {
+            return ParseCameraTuple(raw, extras.camera, err);
+        },
+        "Override camera target,dist,yaw,pitch (tx,ty,tz,d,y,p)", "--cam", "cam");
+
+    // Desktop-only launch & filesystem options (excluded on Android so untrusted Intents cannot override window/mode/paths)
+    if (!policy.isAndroid) {
+        reg.AddAction(
+            "App", "app.width",
+            [&cfg, &extras](const std::string& raw, std::string& err) -> bool {
+                uint32_t wv = 0;
+                if (!OptionRegistry::ParseUInt32(raw, wv)) {
+                    err = "expected non-negative integer";
+                    return false;
+                }
+                if (wv == 0) extras.hasZeroDimRequest = true;
+                cfg.width = std::max(1u, wv);
+                return true;
+            },
+            "Display width in pixels (default 1280)", "--width");
+
+        reg.AddAction(
+            "App", "app.height",
+            [&cfg, &extras](const std::string& raw, std::string& err) -> bool {
+                uint32_t hv = 0;
+                if (!OptionRegistry::ParseUInt32(raw, hv)) {
+                    err = "expected non-negative integer";
+                    return false;
+                }
+                if (hv == 0) extras.hasZeroDimRequest = true;
+                cfg.height = std::max(1u, hv);
+                return true;
+            },
+            "Display height in pixels (default 720)", "--height");
+
+        reg.AddBool("App", "app.headless", &cfg.headless,
+                    "Run offscreen without a window", "--headless", "", true, true);
+        reg.AddBool("App", "app.vsync", &cfg.vsync,
+                    "Enable VSync (use --no-vsync to disable)", "--no-vsync", "", true, false);
+        reg.AddAction(
+            "App", "app.frames",
+            [&extras](const std::string& raw, std::string& err) -> bool {
+                uint32_t fv = 0;
+                if (!OptionRegistry::ParseUInt32(raw, fv) || fv == 0) {
+                    err = "expected positive integer";
+                    return false;
+                }
+                extras.maxFrames = fv;
+                extras.hasExplicitFrames = true;
+                return true;
+            },
+            "Run N frames then exit (default 16 in headless)", "--frames");
+
+        reg.AddBool("App", "app.lab_self_test", &extras.runLabSelfTest,
+                    "Run pure-CPU DynamicGI_Lab unit assertions and exit", "--lab-self-test", "", true, true);
+        reg.AddBool("App", "app.core_self_test", &extras.runCoreSelfTest,
+                    "Run pure-CPU Core infrastructure unit assertions and exit", "--core-self-test", "", true, true);
+
+        reg.AddString("Scene", "scene.gltf", &cfg.gltfPath, "Load custom glTF 2.0 / .glb scene", "--gltf");
+        reg.AddString("Neural", "neural.weights_upscaler", &cfg.upscalerWeightsPath,
+                      "Load .mnrw upscaler weights", "--weights-upscaler");
+        reg.AddString("Neural", "neural.weights_mlp", &cfg.inlineMlpWeightsPath,
+                      "Load .mnrw inline MLP weights", "--weights-mlp");
+        reg.AddString("Research", "research.benchmark", &extras.benchmarkDir,
+                      "Run deterministic benchmark & save CSV/JSON", "--benchmark");
+        reg.AddString("Research", "research.dump_dataset", &extras.dumpDatasetDir,
+                      "Dump G-Buffer + Neural dataset on final frame", "--dump-dataset");
+        reg.AddString("Research", "research.export_gi_layout", &extras.exportGiLayoutPath,
+                      "Export static UV2 Lightmap Atlas layout JSON and exit", "--export-gi-layout");
+        reg.AddString("Research", "research.screenshot", &extras.screenshotPath,
+                      "Save PNG screenshot on final frame", "--screenshot");
+        reg.AddAction(
+            "TOD", "tod.jump",
+            [&extras](const std::string& spec, std::string& err) -> bool {
+                if (spec.empty() || spec.back() == ',') {
+                    err = "expected frame:hour[,frame:hour,...]";
+                    return false;
+                }
+                size_t pos = 0;
+                while (pos < spec.size()) {
+                    size_t comma = spec.find(',', pos);
+                    std::string tok = (comma == std::string::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+                    size_t colon = tok.find(':');
+                    if (tok.empty() || colon == std::string::npos || colon == 0 ||
+                        colon + 1 >= tok.size() || tok.find(':', colon + 1) != std::string::npos) {
+                        err = "invalid --tod-jump token '" + tok + "' (expected <uint_frame>:<float_hour>)";
+                        return false;
+                    }
+                    uint32_t jf = 0;
+                    float jh = 12.0f;
+                    if (!OptionRegistry::ParseUInt32(tok.substr(0, colon), jf) ||
+                        !OptionRegistry::ParseFloat(tok.substr(colon + 1), jh)) {
+                        err = "invalid numeric value in --tod-jump token '" + tok + "'";
+                        return false;
+                    }
+                    extras.todJumps.push_back({jf, jh});
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+                return true;
+            },
+            "Schedule discrete TOD jumps (frame:hour[,frame:hour])", "--tod-jump");
+    }
+
+    // --- DynamicGI_Lab Launch / Script / Snapshot / Transport / Capture ---
+    reg.AddAction(
+        "DynamicGI_Lab", "lab.case",
+        [&cfg, &extras](const std::string& raw, std::string& err) -> bool {
+            if (!IsValidLabCaseName(raw)) {
+                err = "unknown DynamicGI_Lab case '" + raw + "'";
+                return false;
+            }
+            extras.hasLabScript = true;
+            cfg.initialLabControls.caseName = raw;
+            return true;
+        },
+        "DynamicGI_Lab case (door, black, pan, maze, ...)", "--lab-case", "lab_case");
+
+    reg.AddAction(
+        "DynamicGI_Lab", "lab.seed",
+        [&cfg, &extras](const std::string& raw, std::string& err) -> bool {
+            uint32_t v = 0;
+            if (!OptionRegistry::ParseUInt32(raw, v)) {
+                err = "expected non-negative integer seed";
+                return false;
+            }
+            extras.hasLabScript = true;
+            cfg.initialLabControls.worldSeed = v;
+            return true;
+        },
+        "DynamicGI_Lab world seed (0 = room_v1)", "--lab-seed", "lab_seed");
+
+    reg.AddAction(
+        "DynamicGI_Lab", "lab.frame",
+        [&cfg, &extras](const std::string& raw, std::string& err) -> bool {
+            uint32_t v = 0;
+            if (!OptionRegistry::ParseUInt32(raw, v)) {
+                err = "expected non-negative integer frame";
+                return false;
+            }
+            extras.hasLabScript = true;
+            cfg.labFixedSingleFrame = true;
+            cfg.initialLabControls.logicalFrame = v;
+            cfg.initialLabControls.forceColdHistory = true;
+            cfg.initialLabControls.playing = false;
+            return true;
+        },
+        "DynamicGI_Lab fixed cold-start frame (requires --frames 1)", "--lab-frame", "lab_frame");
+
+    reg.AddAction(
+        "DynamicGI_Lab", "lab.snapshot",
+        [&cfg, policy](const std::string& raw, std::string& err) -> bool {
+            if (policy.isAndroid) {
+                if (policy.androidExternalDataDir.empty() || !IsSafeAndroidLocalFilename(raw, ".mnrgi")) {
+                    err = "Android lab_snapshot requires non-empty externalDataPath and a safe local *.mnrgi filename";
+                    return false;
+                }
+                cfg.labSnapshotPath = FileSystem::JoinPath(policy.androidExternalDataDir, raw);
+                return true;
+            }
+            if (raw.empty() || raw.rfind("--", 0) == 0) {
+                err = "--lab-snapshot requires a file path";
+                return false;
+            }
+            cfg.labSnapshotPath = raw;
+            return true;
+        },
+        "Replay frozen MNRGI snapshot file", "--lab-snapshot", "lab_snapshot", false, "", true);
+
+    reg.AddEnum<LabTransportMode>(
+        "DynamicGI_Lab", "lab.transport", &cfg.labTransportMode,
+        {
+            {"off", LabTransportMode::Off},
+            {"inputs", LabTransportMode::Inputs},
+            {"b3", LabTransportMode::B3},
+        },
+        "Fixed world-point GPU E4/B3 transport mode (off|inputs|b3)",
+        "--lab-transport", "lab_transport", true);
+
+    reg.AddBool("DynamicGI_Lab", "lab.transport_detail", &cfg.labTransportDetail,
+                "Emit per-stage GPU timestamps inside LabTransportPass",
+                "--lab-transport-detail", "lab_transport_detail", true, true);
+
+    reg.AddAction(
+        "DynamicGI_Lab", "lab.perf_csv",
+        [&cfg, policy](const std::string& raw, std::string& err) -> bool {
+            if (policy.isAndroid) {
+                if (policy.androidExternalDataDir.empty() || !IsSafeAndroidLocalFilename(raw, ".csv")) {
+                    err = "Android lab_perf_csv requires non-empty externalDataPath and a safe local *.csv filename";
+                    return false;
+                }
+                cfg.labPerfCsvPath = FileSystem::JoinPath(policy.androidExternalDataDir, raw);
+                return true;
+            }
+            if (raw.empty() || raw.rfind("--", 0) == 0) {
+                err = "--lab-perf-csv requires a file path";
+                return false;
+            }
+            cfg.labPerfCsvPath = raw;
+            return true;
+        },
+        "Write per-frame raw CPU/GPU timing samples to CSV", "--lab-perf-csv", "lab_perf_csv", false, "", true);
+
+    reg.AddUInt32("DynamicGI_Lab", "lab.perf_frames", &cfg.labPerfMaxFrames, 1u, 200000u,
+                  "Auto-flush perf CSV after N frames (1..200000)", "", "lab_perf_frames", true);
+
+    if (!policy.isAndroid) {
+        reg.AddString(
+            "DynamicGI_Lab", "lab.dump", &cfg.labDumpDir,
+            "Write DynamicGI_Lab run directory (manifest.json + frames/)",
+            "--lab-dump", "", true,
+            [](const std::string& raw, std::string& err) -> bool {
+                if (raw.empty() || raw.rfind("--", 0) == 0) {
+                    err = "--lab-dump requires a directory path";
+                    return false;
+                }
+                return true;
+            });
+
+        reg.AddAction(
+            "DynamicGI_Lab", "lab.capture",
+            [&cfg](const std::string& spec, std::string& err) -> bool {
+                if (spec.empty() || spec.back() == ',') {
+                    err = "expected comma-separated non-negative frame integers";
+                    return false;
+                }
+                size_t pos = 0;
+                while (pos < spec.size()) {
+                    size_t comma = spec.find(',', pos);
+                    std::string tok = (comma == std::string::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+                    uint32_t fv = 0;
+                    if (!OptionRegistry::ParseUInt32(tok, fv)) {
+                        err = "invalid frame token '" + tok + "'";
+                        return false;
+                    }
+                    cfg.labCaptureFrames.push_back(fv);
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+                return true;
+            },
+            "Comma-separated logical frames for full GPU image readback", "--lab-capture");
+    }
+}
+
+bool ValidateLaunchConfig(AppConfig& cfg,
+                          LaunchExtras& extras,
+                          const OptionRegistry& reg,
+                          bool isAndroid,
+                          std::string& outError) {
+    const bool lab = (cfg.initialSettings.scenePreset == ScenePreset::DynamicGiLab);
+    const bool anySelfTest = extras.runLabSelfTest || extras.runCoreSelfTest;
+
+    // Pure validation checks FIRST (before any filesystem side effects such as LabCapture::BeginRun)
+    if (anySelfTest && !cfg.optionOverrides.empty()) {
+        outError = "unknown --set option '" + cfg.optionOverrides.front().first + "' cannot be used with self-test.";
+        return false;
+    }
+
+    if (!cfg.labDumpDir.empty()) {
+        if (!lab) {
+            outError = "--lab-dump requires --scene gilab and a writable capture directory.";
+            return false;
+        }
+        if (anySelfTest || !extras.exportGiLayoutPath.empty() || !cfg.gltfPath.empty()) {
+            outError = "--lab-dump is incompatible with self-test, --gltf or layout export.";
+            return false;
+        }
+    } else if (!cfg.labCaptureFrames.empty()) {
+        outError = "--lab-capture requires --lab-dump.";
+        return false;
+    }
+
+    if (!cfg.labSnapshotPath.empty()) {
+        if (!lab || extras.hasLabScript || anySelfTest ||
+            !extras.exportGiLayoutPath.empty() || !cfg.gltfPath.empty()) {
+            outError = "lab_snapshot requires scene=gilab without case/seed/frame, self-test, glTF or layout export.";
+            return false;
+        }
+        cfg.labFixedSingleFrame = !cfg.labDumpDir.empty();
+    }
+
+    if (cfg.labTransportMode != LabTransportMode::Off || cfg.labTransportDetail ||
+        (isAndroid && reg.WasSet("lab.transport"))) {
+        if (!lab || cfg.labSnapshotPath.empty()) {
+            outError = "lab_transport requires scene=gilab and a valid lab_snapshot.";
+            return false;
+        }
+        if (cfg.labTransportDetail && cfg.labTransportMode == LabTransportMode::Off) {
+            outError = "lab_transport_detail requires lab_transport inputs|b3.";
+            return false;
+        }
+    }
+
+    if (!cfg.labPerfCsvPath.empty() && (!lab || !cfg.labDumpDir.empty())) {
+        outError = "lab_perf_csv requires scene=gilab and cannot be combined with --lab-dump.";
+        return false;
+    }
+
+    if (reg.WasSet("lab.perf_frames") && cfg.labPerfCsvPath.empty()) {
+        outError = "lab_perf_frames requires lab_perf_csv.";
+        return false;
+    }
+
+    if (!isAndroid && !anySelfTest) {
+        if (extras.hasZeroDimRequest && (lab || !cfg.labDumpDir.empty())) {
+            outError = "DynamicGI_Lab requires strictly positive --width and --height (>= 1).";
+            return false;
+        }
+        if (cfg.labFixedSingleFrame) {
+            if (extras.hasExplicitFrames && extras.maxFrames != 1) {
+                outError = "A fixed Lab capture requires --frames 1 (got --frames " + std::to_string(extras.maxFrames) + ").";
+                return false;
+            }
+            extras.maxFrames = 1;
+        }
+        if (cfg.headless && extras.maxFrames == 0) {
+            extras.maxFrames = extras.benchmarkDir.empty() ? 16u : 120u;
+        }
+    }
+
+    // Perform filesystem side-effect only after ALL pure validation checks succeed
+    if (!cfg.labDumpDir.empty()) {
+        if (!LabCapture::BeginRun(cfg.labDumpDir)) {
+            outError = "--lab-dump requires --scene gilab and a writable capture directory.";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RunCoreInfraSelfTest(std::string* outReport) {
+    std::ostringstream log;
+    bool allOk = true;
+    auto check = [&](bool cond, const char* name) {
+        log << (cond ? "[PASS] " : "[FAIL] ") << name << "\n";
+        if (!cond) allOk = false;
+    };
+
+    // 1. Strict scalar parsers
+    bool b = false;
+    int iv = 0;
+    uint32_t uv = 0;
+    float fv = 0.0f;
+    check(OptionRegistry::ParseBool("true", b) && b, "ParseBool true");
+    check(OptionRegistry::ParseBool("0", b) && !b, "ParseBool 0");
+    check(!OptionRegistry::ParseBool("maybe", b), "ParseBool rejects garbage");
+    check(OptionRegistry::ParseInt("-42", iv) && iv == -42, "ParseInt negative");
+    check(!OptionRegistry::ParseInt("12abc", iv), "ParseInt rejects trailing garbage");
+    check(!OptionRegistry::ParseInt("+5", iv), "ParseInt rejects leading +");
+    check(OptionRegistry::ParseUInt32("12345", uv) && uv == 12345u, "ParseUInt32 valid");
+    check(!OptionRegistry::ParseUInt32("-1", uv), "ParseUInt32 rejects negative");
+    check(OptionRegistry::ParseFloat("0.5", fv) && std::abs(fv - 0.5f) < 1e-6f, "ParseFloat valid");
+    check(!OptionRegistry::ParseFloat("0x1p0", fv), "ParseFloat rejects hex float");
+    check(!OptionRegistry::ParseFloat("nan", fv), "ParseFloat rejects NaN");
+    check(!OptionRegistry::ParseFloat("inf", fv), "ParseFloat rejects Inf");
+    check(!OptionRegistry::ParseFloat("+1.0", fv), "ParseFloat rejects leading +");
+
+    // 2. Registration, CLI aliases, --set, deferred overrides, duplicate rejection, generation tracking
+    OptionRegistry reg;
+    bool shadows = true;
+    int mip = 0;
+    float scale = 0.5f;
+    std::string path;
+    check(reg.AddBool("Render", "render.shadows", &shadows, "Shadows", "", "shadows"), "AddBool render.shadows");
+    check(reg.AddCliAlias("render.shadows", "--no-shadows", true, "false"), "AddCliAlias --no-shadows");
+    check(reg.AddInt("NTC", "ntc.mip", &mip, 0, 2, true, "Mip", "--ntc-mip", "ntc_mip"), "AddInt ntc.mip");
+    check(reg.AddFloat("Render", "render.scale", &scale, 0.25f, 1.0f, true, "Scale", "--scale", "scale"), "AddFloat render.scale");
+    check(reg.AddString("Lab", "lab.snapshot", &path, "Snap", "--lab-snapshot", "lab_snapshot", true), "AddString dup-checked");
+    check(!reg.AddString("Lab", "lab.snapshot", &path, "Dup"), "Reject duplicate key registration");
+
+    std::vector<std::pair<std::string, std::string>> deferred;
+    bool helpReq = false;
+    std::string err;
+    const char* argv1[] = {
+        "exe", "--no-shadows", "--ntc-mip", "9", "--set", "render.scale=0.75",
+        "--lab-snapshot", "a.mnrgi", "--set", "future.mod.alpha=3.5"
+    };
+    check(reg.ParseCliArgv(10, argv1, deferred, helpReq, err, true), "ParseCliArgv valid + deferred");
+    check(!helpReq && !shadows && mip == 2 && std::abs(scale - 0.75f) < 1e-6f && path == "a.mnrgi",
+          "ParseCliArgv values + clamp");
+    check(deferred.size() == 1 && deferred[0].first == "future.mod.alpha" && deferred[0].second == "3.5",
+          "ParseCliArgv captured deferred --set");
+    check(reg.GetGeneration() == 4 && reg.GetGroupGeneration("Render") == 2, "Option generation tracking");
+
+    const char* argvDup[] = {"exe", "--lab-snapshot", "b.mnrgi"};
+    check(!reg.ParseCliArgv(3, argvDup, deferred, helpReq, err, true), "Duplicate reject fails closed");
+
+    const char* argvBad[] = {"exe", "--not-a-real-flag"};
+    check(!reg.ParseCliArgv(2, argvBad, deferred, helpReq, err, true), "Unknown CLI flag fails closed");
+
+    const char* argvBadSet[] = {"exe", "--set", "missing_equals"};
+    check(!reg.ParseCliArgv(3, argvBadSet, deferred, helpReq, err, true), "Malformed --set fails closed");
+
+    // 3. Android Intent policy: sandbox isolation, deterministic registration-order precedence, and malformed "set."
+    {
+        auto testAndroid = [&](const std::vector<std::pair<std::string, std::string>>& extras,
+                               bool allowDeferred, AppConfig& outCfg) -> bool {
+            LaunchExtras lx{};
+            OptionRegistry r;
+            RegisterRuntimeOptions(r, outCfg.initialSettings, outCfg.initialLabControls);
+            RegisterLaunchOptions(r, outCfg, lx, {true, "/data/ext"});
+            std::vector<std::pair<std::string, std::string>> def;
+            std::string e;
+            return r.ApplyIntentExtras(extras, def, e, allowDeferred);
+        };
+
+        // Desktop-only & path-traversal keys must fail closed on Android
+        AppConfig c{};
+        check(!testAndroid({{"set.app.headless", "true"}}, false, c), "Android rejects set.app.headless");
+        check(!testAndroid({{"set.app.width", "16384"}}, false, c), "Android rejects set.app.width");
+        check(!testAndroid({{"set.scene.gltf", "/etc/passwd"}}, false, c), "Android rejects set.scene.gltf");
+        check(!testAndroid({{"set.lab.snapshot", "../../x.mnrgi"}}, false, c), "Android rejects set.lab.snapshot traversal");
+        check(!testAndroid({{"set.lab.perf_csv", "/tmp/x.csv"}}, false, c), "Android rejects set.lab.perf_csv absolute path");
+        check(!testAndroid({{"set.", "1"}}, true, c), "Android rejects empty 'set.' key");
+
+        // Safe local filenames accepted
+        AppConfig cValid{};
+        check(testAndroid({{"set.lab.snapshot", "valid.mnrgi"}, {"set.lab.perf_csv", "out.csv"}}, false, cValid) &&
+              cValid.labSnapshotPath == "/data/ext/valid.mnrgi" &&
+              cValid.labPerfCsvPath == "/data/ext/out.csv",
+              "Android accepts safe local set.lab.snapshot & set.lab.perf_csv");
+
+        // Registration-order precedence for set.* (quality runs before gtao.half_res; tex.split runs before debug.view)
+        AppConfig cPrec{};
+        check(testAndroid({
+                  {"android.intent.extra.PROFILE", "ignored_os"},
+                  {"set.gtao.half_res", "false"},
+                  {"set.render.quality", "low"},
+                  {"set.debug.view", "final"},
+                  {"set.tex.split", "true"}
+              }, false, cPrec),
+              "Android registration-order set.* applies cleanly");
+        check(!cPrec.initialSettings.gtaoHalfRes, "Android set.render.quality=low does not clobber set.gtao.half_res=false");
+        check(cPrec.initialSettings.debugView == DebugViewMode::FinalComposite,
+              "Android set.tex.split=true does not clobber set.debug.view=final");
+    }
+
+    // 4. TelemetrySink accounting
+    TelemetrySink sink;
+    sink.RecordTag("Lab", "mode", "b3");
+    sink.RecordMetric("Lab", "ms", 0.825, "ms");
+    sink.RecordMemory("LabTransport", "resident", 1518192ull);
+    sink.RecordMemory("RenderTargets", "transient", 4096ull);
+    check(sink.GetTotalMemoryBytes() == 1522288ull && sink.GetOwnerMemoryBytes("LabTransport") == 1518192ull,
+          "TelemetrySink memory accounting");
+    check(sink.FormatSummary("Lab") == "mode=b3 ms=0.825ms", "TelemetrySink group summary");
+
+    // 5. FramePerfRecorder fail-closed on invalid path
+    FramePerfRecorder rec;
+    rec.Reset({"/nonexistent_dir_r1_test_99999/sub/perf.csv", 1, "b3", false});
+    class DummyProfiler final : public rhi::IRhiProfiler {
+    public:
+        const std::vector<rhi::ScopeTiming>& GetLastTimings() const override { return mT; }
+        float GetTotalGpuMs() const override { return 1.0f; }
+        float GetLastFrameGpuMs() const override { return 1.0f; }
+        float GetLastFrameGpuSpanMs() const override { return 1.0f; }
+        uint64_t GetLastResolvedFrameNumber() const override { return 0; }
+        bool HasResolvedFrame() const override { return true; }
+    private:
+        std::vector<rhi::ScopeTiming> mT;
+    } dp;
+    rec.RecordFrame(0, 8.3f, dp, {640, 360}, {1280, 720}, 1024);
+    check(rec.IsFlushed() && rec.HasWriteError() && !rec.Flush(), "FramePerfRecorder unwritable path fails closed");
+
+    if (outReport) *outReport = log.str();
+    return allOk;
+}
+
+} // namespace mnr

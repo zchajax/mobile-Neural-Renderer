@@ -1,4 +1,5 @@
 #include "app/RendererApp.h"
+#include "app/CoreOptions.h"
 #include "core/FileSystem.h"
 #include "core/Log.h"
 #include "passes/BloomPass.h"
@@ -56,13 +57,29 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mLabTransportMode = config.labTransportMode;
     mLabTransportDetail = config.labTransportDetail;
     mLabTransportReadback = (mLabTransportMode != LabTransportMode::Off) && !mLabDumpDir.empty();
-    mLabPerfCsvPath = config.labPerfCsvPath;
-    mLabPerfMaxFrames = config.labPerfMaxFrames;
-    mLabPerfFlushed = false;
-    mLabPerfWriteFailed = false;
-    mLabPerfSamples.clear();
-    if (!mLabPerfCsvPath.empty()) {
-        mLabPerfSamples.reserve(std::min<size_t>(std::max<size_t>(mLabPerfMaxFrames, 1024u), 200000u));
+    const char* trModeName = (mLabTransportMode == LabTransportMode::B3) ? "b3"
+                           : (mLabTransportMode == LabTransportMode::Inputs) ? "inputs" : "off";
+    mPerfRecorder.Reset({config.labPerfCsvPath, config.labPerfMaxFrames, trModeName, mLabTransportDetail});
+    mTelemetry.ResetFrame();
+    mOptions = OptionRegistry{};
+    RegisterRuntimeOptions(mOptions, mSettings, mLabControls);
+    mIsMobileUi = config.isMobileUi;
+    if (mIsMobileUi) {
+        mSettings.cameraMode = CameraMode::UEFreeFly;
+        mSettings.loupeFollowMouse = false;
+        mJoystickVis.showRestingPad = true;
+        // Mobile-optimized High defaults: Half-Res GTAO + 1/3 GI Grid + INT8 UV2 Lightmap (50% VRAM)
+        if (mSettings.qualityPreset == MobileQualityPreset::Custom &&
+            mSettings.scenePreset != ScenePreset::DynamicGiLab) {
+            ApplyMobileQualityPreset(mSettings, MobileQualityPreset::High);
+        }
+    }
+    if (!config.optionOverrides.empty()) {
+        std::string optErr;
+        if (!mOptions.ApplyOverrides(config.optionOverrides, optErr)) {
+            MNR_LOG_ERROR("RendererApp::Initialize rejected option override: %s", optErr.c_str());
+            return false;
+        }
     }
     if (!config.labSnapshotPath.empty()) {
         if (mSettings.scenePreset != ScenePreset::DynamicGiLab || !config.gltfPath.empty()) return false;
@@ -89,17 +106,6 @@ bool RendererApp::Initialize(const AppConfig& config) {
     if (mLabTransportDetail && mLabTransportMode == LabTransportMode::Off) {
         MNR_LOG_ERROR("LabTransport detail timing requires --lab-transport inputs|b3.");
         return false;
-    }
-    mIsMobileUi = config.isMobileUi;
-    if (mIsMobileUi) {
-        mSettings.cameraMode = CameraMode::UEFreeFly;
-        mSettings.loupeFollowMouse = false;
-        mJoystickVis.showRestingPad = true;
-        // Mobile-optimized High defaults: Half-Res GTAO + 1/3 GI Grid + INT8 UV2 Lightmap (50% VRAM)
-        if (mSettings.qualityPreset == MobileQualityPreset::Custom &&
-            mSettings.scenePreset != ScenePreset::DynamicGiLab) {
-            ApplyMobileQualityPreset(mSettings, MobileQualityPreset::High);
-        }
     }
     if (mSettings.scenePreset == ScenePreset::DynamicGiLab) {
         mSavedPreLabSettings = mSettings;
@@ -265,6 +271,8 @@ bool RendererApp::Initialize(const AppConfig& config) {
     }
 
     mInitialized = true;
+    mPerfRecorder.SetMetadata(mTargets.renderExtent, mTargets.displayExtent,
+                              mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull);
     mTimer.Tick();
     MNR_LOG_INFO("MobileNeuralRenderer initialized (%ux%u, renderScale=%.2f, headless=%d, backend=%s)",
                  displayExtent.width, displayExtent.height, mAppliedRenderScale,
@@ -1185,33 +1193,28 @@ void RendererApp::RenderFrame() {
         }
     }
 
-    if (!mLabPerfCsvPath.empty() && !mLabPerfFlushed && endStatus == rhi::FrameStatus::Ready) {
+    // Record unified per-frame telemetry & memory ledger
+    {
         const auto& prof = mDevice->GetProfiler();
-        LabPerfSample s{};
-        s.frame = mFrameNumber;
-        s.cpuMs = realDtSec * 1000.0f;
-        s.gpuValid = prof.HasResolvedFrame() ? 1u : 0u;
-        s.gpuSampleFrame = prof.GetLastResolvedFrameNumber();
-        s.gpuSpanMs = prof.GetLastFrameGpuSpanMs();
-        s.gpuTopSumMs = prof.GetLastFrameGpuMs();
-        static constexpr const char* kStageNames[10] = {
-            "LabTransport/Grid", "LabTransport/Rsm", "LabTransport/Flux",
-            "LabTransport/Vpl", "LabTransport/Cluster", "LabTransport/Features",
-            "LabTransport/Edges", "LabTransport/P1", "LabTransport/P2", "LabTransport/Resolve"
-        };
-        for (const auto& pt : prof.GetLastTimings()) {
-            if (pt.name == "LabDirectPass (Calibrated D + ID)") s.labDirectMs = pt.gpuMs;
-            else if (pt.name == "LabTransport") s.labTransportMs = pt.gpuMs;
-            else {
-                for (int si = 0; si < 10; ++si) {
-                    if (pt.name == kStageNames[si]) { s.stageMs[si] = pt.gpuMs; break; }
-                }
-            }
+        mTelemetry.ResetFrame();
+        mTelemetry.RecordTag("Core", "scene", mScene.GetName());
+        mTelemetry.RecordMetric("Core", "fps", mTimer.GetFps());
+        mTelemetry.RecordMetric("Core", "cpu_ms", realDtSec * 1000.0, "ms");
+        mTelemetry.RecordMetric("Core", "gpu_span_ms", prof.GetLastFrameGpuSpanMs(), "ms");
+        mTelemetry.RecordMetric("Core", "gpu_top_sum_ms", prof.GetLastFrameGpuMs(), "ms");
+        if (mLabTransportPass) {
+            mTelemetry.RecordMemory("LabTransport", "resident", mLabTransportPass->BufferBytes());
         }
-        mLabPerfSamples.push_back(s);
-        if (mLabPerfMaxFrames > 0 && mLabPerfSamples.size() >= mLabPerfMaxFrames) {
-            FlushLabPerfCsv();
+        if (mScene.HasPbrLabMaterials()) {
+            const auto mem = mScene.GetTexLabMemoryBreakdown();
+            mTelemetry.RecordMemory("TexLab", "resident", mem.totalResidentTexLabVramBytes);
         }
+    }
+
+    if (mPerfRecorder.IsEnabled() && !mPerfRecorder.IsFlushed() && endStatus == rhi::FrameStatus::Ready) {
+        const uint64_t trBytes = mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull;
+        mPerfRecorder.RecordFrame(mFrameNumber, realDtSec * 1000.0f, mDevice->GetProfiler(),
+                                  mTargets.renderExtent, mTargets.displayExtent, trBytes);
     }
 
 #if defined(MNR_MOBILE)
@@ -1360,50 +1363,17 @@ bool RendererApp::FinalizeLabCapture() {
 }
 
 bool RendererApp::FlushLabPerfCsv() {
-    if (mLabPerfCsvPath.empty()) return true;
-    if (mLabPerfFlushed) return !mLabPerfWriteFailed;
-    std::string out;
-    out.reserve(mLabPerfSamples.size() * 140 + 512);
-    const char* trModeStr = (mLabTransportMode == LabTransportMode::B3) ? "b3"
-                          : (mLabTransportMode == LabTransportMode::Inputs) ? "inputs" : "off";
-    const uint64_t trBytes = mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull;
-    char hdr[512];
-    std::snprintf(hdr, sizeof(hdr),
-                  "# mode=%s detail=%d res=%ux%u->%ux%u bufferBytes=%llu\n"
-                  "frame,cpu_ms,gpu_valid,gpu_sample_frame,gpu_span_ms,gpu_top_sum_ms,lab_direct_ms,lab_transport_ms,"
-                  "grid_ms,rsm_ms,flux_ms,vpl_ms,cluster_ms,features_ms,edges_ms,p1_ms,p2_ms,resolve_ms\n",
-                  trModeStr, mLabTransportDetail ? 1 : 0,
-                  mTargets.renderExtent.width, mTargets.renderExtent.height,
-                  mTargets.displayExtent.width, mTargets.displayExtent.height,
-                  static_cast<unsigned long long>(trBytes));
-    out += hdr;
-    char row[512];
-    for (const auto& s : mLabPerfSamples) {
-        std::snprintf(row, sizeof(row),
-                      "%llu,%.4f,%u,%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
-                      static_cast<unsigned long long>(s.frame), s.cpuMs, static_cast<unsigned>(s.gpuValid),
-                      static_cast<unsigned long long>(s.gpuSampleFrame),
-                      s.gpuSpanMs, s.gpuTopSumMs, s.labDirectMs, s.labTransportMs,
-                      s.stageMs[0], s.stageMs[1], s.stageMs[2], s.stageMs[3], s.stageMs[4],
-                      s.stageMs[5], s.stageMs[6], s.stageMs[7], s.stageMs[8], s.stageMs[9]);
-        out += row;
+    if (mPerfRecorder.SampleCount() == 0) {
+        mPerfRecorder.SetMetadata(mTargets.renderExtent, mTargets.displayExtent,
+                                  mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull);
     }
-    const bool ok = FileSystem::WriteTextAtomic(mLabPerfCsvPath, out);
-    mLabPerfFlushed = true;
-    if (!ok) {
-        mLabPerfWriteFailed = true;
-        MNR_LOG_ERROR("MNR_LAB_PERF_CSV failed to write %s", mLabPerfCsvPath.c_str());
-    } else {
-        MNR_LOG_INFO("MNR_LAB_PERF_CSV wrote %zu samples (mode=%s, bytes=%llu) -> %s",
-                     mLabPerfSamples.size(), trModeStr, static_cast<unsigned long long>(trBytes), mLabPerfCsvPath.c_str());
-    }
-    return ok;
+    return mPerfRecorder.Flush();
 }
 
 void RendererApp::Shutdown() {
     if (!mInitialized) return;
-    if (!mLabPerfCsvPath.empty() && !mLabPerfFlushed && !mLabPerfSamples.empty()) {
-        FlushLabPerfCsv();
+    if (mPerfRecorder.IsEnabled() && !mPerfRecorder.IsFlushed() && mPerfRecorder.SampleCount() > 0) {
+        mPerfRecorder.Flush();
     }
     mNeuralScheduler.Shutdown();
     if (mDevice) mDevice->WaitIdle();

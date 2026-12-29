@@ -37,6 +37,8 @@ include(Shaders)
 set(MNR_CORE_SOURCES
     src/core/Log.cpp
     src/core/FileSystem.cpp
+    src/core/OptionRegistry.cpp
+    src/core/TelemetrySink.cpp
     src/rhi/RhiTypes.cpp
     src/render_graph/RenderGraph.cpp
     src/scene/Camera.cpp
@@ -68,6 +70,7 @@ set(MNR_CORE_SOURCES
     src/research/LabCapture.cpp
     src/research/LabSnapshot.cpp
     src/research/BenchmarkRunner.cpp
+    src/app/CoreOptions.cpp
     src/app/RendererApp.cpp
 )
 

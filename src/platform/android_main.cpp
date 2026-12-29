@@ -1,3 +1,4 @@
+#include "app/CoreOptions.h"
 #include "app/RendererApp.h"
 #include "core/FileSystem.h"
 #include "core/Log.h"
@@ -113,14 +114,11 @@ int32_t HandleInputEvent(android_app* androidApp, AInputEvent* event) {
 
 struct AndroidLaunchOverrides {
     bool valid = true;
-    bool hasCustomCam = false;
-    glm::vec3 camTarget{0.0f};
-    float camDist = 6.0f;
-    float camYaw = 0.0f;
-    float camPitch = 0.0f;
+    mnr::LaunchCameraOverride camera;
 };
 
-void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, AndroidLaunchOverrides& outCam) {
+void CollectIntentStringExtras(android_app* androidApp,
+                               std::vector<std::pair<std::string, std::string>>& outExtras) {
     if (!androidApp || !androidApp->activity || !androidApp->activity->vm || !androidApp->activity->clazz) return;
     JavaVM* vm = androidApp->activity->vm;
     JNIEnv* env = nullptr;
@@ -136,248 +134,140 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
     auto clearJniExc = [&]() {
         if (env->ExceptionCheck()) env->ExceptionClear();
     };
-
-    auto readExtra = [&](jobject intent, jmethodID midGetStr, const char* key) -> std::string {
-        jstring jKey = env->NewStringUTF(key);
-        if (!jKey) {
-            clearJniExc();
-            return {};
-        }
-        auto jVal = static_cast<jstring>(env->CallObjectMethod(intent, midGetStr, jKey));
-        env->DeleteLocalRef(jKey);
+    auto findClassSafe = [&](const char* name) -> jclass {
+        jclass cls = env->FindClass(name);
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
-            if (jVal) env->DeleteLocalRef(jVal);
-            return {};
+            if (cls) env->DeleteLocalRef(cls);
+            return nullptr;
         }
-        if (!jVal) return {};
-        const char* chars = env->GetStringUTFChars(jVal, nullptr);
+        return cls;
+    };
+    auto getMethodSafe = [&](jclass cls, const char* name, const char* sig) -> jmethodID {
+        if (!cls) return nullptr;
+        jmethodID mid = env->GetMethodID(cls, name, sig);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return nullptr;
+        }
+        return mid;
+    };
+    auto callObjSafe = [&](jobject obj, jmethodID mid) -> jobject {
+        if (!obj || !mid) return nullptr;
+        jobject res = env->CallObjectMethod(obj, mid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            if (res) env->DeleteLocalRef(res);
+            return nullptr;
+        }
+        return res;
+    };
+    auto jstrToStd = [&](jstring js) -> std::string {
+        if (!js) return {};
+        const char* chars = env->GetStringUTFChars(js, nullptr);
         if (!chars) {
             clearJniExc();
-            env->DeleteLocalRef(jVal);
             return {};
         }
         std::string res(chars);
-        env->ReleaseStringUTFChars(jVal, chars);
-        env->DeleteLocalRef(jVal);
+        env->ReleaseStringUTFChars(js, chars);
         return res;
     };
 
     jclass actCls = env->GetObjectClass(androidApp->activity->clazz);
-    jmethodID midGetIntent = actCls ? env->GetMethodID(actCls, "getIntent", "()Landroid/content/Intent;") : nullptr;
-    if (!midGetIntent) clearJniExc();
-    jobject intent = midGetIntent ? env->CallObjectMethod(androidApp->activity->clazz, midGetIntent) : nullptr;
-    if (env->ExceptionCheck()) { env->ExceptionClear(); intent = nullptr; }
+    jmethodID midGetIntent = getMethodSafe(actCls, "getIntent", "()Landroid/content/Intent;");
+    jobject intent = callObjSafe(androidApp->activity->clazz, midGetIntent);
 
     if (intent) {
         jclass intCls = env->GetObjectClass(intent);
-        jmethodID midGetStr = intCls ? env->GetMethodID(intCls, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;") : nullptr;
-        if (!midGetStr) clearJniExc();
-        if (midGetStr) {
-            auto& s = cfg.initialSettings;
-            const std::string scene = readExtra(intent, midGetStr, "scene");
-            if (scene == "nss") s.scenePreset = mnr::ScenePreset::SubPixelStress_NSS;
-            else if (scene == "cornell") s.scenePreset = mnr::ScenePreset::CornellBox_GI;
-            else if (scene == "sponza") s.scenePreset = mnr::ScenePreset::SponzaAtrium_MultiLight;
-            else if (scene == "materials") s.scenePreset = mnr::ScenePreset::MaterialGallery_NTC;
-            else if (scene == "texlab") s.scenePreset = mnr::ScenePreset::TextureCompressionLab;
-            else if (scene == "gilab") s.scenePreset = mnr::ScenePreset::DynamicGiLab;
+        jmethodID midGetExtras = getMethodSafe(intCls, "getExtras", "()Landroid/os/Bundle;");
+        jobject bundle = callObjSafe(intent, midGetExtras);
 
-            const std::string labCase = readExtra(intent, midGetStr, "lab_case");
-            if (!labCase.empty() && mnr::IsValidLabCaseName(labCase)) {
-                cfg.initialLabControls.caseName = labCase;
-            }
-            const std::string labSeed = readExtra(intent, midGetStr, "lab_seed");
-            if (!labSeed.empty()) {
-                cfg.initialLabControls.worldSeed = static_cast<uint32_t>(std::strtoul(labSeed.c_str(), nullptr, 10));
-            }
-            const std::string labFrame = readExtra(intent, midGetStr, "lab_frame");
-            if (!labFrame.empty()) {
-                cfg.initialLabControls.logicalFrame = static_cast<uint32_t>(std::max(0, std::atoi(labFrame.c_str())));
-                cfg.initialLabControls.playing = false;
-                cfg.initialLabControls.forceColdHistory = true;
-            }
-            const std::string labCal = readExtra(intent, midGetStr, "lab_calibrate");
-            if (labCal == "0" || labCal == "false") cfg.initialLabControls.calibrateMode = false;
-            else if (labCal == "1" || labCal == "true") cfg.initialLabControls.calibrateMode = true;
+        if (bundle) {
+            jclass bundleCls = env->GetObjectClass(bundle);
+            jclass setCls = findClassSafe("java/util/Set");
+            jclass iterCls = findClassSafe("java/util/Iterator");
+            jclass strCls = findClassSafe("java/lang/String");
 
-            const std::string snapshot = readExtra(intent, midGetStr, "lab_snapshot");
-            if (!snapshot.empty()) {
-                // Intent values are untrusted. Accept only an app-local filename, never a path.
-                constexpr const char* allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
-                if (scene != "gilab" || !labCase.empty() || !labSeed.empty() || !labFrame.empty() ||
-                    !androidApp->activity->externalDataPath || androidApp->activity->externalDataPath[0] == '\0' ||
-                    snapshot.size() > 96 || snapshot.front() == '.' ||
-                    snapshot.find_first_not_of(allowed) != std::string::npos ||
-                    snapshot.size() <= 6 || snapshot.compare(snapshot.size() - 6, 6, ".mnrgi") != 0) {
-                    MNR_LOG_ERROR("Invalid lab_snapshot launch. Use scene=gilab and a local *.mnrgi filename only.");
-                    outCam.valid = false;
-                } else {
-                    cfg.labSnapshotPath = mnr::FileSystem::JoinPath(androidApp->activity->externalDataPath, snapshot);
-                }
-            }
+            jmethodID midKeySet = getMethodSafe(bundleCls, "keySet", "()Ljava/util/Set;");
+            jmethodID midGetObj = getMethodSafe(bundleCls, "get", "(Ljava/lang/String;)Ljava/lang/Object;");
+            jmethodID midIter = getMethodSafe(setCls, "iterator", "()Ljava/util/Iterator;");
+            jmethodID midHasNext = getMethodSafe(iterCls, "hasNext", "()Z");
+            jmethodID midNext = getMethodSafe(iterCls, "next", "()Ljava/lang/Object;");
 
-            const std::string labTransport = readExtra(intent, midGetStr, "lab_transport");
-            if (!labTransport.empty()) {
-                if (scene != "gilab" || cfg.labSnapshotPath.empty()) {
-                    MNR_LOG_ERROR("Invalid lab_transport launch: requires scene=gilab and valid lab_snapshot.");
-                    outCam.valid = false;
-                } else if (labTransport == "off") {
-                    cfg.labTransportMode = mnr::LabTransportMode::Off;
-                } else if (labTransport == "inputs") {
-                    cfg.labTransportMode = mnr::LabTransportMode::Inputs;
-                } else if (labTransport == "b3") {
-                    cfg.labTransportMode = mnr::LabTransportMode::B3;
-                } else {
-                    MNR_LOG_ERROR("Unknown lab_transport '%s' (expected off|inputs|b3).", labTransport.c_str());
-                    outCam.valid = false;
-                }
-            }
+            if (midKeySet && midGetObj && midIter && midHasNext && midNext && strCls) {
+                jobject keySet = callObjSafe(bundle, midKeySet);
+                jobject iter = callObjSafe(keySet, midIter);
 
-            const std::string labTrDetail = readExtra(intent, midGetStr, "lab_transport_detail");
-            if (!labTrDetail.empty()) {
-                if (labTrDetail == "1" || labTrDetail == "true") {
-                    if (cfg.labTransportMode == mnr::LabTransportMode::Off) {
-                        MNR_LOG_ERROR("Invalid lab_transport_detail: requires lab_transport inputs|b3.");
-                        outCam.valid = false;
-                    } else {
-                        cfg.labTransportDetail = true;
+                while (iter) {
+                    const jboolean hasNext = env->CallBooleanMethod(iter, midHasNext);
+                    if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
+                    if (!hasNext) break;
+                    jobject rawKey = callObjSafe(iter, midNext);
+                    if (!rawKey) break;
+                    if (env->IsInstanceOf(rawKey, strCls)) {
+                        auto jKey = static_cast<jstring>(rawKey);
+                        jobject rawVal = env->CallObjectMethod(bundle, midGetObj, jKey);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            if (rawVal) env->DeleteLocalRef(rawVal);
+                        } else if (rawVal) {
+                            if (env->IsInstanceOf(rawVal, strCls)) {
+                                outExtras.emplace_back(jstrToStd(jKey), jstrToStd(static_cast<jstring>(rawVal)));
+                            }
+                            env->DeleteLocalRef(rawVal);
+                        }
                     }
-                } else if (labTrDetail != "0" && labTrDetail != "false") {
-                    MNR_LOG_ERROR("Invalid lab_transport_detail '%s'.", labTrDetail.c_str());
-                    outCam.valid = false;
+                    env->DeleteLocalRef(rawKey);
                 }
+                clearJniExc();
+                if (iter) env->DeleteLocalRef(iter);
+                if (keySet) env->DeleteLocalRef(keySet);
             }
-
-            const std::string labPerfCsv = readExtra(intent, midGetStr, "lab_perf_csv");
-            if (!labPerfCsv.empty()) {
-                constexpr const char* allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
-                if (scene != "gilab" || !androidApp->activity->externalDataPath ||
-                    androidApp->activity->externalDataPath[0] == '\0' ||
-                    labPerfCsv.size() > 96 || labPerfCsv.front() == '.' ||
-                    labPerfCsv.find_first_not_of(allowed) != std::string::npos ||
-                    labPerfCsv.size() <= 4 || labPerfCsv.compare(labPerfCsv.size() - 4, 4, ".csv") != 0) {
-                    MNR_LOG_ERROR("Invalid lab_perf_csv: use scene=gilab and a local *.csv filename only.");
-                    outCam.valid = false;
-                } else {
-                    cfg.labPerfCsvPath = mnr::FileSystem::JoinPath(androidApp->activity->externalDataPath, labPerfCsv);
-                }
-            }
-
-            const std::string labPerfFrames = readExtra(intent, midGetStr, "lab_perf_frames");
-            if (!labPerfFrames.empty()) {
-                char* endPtr = nullptr;
-                long parsed = std::strtol(labPerfFrames.c_str(), &endPtr, 10);
-                if (!endPtr || *endPtr != '\0' || parsed < 1 || parsed > 200000 || cfg.labPerfCsvPath.empty()) {
-                    MNR_LOG_ERROR("Invalid lab_perf_frames '%s' (requires lab_perf_csv and 1..200000).", labPerfFrames.c_str());
-                    outCam.valid = false;
-                } else {
-                    cfg.labPerfMaxFrames = static_cast<uint32_t>(parsed);
-                }
-            }
-
-            const std::string fpsCapStr = readExtra(intent, midGetStr, "fps_cap");
-            if (!fpsCapStr.empty()) {
-                char* endPtr = nullptr;
-                long parsed = std::strtol(fpsCapStr.c_str(), &endPtr, 10);
-                if (!endPtr || *endPtr != '\0' || parsed < 0 || parsed > 240) {
-                    MNR_LOG_ERROR("Invalid fps_cap '%s' (expected integer 0..240).", fpsCapStr.c_str());
-                    outCam.valid = false;
-                } else {
-                    s.targetFpsCap = static_cast<int>(parsed);
-                }
-            }
-
-            const std::string texMode = readExtra(intent, midGetStr, "tex_mode");
-            if (texMode == "raw" || texMode == "uncompressed") s.texCompressionMode = mnr::TextureCompressionMode::Uncompressed;
-            else if (texMode == "astc4x4") s.texCompressionMode = mnr::TextureCompressionMode::Astc4x4;
-            else if (texMode == "astc6x6") s.texCompressionMode = mnr::TextureCompressionMode::Astc6x6;
-            else if (texMode == "astc8x8") s.texCompressionMode = mnr::TextureCompressionMode::Astc8x8;
-            else if (texMode == "ntc" || texMode == "ntc_streaming") s.texCompressionMode = mnr::TextureCompressionMode::NtcStreaming;
-            else if (texMode == "ntc_transcode" || texMode == "transcode") s.texCompressionMode = mnr::TextureCompressionMode::NtcTranscode;
-            else if (texMode == "ntc_inline" || texMode == "inline") s.texCompressionMode = mnr::TextureCompressionMode::NtcInline;
-
-            const std::string inlineFast = readExtra(intent, midGetStr, "ntc_inline_fast");
-            if (inlineFast == "1" || inlineFast == "true") s.ntcInlineFast32 = true;
-
-            const std::string texBudget = readExtra(intent, midGetStr, "tex_budget");
-            if (texBudget == "1" || texBudget == "true") s.texBudgetMode = true;
-
-            const std::string fp16Str = readExtra(intent, midGetStr, "fp16");
-            if (fp16Str == "0" || fp16Str == "false") s.useFp16Hint = false;
-
-            const std::string ntcBe = readExtra(intent, midGetStr, "ntc_backend");
-            if (ntcBe == "auto") s.ntcBackendPref = 0;
-            else if (ntcBe == "gpu" || ntcBe == "fp16") s.ntcBackendPref = 1;
-            else if (ntcBe == "npu" || ntcBe == "nnapi") s.ntcBackendPref = 2;
-            else if (ntcBe == "gpu32" || ntcBe == "fp32") s.ntcBackendPref = 3;
-
-            const std::string ntcMip = readExtra(intent, midGetStr, "ntc_mip");
-            if (!ntcMip.empty()) {
-                char* endPtr = nullptr;
-                long parsed = std::strtol(ntcMip.c_str(), &endPtr, 10);
-                if (endPtr != ntcMip.c_str()) {
-                    s.ntcTargetMip = static_cast<int>(std::clamp<long>(parsed, 0L, 2L));
-                }
-            }
-
-            const std::string ntcTier = readExtra(intent, midGetStr, "ntc_tier");
-            if (ntcTier == "medium" || ntcTier == "med") s.ntcBitrateTier = mnr::NtcBitrateTier::Medium;
-            else if (ntcTier == "high" || ntcTier == "hq") s.ntcBitrateTier = mnr::NtcBitrateTier::High;
-            else if (ntcTier == "low" || ntcTier == "compact") s.ntcBitrateTier = mnr::NtcBitrateTier::Low;
-            else if (ntcTier == "mixed" || ntcTier == "moba") s.ntcBitrateTier = mnr::NtcBitrateTier::Mixed;
-
-            const std::string scale = readExtra(intent, midGetStr, "scale");
-            if (!scale.empty()) {
-                char* endPtr = nullptr;
-                float parsed = std::strtof(scale.c_str(), &endPtr);
-                if (endPtr != scale.c_str() && std::isfinite(parsed)) {
-                    s.renderScale = std::clamp(parsed, 0.25f, 1.0f);
-                }
-            }
-
-            const std::string split = readExtra(intent, midGetStr, "split");
-            if (split == "1" || split == "true") {
-                s.texSplitCompare = true;
-                s.debugView = mnr::DebugViewMode::SplitCompare;
-            }
-            const std::string view = readExtra(intent, midGetStr, "view");
-            if (view == "final") s.debugView = mnr::DebugViewMode::FinalComposite;
-            else if (view == "split") s.debugView = mnr::DebugViewMode::SplitCompare;
-            else if (view == "texerr") s.debugView = mnr::DebugViewMode::CompressionError;
-
-            const std::string loupe = readExtra(intent, midGetStr, "loupe");
-            if (loupe == "1" || loupe == "true") s.enableLoupe = true;
-
-            const std::string showUi = readExtra(intent, midGetStr, "show_ui");
-            if (showUi == "0" || showUi == "false") s.showImGui = false;
-
-            const std::string camStr = readExtra(intent, midGetStr, "cam");
-            if (!camStr.empty()) {
-                float v[6]{};
-                if (std::sscanf(camStr.c_str(), "%f,%f,%f,%f,%f,%f",
-                                &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6 &&
-                    std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) &&
-                    std::isfinite(v[3]) && std::isfinite(v[4]) && std::isfinite(v[5]) &&
-                    v[3] > 0.05f) {
-                    outCam.hasCustomCam = true;
-                    outCam.camTarget = {v[0], v[1], v[2]};
-                    outCam.camDist = v[3];
-                    outCam.camYaw = v[4];
-                    outCam.camPitch = v[5];
-                }
-            }
-            if (!scene.empty() || !texMode.empty() || !ntcBe.empty() || !ntcMip.empty() || !ntcTier.empty() || !inlineFast.empty() || !texBudget.empty()) {
-                MNR_LOG_INFO("Android Intent overrides: scene='%s' tex_mode='%s' ntc_backend='%s' ntc_mip='%s' ntc_tier='%s' inline_fast='%s' tex_budget='%s' scale='%s' split='%s' loupe='%s'",
-                             scene.c_str(), texMode.c_str(), ntcBe.c_str(), ntcMip.c_str(), ntcTier.c_str(), inlineFast.c_str(),
-                             texBudget.c_str(), scale.c_str(), split.c_str(), loupe.c_str());
-            }
+            if (strCls) env->DeleteLocalRef(strCls);
+            if (iterCls) env->DeleteLocalRef(iterCls);
+            if (setCls) env->DeleteLocalRef(setCls);
+            if (bundleCls) env->DeleteLocalRef(bundleCls);
+            env->DeleteLocalRef(bundle);
         }
         if (intCls) env->DeleteLocalRef(intCls);
         env->DeleteLocalRef(intent);
     }
     if (actCls) env->DeleteLocalRef(actCls);
     if (attached) vm->DetachCurrentThread();
+}
+
+void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, AndroidLaunchOverrides& outCam) {
+    std::vector<std::pair<std::string, std::string>> rawExtras;
+    CollectIntentStringExtras(androidApp, rawExtras);
+    if (rawExtras.empty()) return;
+
+    mnr::LaunchExtras launchExtras{};
+    mnr::LaunchOptionPolicy policy{};
+    policy.isAndroid = true;
+    if (androidApp && androidApp->activity && androidApp->activity->externalDataPath &&
+        androidApp->activity->externalDataPath[0] != '\0') {
+        policy.androidExternalDataDir = androidApp->activity->externalDataPath;
+    }
+
+    mnr::OptionRegistry reg;
+    mnr::RegisterRuntimeOptions(reg, cfg.initialSettings, cfg.initialLabControls);
+    mnr::RegisterLaunchOptions(reg, cfg, launchExtras, policy);
+
+    std::string err;
+    if (!reg.ApplyIntentExtras(rawExtras, cfg.optionOverrides, err, true)) {
+        MNR_LOG_ERROR("Invalid Android Intent option: %s", err.c_str());
+        outCam.valid = false;
+        return;
+    }
+    if (!mnr::ValidateLaunchConfig(cfg, launchExtras, reg, true, err)) {
+        MNR_LOG_ERROR("Invalid Android Intent launch config: %s", err.c_str());
+        outCam.valid = false;
+        return;
+    }
+    outCam.camera = launchExtras.camera;
+    MNR_LOG_INFO("Android Intent overrides applied (%zu string extras, %zu deferred set.* overrides)",
+                 rawExtras.size(), cfg.optionOverrides.size());
 }
 
 void InitWindowIfReady(android_app* androidApp, AndroidAppState* state) {
@@ -437,15 +327,16 @@ void InitWindowIfReady(android_app* androidApp, AndroidAppState* state) {
         return out;
     };
     state->initialized = state->app->Initialize(cfg);
-    if (!state->initialized && !cfg.labSnapshotPath.empty()) {
+    if (!state->initialized &&
+        (!cfg.labSnapshotPath.empty() || !cfg.labPerfCsvPath.empty() || !cfg.optionOverrides.empty())) {
         state->finishing = true;
         ANativeActivity_finish(androidApp->activity);
     }
-    if (state->initialized && launchCam.hasCustomCam) {
+    if (state->initialized && launchCam.camera.hasCustomCam) {
         state->app->GetLabControls().hasCustomCamOverride = true;
         state->app->GetLabControls().lockCamera = false;
-        state->app->GetCamera().SetTarget(launchCam.camTarget, launchCam.camDist,
-                                          launchCam.camYaw, launchCam.camPitch);
+        state->app->GetCamera().SetTarget(launchCam.camera.target, launchCam.camera.dist,
+                                          launchCam.camera.yaw, launchCam.camera.pitch);
     }
 }
 

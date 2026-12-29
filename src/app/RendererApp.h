@@ -1,6 +1,8 @@
 #pragma once
 
 #include "app/ImGuiOverlay.h"
+#include "core/OptionRegistry.h"
+#include "core/TelemetrySink.h"
 #include "core/Timer.h"
 #include "core/Types.h"
 #include "neural/INeuralRuntime.h"
@@ -64,6 +66,7 @@ struct AppConfig {
     std::vector<uint32_t> labCaptureFrames;
     bool labFixedSingleFrame = false;
     std::string labCliSummary;
+    std::vector<std::pair<std::string, std::string>> optionOverrides; // Deferred --set / Android set.* overrides
     std::vector<const char*> extraPlatformExtensions;
     std::function<uint64_t(void*)> createVulkanSurfaceFn;
     void* nativeWindowHandle = nullptr;
@@ -89,9 +92,11 @@ public:
     bool FinalizeLabCapture();
     bool FlushLabPerfCsv();
     bool HasLabCaptureError() const { return mLabCaptureFailed; }
-    bool HasLabPerfError() const { return mLabPerfWriteFailed; }
-    bool IsLabPerfFinished() const { return mLabPerfMaxFrames > 0 && mLabPerfFlushed; }
+    bool HasLabPerfError() const { return mPerfRecorder.HasWriteError(); }
+    bool IsLabPerfFinished() const { return mPerfRecorder.IsFinished(); }
     LabControls& GetLabControls() { return mLabControls; }
+    OptionRegistry& GetOptions() { return mOptions; }
+    const TelemetrySink& GetTelemetry() const { return mTelemetry; }
 
     // Unified Mobile Touch input API (Left half = Virtual Joystick movement, Right half = Look/Orbit)
     void SetVirtualJoystick(bool active, glm::vec2 originPx, glm::vec2 knobPx, float radiusPx, glm::vec2 axis);
@@ -195,22 +200,9 @@ private:
     bool mLabTransportReadback = false;
     bool mLabTransportDetail = false;
 
-    struct LabPerfSample {
-        uint64_t frame = 0;
-        float cpuMs = 0.0f;
-        uint64_t gpuSampleFrame = 0;
-        uint8_t gpuValid = 0;
-        float gpuSpanMs = 0.0f;
-        float gpuTopSumMs = 0.0f;
-        float labDirectMs = 0.0f;
-        float labTransportMs = 0.0f;
-        float stageMs[10]{};
-    };
-    std::string mLabPerfCsvPath;
-    uint32_t mLabPerfMaxFrames = 0;
-    bool mLabPerfFlushed = false;
-    bool mLabPerfWriteFailed = false;
-    std::vector<LabPerfSample> mLabPerfSamples;
+    OptionRegistry mOptions;
+    TelemetrySink mTelemetry;
+    FramePerfRecorder mPerfRecorder;
 };
 
 } // namespace mnr
