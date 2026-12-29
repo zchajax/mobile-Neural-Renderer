@@ -551,6 +551,7 @@ void NeuralGiPass::UpdateStaticDescriptors(rhi::IRhiDevice& device, const Render
 }
 
 void NeuralGiPass::OnFeaturePreFrame(FrameContext& fc) {
+    fc.SetFlag("IndirectGI.Active", true);
     const ScenePreset currScene = fc.scene ? fc.scene->GetPreset() : mActiveScenePreset;
     const bool currTodEnabled = fc.settings ? fc.settings->enableTod : false;
     const float currTodHour = fc.targets ? fc.targets->effectiveTodHour

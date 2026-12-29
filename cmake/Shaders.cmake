@@ -253,6 +253,7 @@ function(mnr_add_shader_target TARGET_NAME)
         endif()
         file(GLOB_RECURSE _cpp_compute_sources CONFIGURE_DEPENDS
             "${_mnr_root}/src/passes/*.cpp"
+            "${_mnr_root}/src/features/*.cpp"
             "${_mnr_root}/src/neural/NtcDecoder.cpp"
         )
         add_custom_command(

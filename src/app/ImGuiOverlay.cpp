@@ -1,5 +1,8 @@
 #include "app/ImGuiOverlay.h"
+#include "app/ModuleRegistry.h"
 #include "core/Log.h"
+#include "core/TelemetrySink.h"
+#include "render_graph/DebugViewRegistry.h"
 #include "scene/TodLighting.h"
 #include "neural/NeuralWeightBank.h"
 
@@ -167,7 +170,10 @@ void ImGuiOverlay::BeginFrame(rhi::IRhiDevice& device, rhi::Extent2D displayExte
 
 void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSettings& settings,
                                       const NeuralWeightBank& weights, const UiTelemetry& t,
-                                      LabControls* labControls) {
+                                      LabControls* labControls,
+                                      DebugViewRegistry* debugViews,
+                                      ModuleRegistry* modules,
+                                      const TelemetrySink* frameTelemetry) {
 #if defined(MNR_ENABLE_IMGUI)
     mWindowRects.clear();
     if (!mInitialized || !settings.showImGui) return;
@@ -802,7 +808,7 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
 
                 // ---------------- TAB 4: DEBUG, PROFILER & EXPORT ----------------
                 if (ImGui::BeginTabItem("Debug")) {
-                    const char* debugViews[] = {
+                    const char* debugViewLabels[] = {
                         "Final Composite",
                         "A/B Split (Baseline | Resolved)",
                         "Low-Res Scene Color",
@@ -818,8 +824,29 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
                         "Compression Error Heatmap (TexLab)"
                     };
                     int dView = static_cast<int>(settings.debugView);
-                    if (ImGui::Combo("View Mode", &dView, debugViews, 13)) {
+                    if (ImGui::Combo("View Mode", &dView, debugViewLabels, 13)) {
                         settings.debugView = static_cast<DebugViewMode>(dView);
+                        if (debugViews) debugViews->ClearSelection();
+                    }
+                    if (debugViews) {
+                        const auto& names = debugViews->GetKnownViewNames();
+                        if (!names.empty()) {
+                            const std::string& curSel = debugViews->GetSelectedName();
+                            const char* preview = curSel.empty() ? "<Built-in View>" : curSel.c_str();
+                            if (ImGui::BeginCombo("Custom View", preview)) {
+                                if (ImGui::Selectable("<Built-in View>", curSel.empty())) {
+                                    debugViews->ClearSelection();
+                                }
+                                for (const auto& n : names) {
+                                    const bool sel = (curSel == n);
+                                    if (ImGui::Selectable(n.c_str(), sel)) {
+                                        debugViews->Select(n);
+                                    }
+                                    if (sel) ImGui::SetItemDefaultFocus();
+                                }
+                                ImGui::EndCombo();
+                            }
+                        }
                     }
                     if (settings.debugView == DebugViewMode::SplitCompare) {
                         ImGui::SliderFloat("Split Wipe", &settings.splitPosition, 0.0f, 1.0f);
@@ -960,6 +987,32 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
                     ImGui::EndTabItem();
                 }
 
+                // ---------------- TAB 6: PLUGGABLE RESEARCH MODULES & MEMORY LEDGER ----------------
+                if (modules && !modules->GetModules().empty() && ImGui::BeginTabItem("Modules")) {
+                    ModuleUiContext mCtx{};
+                    mCtx.device = &device;
+                    mCtx.settings = &settings;
+                    mCtx.debugViews = debugViews;
+                    mCtx.telemetry = frameTelemetry;
+                    mCtx.uiScale = mUiScale;
+                    modules->DrawAllUi(mCtx);
+
+                    if (frameTelemetry && !frameTelemetry->GetMemoryEntries().empty()) {
+                        ImGui::Separator();
+                        if (ImGui::CollapsingHeader("Memory Ledger", ImGuiTreeNodeFlags_DefaultOpen)) {
+                            for (const auto& me : frameTelemetry->GetMemoryEntries()) {
+                                ImGui::Text("  %-18s [%-9s] %.2f MiB",
+                                            me.owner.c_str(), me.category.c_str(),
+                                            static_cast<double>(me.bytes) / (1024.0 * 1024.0));
+                            }
+                            ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.85f, 1.0f),
+                                               "Tracked Total: %.2f MiB",
+                                               static_cast<double>(frameTelemetry->GetTotalMemoryBytes()) / (1024.0 * 1024.0));
+                        }
+                    }
+                    ImGui::EndTabItem();
+                }
+
                 ImGui::EndTabBar();
             }
 
@@ -1067,6 +1120,7 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
     }
 #else
     (void)device; (void)settings; (void)weights; (void)t; (void)labControls;
+    (void)debugViews; (void)modules; (void)frameTelemetry;
 #endif
 }
 

@@ -27,8 +27,9 @@ private:
 
     rhi::Format mCurrentFormat = rhi::Format::Undefined;
     rhi::BindGroupLayoutHandle mBindLayout;
-    // 3 sets: [0]=neuralHistory[0], [1]=neuralHistory[1], [2]=neuralOutput
-    rhi::BindGroupHandle mBindGroups[3]{};
+    // Per-frame-slot sets: [frameIndex][0=neuralHistory0, 1=neuralHistory1, 2=neuralOutput]
+    rhi::BindGroupHandle mBindGroups[kMaxFramesInFlight][3]{};
+    rhi::TextureHandle mBoundCustomTex[kMaxFramesInFlight][3]{};
     rhi::PipelineHandle mPipeline;
 };
 

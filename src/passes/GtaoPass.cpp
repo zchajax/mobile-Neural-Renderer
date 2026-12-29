@@ -1,5 +1,4 @@
 #include "passes/GtaoPass.h"
-#include "passes/NeuralGiPass.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
@@ -113,9 +112,7 @@ void GtaoPass::Execute(FrameContext& fc) {
     const bool histValid = targets.aoHistoryValid;
     const glm::vec2 jitterDelta = histValid ? (currJitterUv - mPrevJitterUv) : glm::vec2(0.0f);
 
-    const bool neuralGiActive = fc.settings && fc.scene &&
-                                (fc.settings->giMode == GiMode::NeuralGi) &&
-                                NeuralGiPass::SceneHasGiModel(fc.scene->GetPreset());
+    const bool neuralGiActive = fc.HasFlag("IndirectGI.Active");
 
     const bool halfRes = fc.settings && fc.settings->gtaoHalfRes;
     const uint32_t rawW = halfRes ? std::max(1u, (rw + 1u) / 2u) : rw;

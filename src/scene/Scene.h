@@ -89,6 +89,15 @@ public:
     // Loads a custom glTF 2.0 (.gltf / .glb) scene (falls back to SubPixelStress on error)
     bool LoadGltf(rhi::IRhiDevice& device, const std::string& gltfPath);
 
+    // Loads a module-registered custom procedural scene by factory name via SceneFactoryRegistry
+    bool LoadCustomFactory(rhi::IRhiDevice& device, const std::string& factoryName);
+    uint32_t AddMesh(rhi::IRhiDevice& device, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices) {
+        return UploadMesh(device, verts, indices);
+    }
+    void AddObject(const SceneObject& obj) { mObjects.push_back(obj); }
+    void BeginCustomScene(rhi::IRhiDevice& device, const std::string& name, float lightingProfile = 0.0f);
+    void FinalizeCustomScene(glm::vec3 camTarget, float camDist, float camYawDeg, float camPitchDeg);
+
     // Switches active multi-channel PBR texture compression mode in TextureCompressionLab
     bool SwitchPbrCompressionMode(rhi::IRhiDevice& device,
                                   TextureCompressionMode mode,

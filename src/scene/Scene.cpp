@@ -1,6 +1,7 @@
 #define CGLTF_IMPLEMENTATION
 #define STB_IMAGE_IMPLEMENTATION
 #include "scene/Scene.h"
+#include "scene/SceneFactory.h"
 #include "core/FileSystem.h"
 #include "core/Log.h"
 
@@ -2092,6 +2093,33 @@ bool Scene::LoadGltf(rhi::IRhiDevice& ctx, const std::string& gltfPath) {
     MNR_LOG_INFO("Loaded glTF '%s': %zu meshes, %zu objects, %zu textures",
                  gltfPath.c_str(), mMeshes.size(), mObjects.size(), mTextures.size());
     return true;
+}
+
+void Scene::BeginCustomScene(rhi::IRhiDevice& ctx, const std::string& name, float lightingProfile) {
+    Destroy(ctx);
+    mPreset = ScenePreset::CustomGltf;
+    mSceneName = name.empty() ? "CustomFactoryScene" : name;
+    mLightingProfile = lightingProfile;
+    CreateDefaultTextures(ctx);
+    CreateDummyPbrArraySet(ctx);
+    mElapsedTime = 0.0f;
+}
+
+void Scene::FinalizeCustomScene(glm::vec3 camTarget, float camDist, float camYawDeg, float camPitchDeg) {
+    mCameraTarget = camTarget;
+    mCameraDistance = std::max(0.2f, camDist);
+    mCameraYawDeg = camYawDeg;
+    mCameraPitchDeg = camPitchDeg;
+    UpdateTransforms(false);
+    for (auto& o : mObjects) o.prevModel = o.model;
+}
+
+bool Scene::LoadCustomFactory(rhi::IRhiDevice& ctx, const std::string& factoryName) {
+    if (!SceneFactoryRegistry::Instance().Has(factoryName)) {
+        MNR_LOG_ERROR("SceneFactoryRegistry: unknown custom scene '%s'", factoryName.c_str());
+        return false;
+    }
+    return SceneFactoryRegistry::Instance().Build(factoryName, *this, ctx);
 }
 
 void Scene::UpdateTransforms(bool savePrev) {

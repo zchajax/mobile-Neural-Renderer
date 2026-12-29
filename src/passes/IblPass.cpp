@@ -1,6 +1,5 @@
 #include "passes/IblPass.h"
 #include "core/Log.h"
-#include "passes/NeuralGiPass.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
@@ -255,9 +254,7 @@ void IblPass::Execute(FrameContext& fc) {
     const uint32_t rh = targets.renderExtent.height;
     const glm::mat4 vp = fc.camera ? fc.camera->GetViewProjJittered() : glm::mat4(1.0f);
     const glm::vec3 camPos = fc.camera ? fc.camera->GetPosition() : glm::vec3(0.0f, 2.0f, 6.0f);
-    const bool neuralGiActive = fc.settings && fc.scene &&
-                                (fc.settings->giMode == GiMode::NeuralGi) &&
-                                NeuralGiPass::SceneHasGiModel(fc.scene->GetPreset());
+    const bool neuralGiActive = fc.HasFlag("IndirectGI.Active");
 
     IblApplyUboGpu ubo{};
     ubo.invViewProj = glm::inverse(vp);

@@ -292,7 +292,7 @@ void MetalRhiDevice::DestroyTexture(TextureHandle& tex) {
 
 TextureDesc MetalRhiDevice::GetTextureDesc(TextureHandle tex) const {
     const auto* t = GetTexture(tex);
-    return t ? t->desc : TextureDesc{};
+    return t ? t->desc : TextureDesc{0, 0, 0, 0, TextureType::Tex2D, Format::Undefined, TextureUsage::None, nullptr};
 }
 
 ResourceState MetalRhiDevice::GetTextureState(TextureHandle tex) const {

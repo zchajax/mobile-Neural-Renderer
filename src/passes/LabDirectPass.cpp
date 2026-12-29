@@ -1,5 +1,6 @@
 #include "passes/LabDirectPass.h"
 #include "core/Log.h"
+#include "render_graph/DebugViewRegistry.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
@@ -372,6 +373,12 @@ void LabDirectPass::Execute(FrameContext& fc) {
         cmd.TransitionTexture(mLabDirect, rhi::ResourceState::ShaderRead);
         cmd.TransitionTexture(mLabIndirect, rhi::ResourceState::ShaderRead);
         cmd.TransitionTexture(mLabLitLinear, rhi::ResourceState::ShaderRead);
+
+        if (fc.debugViews) {
+            fc.debugViews->Publish("Lab / Direct D", mLabDirect, DebugVizMode::HdrTonemap, 1.0f);
+            fc.debugViews->Publish("Lab / Lit Linear", mLabLitLinear, DebugVizMode::HdrTonemap, 1.0f);
+            fc.debugViews->Publish("Lab / Indirect G", mLabIndirect, DebugVizMode::HdrTonemap, 1.0f);
+        }
     }
 }
 

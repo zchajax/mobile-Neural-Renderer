@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/ImGuiOverlay.h"
+#include "app/ModuleRegistry.h"
 #include "core/OptionRegistry.h"
 #include "core/TelemetrySink.h"
 #include "core/Timer.h"
@@ -9,6 +10,7 @@
 #include "neural/NeuralJobScheduler.h"
 #include "neural/NeuralWeightBank.h"
 #include "passes/LabTransportPass.h"
+#include "render_graph/DebugViewRegistry.h"
 #include "render_graph/RenderGraph.h"
 #include "research/BenchmarkRunner.h"
 #include "research/LabCapture.h"
@@ -97,6 +99,8 @@ public:
     LabControls& GetLabControls() { return mLabControls; }
     OptionRegistry& GetOptions() { return mOptions; }
     const TelemetrySink& GetTelemetry() const { return mTelemetry; }
+    DebugViewRegistry& GetDebugViews() { return mDebugViews; }
+    ModuleRegistry& GetModules() { return mModules; }
 
     // Unified Mobile Touch input API (Left half = Virtual Joystick movement, Right half = Look/Orbit)
     void SetVirtualJoystick(bool active, glm::vec2 originPx, glm::vec2 knobPx, float radiusPx, glm::vec2 axis);
@@ -125,6 +129,8 @@ private:
     NeuralRuntimeManager mNeuralRuntime;
     NeuralJobScheduler mNeuralScheduler;
     std::unique_ptr<LabSnapshot> mLabSnapshot; // Declared before mGraph so LabTransportPass reference stays valid on unwind
+    DebugViewRegistry mDebugViews;
+    ModuleRegistry mModules;                   // Declared before mGraph so module state outlives module-owned passes
     RenderGraph mGraph;
     ImGuiOverlay mUi;
     BenchmarkRunner mBenchmark;

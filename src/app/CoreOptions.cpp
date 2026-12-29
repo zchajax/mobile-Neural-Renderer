@@ -1,5 +1,9 @@
 #include "app/CoreOptions.h"
+#include "app/ModuleRegistry.h"
 #include "core/FileSystem.h"
+#include "render_graph/DebugViewRegistry.h"
+#include "render_graph/RenderGraph.h"
+#include "scene/SceneFactory.h"
 
 #include <algorithm>
 #include <cmath>
@@ -572,7 +576,8 @@ bool ValidateLaunchConfig(AppConfig& cfg,
     const bool lab = (cfg.initialSettings.scenePreset == ScenePreset::DynamicGiLab);
     const bool anySelfTest = extras.runLabSelfTest || extras.runCoreSelfTest;
 
-    // Pure validation checks FIRST (before any filesystem side effects such as LabCapture::BeginRun)
+    // Reject mode incompatibilities FIRST (zero filesystem side effects) before
+    // LabCapture::BeginRun invalidates any pre-existing manifest in --lab-dump.
     if (anySelfTest && !cfg.optionOverrides.empty()) {
         outError = "unknown --set option '" + cfg.optionOverrides.front().first + "' cannot be used with self-test.";
         return false;
@@ -585,6 +590,12 @@ bool ValidateLaunchConfig(AppConfig& cfg,
         }
         if (anySelfTest || !extras.exportGiLayoutPath.empty() || !cfg.gltfPath.empty()) {
             outError = "--lab-dump is incompatible with self-test, --gltf or layout export.";
+            return false;
+        }
+        // Invalidate any pre-existing manifest.json (complete=false) before remaining Lab option checks
+        // so a failed capture run targeting an existing directory can never leave a stale complete=true manifest.
+        if (!LabCapture::BeginRun(cfg.labDumpDir)) {
+            outError = "--lab-dump requires --scene gilab and a writable capture directory.";
             return false;
         }
     } else if (!cfg.labCaptureFrames.empty()) {
@@ -640,13 +651,6 @@ bool ValidateLaunchConfig(AppConfig& cfg,
         }
     }
 
-    // Perform filesystem side-effect only after ALL pure validation checks succeed
-    if (!cfg.labDumpDir.empty()) {
-        if (!LabCapture::BeginRun(cfg.labDumpDir)) {
-            outError = "--lab-dump requires --scene gilab and a writable capture directory.";
-            return false;
-        }
-    }
     return true;
 }
 
@@ -783,6 +787,90 @@ bool RunCoreInfraSelfTest(std::string* outReport) {
     } dp;
     rec.RecordFrame(0, 8.3f, dp, {640, 360}, {1280, 720}, 1024);
     check(rec.IsFlushed() && rec.HasWriteError() && !rec.Flush(), "FramePerfRecorder unwritable path fails closed");
+
+    // 6. R2 RenderGraph RenderStage deterministic sorting
+    {
+        class TagPass final : public IRenderPass {
+        public:
+            explicit TagPass(const char* n) : mName(n) {}
+            const char* GetName() const override { return mName; }
+            bool Initialize(rhi::IRhiDevice&, const RenderTargets&, rhi::Format) override { return true; }
+            void OnResize(rhi::IRhiDevice&, const RenderTargets&, rhi::Format) override {}
+            void Execute(FrameContext&) override {}
+            void Destroy(rhi::IRhiDevice&) override {}
+        private:
+            const char* mName;
+        };
+        RenderGraph g;
+        g.AddPass<TagPass>(RenderStage::Composite, 0, "comp");
+        g.AddPass<TagPass>(RenderStage::Geometry, 10, "geo_late");
+        g.AddPass<TagPass>(RenderStage::Shadow, 0, "shadow");
+        g.AddPass<TagPass>(RenderStage::Geometry, 0, "geo_early");
+        g.AddPass<TagPass>(RenderStage::Geometry, 0, "geo_early_2");
+        const auto& ord = g.GetOrderedPasses();
+        check(ord.size() == 5 &&
+              std::string(ord[0]->GetName()) == "shadow" &&
+              std::string(ord[1]->GetName()) == "geo_early" &&
+              std::string(ord[2]->GetName()) == "geo_early_2" &&
+              std::string(ord[3]->GetName()) == "geo_late" &&
+              std::string(ord[4]->GetName()) == "comp",
+              "RenderGraph sorts deterministically by (RenderStage, priority, insertionOrder)");
+    }
+
+    // 7. R2 DebugViewRegistry publish / select / stale-handle protection
+    {
+        DebugViewRegistry dv;
+        rhi::TextureHandle h1{101};
+        rhi::TextureHandle h2{202};
+        dv.Publish("Test / A", h1, DebugVizMode::GrayscaleLinear, 2.5f);
+        dv.Publish("Test / A", h2, DebugVizMode::HeatmapScaled, 3.0f);
+        dv.Select("Test / A");
+        const auto* sel = dv.GetActiveSelection();
+        check(sel != nullptr && sel->texture == h2 && sel->viz == DebugVizMode::HeatmapScaled &&
+              std::abs(sel->scale - 3.0f) < 1e-6f,
+              "DebugViewRegistry publish overwrite & active selection");
+        dv.BeginFrame(); // clears stale per-frame handles while retaining known view names
+        check(dv.GetActiveSelection() == nullptr && dv.GetKnownViewNames().size() == 1 &&
+              dv.GetKnownViewNames()[0] == "Test / A",
+              "DebugViewRegistry BeginFrame clears stale handles & preserves view names");
+    }
+
+    // 8. R2 ModuleRegistry option + telemetry lifecycle
+    {
+        class DummyMod final : public IResearchModule {
+        public:
+            const char* GetId() const override { return "dummy_r2"; }
+            const char* GetDisplayName() const override { return "Dummy R2"; }
+            void RegisterOptions(OptionRegistry& o) override {
+                o.AddFloat("Dummy", "dummy_r2.alpha", &alpha, 0.0f, 10.0f, true, "Alpha");
+            }
+            void ReportTelemetry(TelemetrySink& s) const override {
+                s.RecordMetric("Dummy", "alpha", alpha);
+                s.RecordMemory("Dummy", "resident", 4096);
+            }
+            float alpha = 1.0f;
+        };
+        ModuleRegistry mr;
+        auto* dm = mr.Add<DummyMod>();
+        OptionRegistry or2;
+        mr.RegisterAllOptions(or2);
+        std::string e2;
+        check(or2.Set("dummy_r2.alpha", "4.25", e2) && std::abs(dm->alpha - 4.25f) < 1e-6f,
+              "ModuleRegistry option routing");
+        TelemetrySink ts2;
+        mr.ReportAllTelemetry(ts2);
+        check(ts2.GetOwnerMemoryBytes("Dummy") == 4096 && mr.FindById("dummy_r2") == dm,
+              "ModuleRegistry telemetry & lookup");
+    }
+
+    // 9. R2 SceneFactoryRegistry register & duplicate rejection
+    {
+        auto& sf = SceneFactoryRegistry::Instance();
+        const std::string key = "__r2_selftest_scene";
+        const bool firstReg = sf.Has(key) ? true : sf.Register(key, [](Scene&, rhi::IRhiDevice&) { return true; });
+        check(firstReg && sf.Has(key) && !sf.Register(key, [](Scene&, rhi::IRhiDevice&) { return true; }),
+              "SceneFactoryRegistry register & duplicate rejection");
+    }
 
     if (outReport) *outReport = log.str();
     return allOk;

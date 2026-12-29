@@ -1,4 +1,6 @@
 #include "passes/CompositePass.h"
+#include "core/Log.h"
+#include "render_graph/DebugViewRegistry.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
@@ -31,10 +33,14 @@ bool CompositePass::Initialize(rhi::IRhiDevice& device, const RenderTargets& tar
     bgl.entries.push_back({9,  rhi::BindingType::Sampler,        1, rhi::ShaderStage::Fragment});
     bgl.entries.push_back({10, rhi::BindingType::Sampler,        1, rhi::ShaderStage::Fragment});
     bgl.entries.push_back({11, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Fragment});
+    bgl.entries.push_back({12, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Fragment});
     mBindLayout = device.CreateBindGroupLayout(bgl);
 
-    for (int s = 0; s < 3; ++s) {
-        mBindGroups[s] = device.CreateBindGroup({mBindLayout, {}, "CompositeBG"});
+    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+        for (int s = 0; s < 3; ++s) {
+            mBindGroups[fi][s] = device.CreateBindGroup({mBindLayout, {}, "CompositeBG"});
+            mBoundCustomTex[fi][s] = {};
+        }
     }
 
     if (!mBindLayout.IsValid() || !BuildPipeline(device, outputFormat)) {
@@ -50,22 +56,26 @@ void CompositePass::UpdateDescriptors(rhi::IRhiDevice& device, const RenderTarge
         targets.neuralHistory[1],
         targets.neuralOutput
     };
-    for (int s = 0; s < 3; ++s) {
-        using E = rhi::BindGroupEntry;
-        device.UpdateBindGroup(mBindGroups[s], {
-            E::Texture(0, targets.sceneColor),
-            E::Texture(1, neuralTexs[s]),
-            E::Texture(2, targets.albedo),
-            E::Texture(3, targets.normalRoughness),
-            E::Texture(4, targets.motionVectors),
-            E::Texture(5, targets.depth),
-            E::Texture(6, targets.bloomPing),
-            E::Texture(7, targets.indirectGi),
-            E::Texture(8, targets.aoBuffer),
-            E::Sampler(9, targets.linearSampler),
-            E::Sampler(10, targets.nearestSampler),
-            E::Texture(11, targets.referenceColor.IsValid() ? targets.referenceColor : targets.indirectGi),
-        });
+    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+        for (int s = 0; s < 3; ++s) {
+            using E = rhi::BindGroupEntry;
+            device.UpdateBindGroup(mBindGroups[fi][s], {
+                E::Texture(0, targets.sceneColor),
+                E::Texture(1, neuralTexs[s]),
+                E::Texture(2, targets.albedo),
+                E::Texture(3, targets.normalRoughness),
+                E::Texture(4, targets.motionVectors),
+                E::Texture(5, targets.depth),
+                E::Texture(6, targets.bloomPing),
+                E::Texture(7, targets.indirectGi),
+                E::Texture(8, targets.aoBuffer),
+                E::Sampler(9, targets.linearSampler),
+                E::Sampler(10, targets.nearestSampler),
+                E::Texture(11, targets.referenceColor.IsValid() ? targets.referenceColor : targets.indirectGi),
+                E::Texture(12, targets.sceneColor),
+            });
+            mBoundCustomTex[fi][s] = targets.sceneColor;
+        }
     }
 }
 
@@ -77,8 +87,9 @@ void CompositePass::OnResize(rhi::IRhiDevice& device, const RenderTargets& targe
 }
 
 void CompositePass::Execute(FrameContext& fc) {
-    if (!fc.backbufferTexture.IsValid()) return;
+    if (!fc.backbufferTexture.IsValid() || fc.frameIndex >= kMaxFramesInFlight) return;
     auto& targets = *fc.targets;
+    const uint32_t fi = fc.frameIndex;
 
     uint32_t descIdx = 2;
     bool resolvedActive = false;
@@ -102,6 +113,31 @@ void CompositePass::Execute(FrameContext& fc) {
         fc.cmd->TransitionTexture(targets.referenceColor, rhi::ResourceState::ShaderRead);
     }
 
+    // Resolve optional custom published debug view (race-free per-frame-slot binding 12 update)
+    const PublishedDebugView* activeCustom = fc.debugViews ? fc.debugViews->GetActiveSelection() : nullptr;
+    rhi::TextureHandle desiredCustomTex = targets.sceneColor;
+    bool customValid = false;
+    if (activeCustom && activeCustom->texture.IsValid()) {
+        const auto td = fc.device->GetTextureDesc(activeCustom->texture);
+        const bool compatible = (td.width > 0 && td.height > 0) &&
+                                (td.format != rhi::Format::Undefined) &&
+                                (td.type == rhi::TextureType::Tex2D) &&
+                                rhi::HasFlag(td.usage, rhi::TextureUsage::Sampled) &&
+                                !rhi::IsDepthFormat(td.format) &&
+                                td.format != rhi::Format::R32_Uint;
+        if (compatible) {
+            desiredCustomTex = activeCustom->texture;
+            customValid = true;
+            fc.cmd->TransitionTexture(desiredCustomTex, rhi::ResourceState::ShaderRead);
+        }
+    }
+    if (mBoundCustomTex[fi][descIdx] != desiredCustomTex && desiredCustomTex.IsValid()) {
+        fc.device->UpdateBindGroup(mBindGroups[fi][descIdx], {
+            rhi::BindGroupEntry::Texture(12, desiredCustomTex),
+        });
+        mBoundCustomTex[fi][descIdx] = desiredCustomTex;
+    }
+
     rhi::RenderPassBeginDesc rp{};
     rp.extent = targets.displayExtent;
     rp.colorAttachments = {
@@ -114,12 +150,12 @@ void CompositePass::Execute(FrameContext& fc) {
                          static_cast<float>(targets.displayExtent.height), 0.0f, 1.0f});
     fc.cmd->SetScissor({{0, 0}, targets.displayExtent});
     fc.cmd->BindGraphicsPipeline(mPipeline);
-    fc.cmd->BindGroup(0, mBindGroups[descIdx]);
+    fc.cmd->BindGroup(0, mBindGroups[fi][descIdx]);
 
     PushConstants pc{};
     pc.params = {
-        static_cast<float>(fc.settings->debugView),
-        fc.settings->splitPosition,
+        customValid ? (100.0f + static_cast<float>(activeCustom->viz)) : static_cast<float>(fc.settings->debugView),
+        customValid ? activeCustom->scale : fc.settings->splitPosition,
         fc.settings->exposure,
         resolvedActive ? 1.0f : 0.0f
     };
@@ -130,6 +166,7 @@ void CompositePass::Execute(FrameContext& fc) {
         static_cast<float>(targets.displayExtent.height)
     };
     const bool texCompareActive =
+        !customValid &&
         targets.referenceColor.IsValid() &&
         fc.scene && fc.scene->HasPbrLabMaterials() &&
         fc.scene->IsReferencePbrResident() &&
@@ -138,7 +175,7 @@ void CompositePass::Execute(FrameContext& fc) {
         ((fc.settings->debugView == DebugViewMode::SplitCompare) ||
          (fc.settings->debugView == DebugViewMode::ErrorHeatmap) ||
          fc.settings->enableLoupe);
-    const bool giSplitActive = !texCompareActive && fc.settings->giShowBaselineSplit &&
+    const bool giSplitActive = !customValid && !texCompareActive && fc.settings->giShowBaselineSplit &&
                                fc.settings->giMode == GiMode::NeuralGi;
     pc.loupeParams = {
         fc.settings->loupeCenterUv.x,
@@ -165,7 +202,12 @@ void CompositePass::Execute(FrameContext& fc) {
 
 void CompositePass::Destroy(rhi::IRhiDevice& device) {
     device.DestroyPipeline(mPipeline);
-    for (auto& bg : mBindGroups) device.DestroyBindGroup(bg);
+    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+        for (int s = 0; s < 3; ++s) {
+            device.DestroyBindGroup(mBindGroups[fi][s]);
+            mBoundCustomTex[fi][s] = {};
+        }
+    }
     device.DestroyBindGroupLayout(mBindLayout);
 }
 

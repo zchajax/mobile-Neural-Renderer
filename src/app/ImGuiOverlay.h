@@ -16,6 +16,9 @@ struct ANativeWindow;
 namespace mnr {
 
 class NeuralWeightBank;
+class DebugViewRegistry;
+class ModuleRegistry;
+class TelemetrySink;
 
 struct VirtualJoystickVisual {
     bool showRestingPad = false;
@@ -92,7 +95,10 @@ public:
     void BeginFrame(rhi::IRhiDevice& device, rhi::Extent2D displayExtent, float dt);
     void BuildResearchPanel(const rhi::IRhiDevice& device, RenderSettings& settings,
                             const NeuralWeightBank& weights, const UiTelemetry& telemetry,
-                            LabControls* labControls = nullptr);
+                            LabControls* labControls = nullptr,
+                            DebugViewRegistry* debugViews = nullptr,
+                            ModuleRegistry* modules = nullptr,
+                            const TelemetrySink* frameTelemetry = nullptr);
     void EndFrameAndRender(rhi::IRhiDevice& device, rhi::ICommandList& cmd);
     void CancelFrame();
 

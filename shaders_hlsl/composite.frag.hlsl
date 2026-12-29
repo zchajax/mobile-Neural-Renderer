@@ -12,6 +12,7 @@ MNR_BIND(8, 0) Texture2D<float4> uAoBuffer;
 MNR_BIND(9, 0)  SamplerState uLinearSampler;
 MNR_BIND(10, 0) SamplerState uNearestSampler;
 MNR_BIND(11, 0) Texture2D<float4> uReferenceColor;
+MNR_BIND(12, 0) Texture2D<float4> uCustomInspect;
 
 // 64 bytes (half of 128B mobile Vulkan 1.1 push constant limit)
 MNR_PUSH_CONST struct CompositePush {
@@ -148,6 +149,20 @@ float3 EvalView(float2 uv, int mode, float splitPos, bool resolvedActive) {
     } else if (mode == 12) {
         // Amplified multi-channel compression error heatmap (already sRGB HeatColor from GBufferPbrPass)
         return clamp(uBaselineColor.SampleLevel(uLinearSampler, lowUv, 0.0).rgb, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    } else if (mode >= 100) {
+        // Generic custom DebugViewRegistry texture inspection (uses nearest sampler for Vulkan 1.1 RGBA32F safety)
+        float4 val = uCustomInspect.SampleLevel(uNearestSampler, lowUv, 0.0);
+        int viz = mode - 100;
+        float sc = max(splitPos, 1e-4);
+        if (viz == 0) return ApplyPostAndSrgb(val.rgb * sc, uv, false);                           // HdrTonemap
+        if (viz == 1) return LinearToSrgb(clamp(val.rgb * sc, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0))); // LinearToSrgb
+        if (viz == 2) return clamp(val.rgb * sc, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));  // RawSrgb
+        if (viz == 3) {                                                                          // GrayscaleLinear
+            float g = clamp(val.r * sc, 0.0, 1.0);
+            return LinearToSrgb(float3(g, g, g));
+        }
+        if (viz == 4) return clamp(val.xyz * 0.5 + 0.5, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)); // SignedNormal
+        return HeatColor(length(max(val.rgb, float3(0.0, 0.0, 0.0))) * sc);                      // HeatmapScaled
     }
     return ApplyPostAndSrgb(resolvedHdr, uv, true);
 }

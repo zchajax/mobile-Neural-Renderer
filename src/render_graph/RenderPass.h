@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <string>
+#include <unordered_set>
 
 namespace mnr {
 
@@ -13,6 +14,7 @@ class Camera;
 class NeuralWeightBank;
 class NeuralRuntimeManager;
 class NeuralJobScheduler;
+class DebugViewRegistry;
 
 // Validate the full descriptor range. A valid allocation need not be mapped, and
 // UpdateBuffer's staging fallback requires TransferDst, which upload buffers lack.
@@ -94,6 +96,17 @@ struct FrameContext {
     NeuralWeightBank* weights = nullptr;
     NeuralRuntimeManager* neuralRuntime = nullptr;
     NeuralJobScheduler* neuralScheduler = nullptr;
+    DebugViewRegistry* debugViews = nullptr;
+
+    // Semantic inter-pass frame flags (eliminates cross-pass #include coupling, e.g. "IndirectGI.Active")
+    std::unordered_set<std::string> semanticFlags;
+    void SetFlag(const std::string& key, bool active = true) {
+        if (active) semanticFlags.insert(key);
+        else semanticFlags.erase(key);
+    }
+    bool HasFlag(const std::string& key) const {
+        return semanticFlags.find(key) != semanticFlags.end();
+    }
 
     // Explicit view semantics & temporal history write ownership
     RenderViewRole viewRole = RenderViewRole::Main;

@@ -40,6 +40,7 @@ set(MNR_CORE_SOURCES
     src/core/OptionRegistry.cpp
     src/core/TelemetrySink.cpp
     src/rhi/RhiTypes.cpp
+    src/render_graph/DebugViewRegistry.cpp
     src/render_graph/RenderGraph.cpp
     src/scene/Camera.cpp
     src/scene/DynamicGiLab.cpp
@@ -66,11 +67,14 @@ set(MNR_CORE_SOURCES
     src/passes/TaaPass.cpp
     src/passes/BloomPass.cpp
     src/passes/CompositePass.cpp
+    src/features/TemplateExperimentModule.cpp
     src/research/DatasetDumper.cpp
     src/research/LabCapture.cpp
     src/research/LabSnapshot.cpp
     src/research/BenchmarkRunner.cpp
+    src/app/BuiltinModules.cpp
     src/app/CoreOptions.cpp
+    src/app/ModuleRegistry.cpp
     src/app/RendererApp.cpp
 )
 

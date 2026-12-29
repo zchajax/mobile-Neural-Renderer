@@ -1,4 +1,5 @@
 #include "app/RendererApp.h"
+#include "app/BuiltinModules.h"
 #include "app/CoreOptions.h"
 #include "core/FileSystem.h"
 #include "core/Log.h"
@@ -61,8 +62,22 @@ bool RendererApp::Initialize(const AppConfig& config) {
                            : (mLabTransportMode == LabTransportMode::Inputs) ? "inputs" : "off";
     mPerfRecorder.Reset({config.labPerfCsvPath, config.labPerfMaxFrames, trModeName, mLabTransportDetail});
     mTelemetry.ResetFrame();
+    mDebugViews = DebugViewRegistry{};
+    mModules.Clear();
+    RegisterBuiltinResearchModules(mModules);
     mOptions = OptionRegistry{};
     RegisterRuntimeOptions(mOptions, mSettings, mLabControls);
+    mOptions.AddAction(
+        "Debug", "debug.custom_view",
+        [this](const std::string& raw, std::string& /*err*/) -> bool {
+            if (raw.empty() || raw == "none") mDebugViews.ClearSelection();
+            else mDebugViews.Select(raw);
+            return true;
+        },
+        "Inspect any module-published texture by exact name (empty/none = built-in view)",
+        "", "", false, "", false,
+        [this]() { return mDebugViews.GetSelectedName(); });
+    mModules.RegisterAllOptions(mOptions);
     mIsMobileUi = config.isMobileUi;
     if (mIsMobileUi) {
         mSettings.cameraMode = CameraMode::UEFreeFly;
@@ -233,26 +248,41 @@ bool RendererApp::Initialize(const AppConfig& config) {
         mWeights.LoadInlineMlpWeights(*mDevice, config.inlineMlpWeightsPath);
     }
 
-    mShadowPass = mGraph.AddPass<ShadowMapPass>();
-    mTexCompareRefPass = mGraph.AddPass<TexCompareRefPass>();
-    mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
-    mLabDirectPass = mGraph.AddPass<LabDirectPass>();
+    mShadowPass        = mGraph.AddPass<ShadowMapPass>(RenderStage::Shadow, 0);
+    mTexCompareRefPass = mGraph.AddPass<TexCompareRefPass>(RenderStage::PrePass, 0);
+    mGBufferPass       = mGraph.AddPass<GBufferPbrPass>(RenderStage::Geometry, 0);
+    mLabDirectPass     = mGraph.AddPass<LabDirectPass>(RenderStage::Geometry, 10);
     if (mLabSnapshot && mLabTransportMode != LabTransportMode::Off) {
         mLabTransportPass = mGraph.AddPass<LabTransportPass>(
+            RenderStage::SceneAnalysis, 0,
             *mLabSnapshot, mLabTransportMode, mLabTransportReadback, mLabTransportDetail);
     }
-    mGtaoPass = mGraph.AddPass<GtaoPass>();
-    mGiPass = mGraph.AddPass<NeuralGiPass>();
+    mGtaoPass          = mGraph.AddPass<GtaoPass>(RenderStage::AmbientOcclusion, 0);
+    mGiPass            = mGraph.AddPass<NeuralGiPass>(RenderStage::IndirectLighting, 0);
     mGiPass->SetGridScaleMode(mAppliedGiGridScaleMode);
     mGiPass->SetUseInt8Lightmap(*mDevice, mAppliedGiInt8Lightmap);
-    mIblPass = mGraph.AddPass<IblPass>();
+    mIblPass           = mGraph.AddPass<IblPass>(RenderStage::SpecularIbl, 0);
     mTexCompareRefPass->SetSubPasses(mGBufferPass, mGtaoPass, mIblPass);
-    mTranslucentPass = mGraph.AddPass<TranslucentPass>();
-    mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
-    mMlpPass = mGraph.AddPass<NeuralMaterialMlpPass>();
-    mTaaPass = mGraph.AddPass<TaaPass>();
-    mBloomPass = mGraph.AddPass<BloomPass>();
-    mCompositePass = mGraph.AddPass<CompositePass>();
+    mTranslucentPass   = mGraph.AddPass<TranslucentPass>(RenderStage::Translucency, 0);
+    mUpscalePass       = mGraph.AddPass<NeuralUpscalePass>(RenderStage::DenoiseUpscale, 0);
+    mMlpPass           = mGraph.AddPass<NeuralMaterialMlpPass>(RenderStage::DenoiseUpscale, 10);
+    mTaaPass           = mGraph.AddPass<TaaPass>(RenderStage::DenoiseUpscale, 20);
+    mBloomPass         = mGraph.AddPass<BloomPass>(RenderStage::PostProcess, 0);
+    mCompositePass     = mGraph.AddPass<CompositePass>(RenderStage::Composite, 0);
+
+    ModuleInitContext modCtx{};
+    modCtx.device = mDevice.get();
+    modCtx.targets = &mTargets;
+    modCtx.scene = &mScene;
+    modCtx.settings = &mSettings;
+    modCtx.options = &mOptions;
+    modCtx.debugViews = &mDebugViews;
+    if (!mModules.RegisterAllPasses(mGraph, modCtx)) {
+        MNR_LOG_ERROR("RendererApp::Initialize: Research module pass registration failed; rolling back.");
+        mInitialized = true;
+        Shutdown();
+        return false;
+    }
 
     if (!mGraph.InitializeAll(*mDevice, mTargets, outputFormat)) {
         MNR_LOG_ERROR("RendererApp::Initialize: RenderGraph pass initialization failed; rolling back.");
@@ -260,6 +290,8 @@ bool RendererApp::Initialize(const AppConfig& config) {
         Shutdown();
         return false;
     }
+
+    mModules.NotifySceneChanged(mScene, *mDevice);
 
     mGBufferPass->UpdateSceneTextures(*mDevice, mScene, mTargets.repeatSampler);
     mUpscalePass->BindWeightBuffer(*mDevice, mWeights.GetUpscalerBuffer());
@@ -560,6 +592,7 @@ void RendererApp::RenderFrame() {
             mCompositePass->OnResize(*mDevice, mTargets, mDevice->GetSwapchainFormat());
         }
         mGBufferPass->UpdateSceneTextures(*mDevice, mScene, mTargets.repeatSampler);
+        mModules.NotifySceneChanged(mScene, *mDevice);
         mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
                           mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
         mTargets.historyValid = false;
@@ -1055,8 +1088,12 @@ void RendererApp::RenderFrame() {
         tel.labState = isDynamicGiLab ? &mLabCurrState : nullptr;
 
         mUi.BeginFrame(*mDevice, mTargets.displayExtent, dt);
-        mUi.BuildResearchPanel(*mDevice, mSettings, mWeights, tel, mLabSnapshot ? nullptr : &mLabControls);
+        mUi.BuildResearchPanel(*mDevice, mSettings, mWeights, tel,
+                               mLabSnapshot ? nullptr : &mLabControls,
+                               &mDebugViews, &mModules, &mTelemetry);
     }
+
+    mDebugViews.BeginFrame();
 
     FrameContext fc{};
     fc.device = mDevice.get();
@@ -1073,6 +1110,7 @@ void RendererApp::RenderFrame() {
     fc.weights = &mWeights;
     fc.neuralRuntime = &mNeuralRuntime;
     fc.neuralScheduler = &mNeuralScheduler;
+    fc.debugViews = &mDebugViews;
     if (!mDevice->IsHeadless()) {
         fc.drawUiFn = [this](rhi::ICommandList& c) { mUi.EndFrameAndRender(*mDevice, c); };
     }
@@ -1080,6 +1118,7 @@ void RendererApp::RenderFrame() {
         return mDevice->FlushAndRestartCommandList(cmd, outPreBatchCompleted);
     };
 
+    mModules.PreFrameAll(fc);
     mGraph.PreFrameAll(fc);
     cmd->ResetTimestamps(fi, mFrameNumber);
 
@@ -1209,6 +1248,7 @@ void RendererApp::RenderFrame() {
             const auto mem = mScene.GetTexLabMemoryBreakdown();
             mTelemetry.RecordMemory("TexLab", "resident", mem.totalResidentTexLabVramBytes);
         }
+        mModules.ReportAllTelemetry(mTelemetry);
     }
 
     if (mPerfRecorder.IsEnabled() && !mPerfRecorder.IsFlushed() && endStatus == rhi::FrameStatus::Ready) {
@@ -1379,6 +1419,7 @@ void RendererApp::Shutdown() {
     if (mDevice) mDevice->WaitIdle();
     mUi.Shutdown(*mDevice);
     mGraph.DestroyAll(*mDevice);
+    mModules.ShutdownAll(*mDevice);
     mLabTransportPass = nullptr;
     mScene.Destroy(*mDevice);
     mNeuralRuntime.Shutdown();

@@ -1,15 +1,38 @@
 #include "render_graph/RenderGraph.h"
 #include "core/Log.h"
 
+#include <algorithm>
+
 namespace mnr {
 
+void RenderGraph::SortPasses() {
+    if (mSorted && mOrderedView.size() == mSlots.size()) return;
+    std::stable_sort(mSlots.begin(), mSlots.end(), [](const PassSlot& a, const PassSlot& b) {
+        if (a.stage != b.stage) return static_cast<uint8_t>(a.stage) < static_cast<uint8_t>(b.stage);
+        if (a.priority != b.priority) return a.priority < b.priority;
+        return a.insertionOrder < b.insertionOrder;
+    });
+    mOrderedView.clear();
+    mOrderedView.reserve(mSlots.size());
+    for (const auto& s : mSlots) {
+        mOrderedView.push_back(s.pass.get());
+    }
+    mSorted = true;
+}
+
+const std::vector<IRenderPass*>& RenderGraph::GetOrderedPasses() {
+    SortPasses();
+    return mOrderedView;
+}
+
 bool RenderGraph::InitializeAll(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) {
-    for (size_t i = 0; i < mPasses.size(); ++i) {
-        if (!mPasses[i]->Initialize(device, targets, outputFormat)) {
+    SortPasses();
+    for (size_t i = 0; i < mSlots.size(); ++i) {
+        if (!mSlots[i].pass->Initialize(device, targets, outputFormat)) {
             MNR_LOG_ERROR("RenderGraph: pass '%s' failed to initialize; rolling back initialized passes.",
-                          mPasses[i]->GetName());
+                          mSlots[i].pass->GetName());
             for (size_t j = i + 1; j > 0; --j) {
-                mPasses[j - 1]->Destroy(device);
+                mSlots[j - 1].pass->Destroy(device);
             }
             return false;
         }
@@ -18,22 +41,25 @@ bool RenderGraph::InitializeAll(rhi::IRhiDevice& device, const RenderTargets& ta
 }
 
 void RenderGraph::ResizeAll(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) {
-    for (auto& p : mPasses) {
-        p->OnResize(device, targets, outputFormat);
+    SortPasses();
+    for (auto& s : mSlots) {
+        s.pass->OnResize(device, targets, outputFormat);
     }
 }
 
 void RenderGraph::PreFrameAll(FrameContext& fc) {
-    for (auto& p : mPasses) {
+    SortPasses();
+    for (auto& s : mSlots) {
         if (fc.Failed()) break;
         // Notify host-sync / async NPU passes (even when disabled) so enabled -> disabled transitions flush cleanly.
-        if (IHostSyncPass* hs = p->GetHostSyncInterface()) {
+        if (IHostSyncPass* hs = s.pass->GetHostSyncInterface()) {
             hs->OnPreFrame(fc);
         }
     }
 }
 
 bool RenderGraph::ExecuteAll(FrameContext& fc) {
+    SortPasses();
     const char* passName = "frame setup";
     if (!fc.device || !fc.cmd || fc.frameIndex >= kMaxFramesInFlight) {
         fc.Fail("invalid device, command list or frame slot");
@@ -41,7 +67,8 @@ bool RenderGraph::ExecuteAll(FrameContext& fc) {
         fc.Fail("invalid backbuffer");
     }
 
-    for (auto& p : mPasses) {
+    for (auto& s : mSlots) {
+        auto& p = s.pass;
         if (fc.Failed()) break;
         if (!p->IsEnabled(fc)) continue;
 
@@ -81,10 +108,13 @@ bool RenderGraph::ExecuteAll(FrameContext& fc) {
 }
 
 void RenderGraph::DestroyAll(rhi::IRhiDevice& device) {
-    for (auto it = mPasses.rbegin(); it != mPasses.rend(); ++it) {
-        (*it)->Destroy(device);
+    for (auto it = mSlots.rbegin(); it != mSlots.rend(); ++it) {
+        it->pass->Destroy(device);
     }
-    mPasses.clear();
+    mSlots.clear();
+    mOrderedView.clear();
+    mNextOrder = 0;
+    mSorted = true;
 }
 
 } // namespace mnr

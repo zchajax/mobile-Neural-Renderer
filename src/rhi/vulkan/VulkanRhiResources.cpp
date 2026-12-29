@@ -288,7 +288,7 @@ void VulkanRhiDevice::DestroyTexture(TextureHandle& tex) {
 
 TextureDesc VulkanRhiDevice::GetTextureDesc(TextureHandle tex) const {
     auto* s = GetTexture(tex);
-    return s ? s->desc : TextureDesc{};
+    return s ? s->desc : TextureDesc{0, 0, 0, 0, TextureType::Tex2D, Format::Undefined, TextureUsage::None, nullptr};
 }
 
 ResourceState VulkanRhiDevice::GetTextureState(TextureHandle tex) const {
