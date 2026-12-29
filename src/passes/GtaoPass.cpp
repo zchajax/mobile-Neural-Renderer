@@ -1,5 +1,7 @@
 #include "passes/GtaoPass.h"
+#include "render_graph/PassHelpers.h"
 #include "render_graph/RenderGraph.h"
+#include "rhi/ShaderReflection.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
@@ -8,87 +10,24 @@
 
 namespace mnr {
 
-bool GtaoPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
-    rhi::BindGroupLayoutDesc gBgl{};
-    gBgl.debugName = "GtaoBGL";
-    gBgl.entries = {
-        {0, rhi::BindingType::UniformBuffer,  1, rhi::ShaderStage::Compute},
-        {1, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {3, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute},
-        {4, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-    };
-    mGtaoBindLayout = device.CreateBindGroupLayout(gBgl);
-
-    rhi::BindGroupLayoutDesc dBgl{};
-    dBgl.debugName = "GtaoDenoiseBGL";
-    dBgl.entries = {
-        {0, rhi::BindingType::UniformBuffer,  1, rhi::ShaderStage::Compute},
-        {1, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {3, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {4, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {5, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute},
-        {6, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute},
-        {7, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {8, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {9, rhi::BindingType::Sampler,        1, rhi::ShaderStage::Compute},
-    };
-    mDenoiseBindLayout = device.CreateBindGroupLayout(dBgl);
-
-    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        for (uint32_t v = 0; v < kViewSlots; ++v) {
-            mUbos[f][v] = device.CreateBuffer({sizeof(GtaoUboGpu), rhi::BufferUsage::Uniform,
-                                               rhi::MemoryUsage::CpuToGpu, true,
-                                               v == 0 ? "GtaoUBO_Main" : "GtaoUBO_Ref"});
-            mGtaoGroups[f][v] = device.CreateBindGroup({mGtaoBindLayout, {}, "GtaoBG"});
-            mDenoiseGroups[f][v] = device.CreateBindGroup({mDenoiseBindLayout, {}, "GtaoDenoiseBG"});
-        }
-    }
-
-    mGtaoPipeline = device.CreateComputePipeline({"gtao.comp", {mGtaoBindLayout}, 0, "GtaoPipe"});
-    mDenoisePipeline = device.CreateComputePipeline({"gtao_denoise.comp", {mDenoiseBindLayout}, 0, "GtaoDenoisePipe"});
-    if (!mGtaoPipeline.IsValid() || !mDenoisePipeline.IsValid()) {
+bool GtaoPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& /*targets*/, rhi::Format /*outputFormat*/) {
+    mGtaoPipeline = rhi::CreateComputePipelineReflected(
+        device, "gtao.comp", mGtaoBindLayout, "GtaoPipe");
+    if (!mGtaoPipeline.IsValid()) {
+        Destroy(device);
         return false;
     }
-
-    UpdateDescriptors(device, targets);
+    mDenoisePipeline = rhi::CreateComputePipelineReflected(
+        device, "gtao_denoise.comp", mDenoiseBindLayout, "GtaoDenoisePipe");
+    if (!mDenoisePipeline.IsValid()) {
+        Destroy(device);
+        return false;
+    }
     return true;
 }
 
-void GtaoPass::UpdateDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets) {
-    using E = rhi::BindGroupEntry;
-    const rhi::TextureHandle aoPlaceholder = targets.aoBuffer;
-    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        for (uint32_t v = 0; v < kViewSlots; ++v) {
-            device.UpdateBindGroup(mGtaoGroups[f][v], {
-                E::Uniform(0, mUbos[f][v], sizeof(GtaoUboGpu)),
-                E::Texture(1, targets.depth),
-                E::Texture(2, targets.normalRoughness),
-                E::StorageTex(3, aoPlaceholder),
-                E::Texture(4, targets.sceneColor),
-            });
-            device.UpdateBindGroup(mDenoiseGroups[f][v], {
-                E::Uniform(0, mUbos[f][v], sizeof(GtaoUboGpu)),
-                E::Texture(1, aoPlaceholder),
-                E::Texture(2, targets.depth),
-                E::Texture(3, targets.normalRoughness),
-                E::Texture(4, targets.albedo),
-                E::StorageTex(5, targets.aoBuffer),
-                E::StorageTex(6, targets.sceneColor),
-                E::Texture(7, aoPlaceholder),
-                E::Texture(8, targets.motionVectors),
-                E::Sampler(9, targets.linearSampler),
-            });
-            mBoundAoRaw[f][v] = aoPlaceholder;
-            mBoundAoHistory[f][v] = aoPlaceholder;
-        }
-    }
-}
-
-void GtaoPass::OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
+void GtaoPass::OnResize(rhi::IRhiDevice&, const RenderTargets&, rhi::Format) {
     mPrevJitterUv = {0.0f, 0.0f};
-    UpdateDescriptors(device, targets);
 }
 
 void GtaoPass::Setup(RenderGraphBuilder& b, const FrameContext& fc) {
@@ -108,6 +47,7 @@ void GtaoPass::Setup(RenderGraphBuilder& b, const FrameContext& fc) {
 }
 
 void GtaoPass::Execute(FrameContext& fc) {
+    if (!fc.targets) return fc.Fail("GtaoPass: missing render targets");
     auto& targets = *fc.targets;
     const bool enabled = (fc.settings == nullptr) || fc.settings->enableGtao;
 
@@ -119,33 +59,19 @@ void GtaoPass::Execute(FrameContext& fc) {
         fc.cmd->TransitionTexture(targets.aoBuffer, rhi::ResourceState::ShaderRead);
         return;
     }
+    if (!fc.uniforms || !fc.blackboard) {
+        return fc.Fail("GtaoPass: missing FrameUniformArena or ResourceBlackboard");
+    }
 
-    const uint32_t fi = fc.frameIndex % kMaxFramesInFlight;
-    const uint32_t vi = (fc.viewRole == RenderViewRole::TexCompareRef) ? 1u : 0u;
     const uint32_t rw = targets.renderExtent.width;
     const uint32_t rh = targets.renderExtent.height;
-
-    const rhi::TextureHandle aoRaw = fc.blackboard ? fc.blackboard->GetTexture("Gtao.Raw") : targets.aoRaw;
-    const rhi::TextureHandle aoHistory = fc.blackboard ? fc.blackboard->GetTexture("Gtao.History") : targets.aoHistory;
+    const rhi::TextureHandle aoRaw = fc.blackboard->GetTexture("Gtao.Raw");
+    const rhi::TextureHandle aoHistory = fc.blackboard->GetTexture("Gtao.History");
     if (!aoRaw.IsValid() || !aoHistory.IsValid()) {
         return fc.Fail("GtaoPass: missing pooled Gtao.Raw or Gtao.History");
     }
-    if (fc.blackboard && fc.blackboard->WasPersistentReset("Gtao.History")) {
+    if (fc.blackboard->WasPersistentReset("Gtao.History")) {
         targets.aoHistoryValid = false;
-    }
-
-    if (mBoundAoRaw[fi][vi] != aoRaw) {
-        fc.device->UpdateBindGroup(mGtaoGroups[fi][vi], {
-            rhi::BindGroupEntry::StorageTex(3, aoRaw),
-        });
-    }
-    if (mBoundAoRaw[fi][vi] != aoRaw || mBoundAoHistory[fi][vi] != aoHistory) {
-        fc.device->UpdateBindGroup(mDenoiseGroups[fi][vi], {
-            rhi::BindGroupEntry::Texture(1, aoRaw),
-            rhi::BindGroupEntry::Texture(7, aoHistory),
-        });
-        mBoundAoRaw[fi][vi] = aoRaw;
-        mBoundAoHistory[fi][vi] = aoHistory;
     }
 
     const glm::mat4 view = fc.camera ? fc.camera->GetView() : glm::mat4(1.0f);
@@ -154,7 +80,6 @@ void GtaoPass::Execute(FrameContext& fc) {
     const glm::vec2 currJitterUv = fc.camera ? fc.camera->GetJitterUv() : glm::vec2(0.0f);
     const bool histValid = targets.aoHistoryValid;
     const glm::vec2 jitterDelta = histValid ? (currJitterUv - mPrevJitterUv) : glm::vec2(0.0f);
-
     const bool neuralGiActive = fc.HasFlag("IndirectGI.Active");
 
     const bool halfRes = fc.settings && fc.settings->gtaoHalfRes;
@@ -187,15 +112,29 @@ void GtaoPass::Execute(FrameContext& fc) {
         1.0f / static_cast<float>(rawW),
         1.0f / static_cast<float>(rawH)
     };
-    fc.device->UpdateBuffer(mUbos[fi][vi], &ubo, sizeof(ubo));
+
+    const UniformSlice uboSlice = fc.uniforms->Push(fc, ubo);
+    if (!uboSlice.IsValid()) {
+        return fc.Fail("GtaoPass: FrameUniformArena exhausted");
+    }
+
+    using E = rhi::BindGroupEntry;
 
     // Stage 1: Horizon-based GTAO -> pooled Gtao.Raw
     fc.cmd->TransitionTexture(aoRaw, rhi::ResourceState::StorageReadWrite);
-    fc.cmd->BindComputePipeline(mGtaoPipeline);
-    fc.cmd->BindGroup(0, mGtaoGroups[fi][vi]);
-    fc.cmd->Dispatch((rawW + 7) / 8, (rawH + 7) / 8, 1);
+    if (!PassHelpers::DispatchCompute(fc, mGtaoPipeline, mGtaoBindLayout,
+                                      {
+                                          uboSlice.AsBinding(0),
+                                          E::Texture(1, targets.depth),
+                                          E::Texture(2, targets.normalRoughness),
+                                          E::StorageTex(3, aoRaw),
+                                          E::Texture(4, targets.sceneColor),
+                                      },
+                                      PassHelpers::DivUp(rawW, 8u), PassHelpers::DivUp(rawH, 8u), 1u)) {
+        return;
+    }
 
-    // Stage 2: Edge-aware 5x5 bilateral + temporal denoise -> targets.aoBuffer (single batched barrier)
+    // Stage 2: Edge-aware 5x5 bilateral + temporal denoise -> targets.aoBuffer
     const rhi::TextureBarrierDesc stage2Barriers[4] = {
         {aoRaw, rhi::ResourceState::ShaderRead},
         {aoHistory, rhi::ResourceState::ShaderRead},
@@ -204,9 +143,22 @@ void GtaoPass::Execute(FrameContext& fc) {
     };
     fc.cmd->TransitionBatch(stage2Barriers, 4);
 
-    fc.cmd->BindComputePipeline(mDenoisePipeline);
-    fc.cmd->BindGroup(0, mDenoiseGroups[fi][vi]);
-    fc.cmd->Dispatch((rw + 7) / 8, (rh + 7) / 8, 1);
+    if (!PassHelpers::DispatchCompute(fc, mDenoisePipeline, mDenoiseBindLayout,
+                                      {
+                                          uboSlice.AsBinding(0),
+                                          E::Texture(1, aoRaw),
+                                          E::Texture(2, targets.depth),
+                                          E::Texture(3, targets.normalRoughness),
+                                          E::Texture(4, targets.albedo),
+                                          E::StorageTex(5, targets.aoBuffer),
+                                          E::StorageTex(6, targets.sceneColor),
+                                          E::Texture(7, aoHistory),
+                                          E::Texture(8, targets.motionVectors),
+                                          E::Sampler(9, targets.linearSampler),
+                                      },
+                                      PassHelpers::DivUp(rw, 8u), PassHelpers::DivUp(rh, 8u), 1u)) {
+        return;
+    }
 
     // Persist denoised AO into aoHistory ONLY when this view owns temporal history writes
     if (fc.allowHistoryWrite) {
@@ -231,15 +183,6 @@ void GtaoPass::Execute(FrameContext& fc) {
 void GtaoPass::Destroy(rhi::IRhiDevice& device) {
     device.DestroyPipeline(mGtaoPipeline);
     device.DestroyPipeline(mDenoisePipeline);
-    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        for (uint32_t v = 0; v < kViewSlots; ++v) {
-            device.DestroyBindGroup(mGtaoGroups[f][v]);
-            device.DestroyBindGroup(mDenoiseGroups[f][v]);
-            device.DestroyBuffer(mUbos[f][v]);
-            mBoundAoRaw[f][v] = {};
-            mBoundAoHistory[f][v] = {};
-        }
-    }
     device.DestroyBindGroupLayout(mGtaoBindLayout);
     device.DestroyBindGroupLayout(mDenoiseBindLayout);
 }

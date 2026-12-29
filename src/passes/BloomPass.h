@@ -15,7 +15,7 @@ public:
     }
 
     bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
-    void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void OnResize(rhi::IRhiDevice&, const RenderTargets&, rhi::Format) override {}
     void Setup(RenderGraphBuilder& b, const FrameContext& fc) override;
     void Execute(FrameContext& fc) override;
     void Destroy(rhi::IRhiDevice& device) override;
@@ -30,15 +30,7 @@ private:
         glm::vec4 direction;
     };
 
-    void UpdateStaticSamplers(rhi::IRhiDevice& device, const RenderTargets& targets);
-
     rhi::BindGroupLayoutHandle mBindLayout;
-    rhi::BindGroupHandle mPrefilterGroups[kMaxFramesInFlight]{};
-    rhi::BindGroupHandle mBlurGroups[kMaxFramesInFlight][2]{};
-    rhi::TextureHandle mBoundPrefilterSrc[kMaxFramesInFlight]{};
-    rhi::TextureHandle mBoundPrefilterDst[kMaxFramesInFlight]{};
-    rhi::TextureHandle mBoundBlurSrc[kMaxFramesInFlight][2]{};
-    rhi::TextureHandle mBoundBlurDst[kMaxFramesInFlight][2]{};
     rhi::PipelineHandle mPrefilterPipeline;
     rhi::PipelineHandle mBlurPipeline;
 };

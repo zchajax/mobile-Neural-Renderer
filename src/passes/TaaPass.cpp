@@ -1,56 +1,16 @@
 #include "passes/TaaPass.h"
+#include "render_graph/PassHelpers.h"
 #include "render_graph/RenderGraph.h"
+#include "rhi/ShaderReflection.h"
 #include "scene/Camera.h"
 
 #include <algorithm>
 
 namespace mnr {
 
-bool TaaPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
-    rhi::BindGroupLayoutDesc bgl{};
-    bgl.debugName = "TaaBGL";
-    bgl.entries = {
-        {0, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {1, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {3, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-        {4, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute},
-        {5, rhi::BindingType::Sampler,        1, rhi::ShaderStage::Compute},
-        {6, rhi::BindingType::Sampler,        1, rhi::ShaderStage::Compute},
-    };
-    mBindLayout = device.CreateBindGroupLayout(bgl);
-
-    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
-        mBindGroups[fi] = device.CreateBindGroup({mBindLayout, {}, "TaaBG"});
-    }
-    mPipeline = device.CreateComputePipeline({"taa_resolve.comp", {mBindLayout}, sizeof(PushConstants), "TaaPipeline"});
-    if (!mPipeline.IsValid()) return false;
-
-    UpdateDescriptors(device, targets);
-    return true;
-}
-
-void TaaPass::UpdateDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets) {
-    using E = rhi::BindGroupEntry;
-    const rhi::TextureHandle placeholder = targets.dummyBlack.IsValid() ? targets.dummyBlack : targets.sceneColor;
-    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
-        device.UpdateBindGroup(mBindGroups[fi], {
-            E::Texture(0, targets.sceneColor),
-            E::Texture(1, placeholder),
-            E::Texture(2, targets.motionVectors),
-            E::Texture(3, targets.depth),
-            E::StorageTex(4, placeholder),
-            E::Sampler(5, targets.linearSampler),
-            E::Sampler(6, targets.nearestSampler),
-        });
-        mBoundSrc[fi] = targets.sceneColor;
-        mBoundReadHist[fi] = placeholder;
-        mBoundWriteHist[fi] = placeholder;
-    }
-}
-
-void TaaPass::OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
-    UpdateDescriptors(device, targets);
+bool TaaPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& /*targets*/, rhi::Format /*outputFormat*/) {
+    mPipeline = rhi::CreateComputePipelineReflected(device, "taa_resolve.comp", mBindLayout, "TaaPipeline");
+    return mPipeline.IsValid();
 }
 
 void TaaPass::Setup(RenderGraphBuilder& b, const FrameContext& fc) {
@@ -73,11 +33,8 @@ void TaaPass::Setup(RenderGraphBuilder& b, const FrameContext& fc) {
 }
 
 void TaaPass::Execute(FrameContext& fc) {
-    if (!fc.targets || !fc.blackboard || fc.frameIndex >= kMaxFramesInFlight) {
-        return fc.Fail("TaaPass: invalid frame context");
-    }
+    if (!fc.targets || !fc.blackboard) return fc.Fail("TaaPass: invalid frame context");
     auto& targets = *fc.targets;
-    const uint32_t fi = fc.frameIndex;
     const uint32_t writeIdx = targets.historyIndex;
     const bool fromNeural = fc.settings && (fc.settings->neuralMode == NeuralMode::InlineMaterialMlp);
 
@@ -92,21 +49,6 @@ void TaaPass::Execute(FrameContext& fc) {
         fc.blackboard->WasPersistentReset("Neural.History1")) {
         targets.historyValid = false;
     }
-
-    if (mBoundSrc[fi] != srcTex || mBoundReadHist[fi] != readTex || mBoundWriteHist[fi] != writeTex) {
-        using E = rhi::BindGroupEntry;
-        fc.device->UpdateBindGroup(mBindGroups[fi], {
-            E::Texture(0, srcTex),
-            E::Texture(1, readTex),
-            E::StorageTex(4, writeTex),
-        });
-        mBoundSrc[fi] = srcTex;
-        mBoundReadHist[fi] = readTex;
-        mBoundWriteHist[fi] = writeTex;
-    }
-
-    fc.cmd->BindComputePipeline(mPipeline);
-    fc.cmd->BindGroup(0, mBindGroups[fi]);
 
     PushConstants pc{};
     pc.renderSizeInvSize = {
@@ -123,8 +65,22 @@ void TaaPass::Execute(FrameContext& fc) {
         fc.camera->GetJitterUv().x,
         fc.camera->GetJitterUv().y
     };
-    fc.cmd->PushConstants(rhi::ShaderStage::Compute, 0, sizeof(pc), &pc);
-    fc.cmd->Dispatch((targets.displayExtent.width + 7) / 8, (targets.displayExtent.height + 7) / 8, 1);
+
+    using E = rhi::BindGroupEntry;
+    if (!PassHelpers::DispatchCompute(fc, mPipeline, mBindLayout,
+                                      {
+                                          E::Texture(0, srcTex),
+                                          E::Texture(1, readTex),
+                                          E::Texture(2, targets.motionVectors),
+                                          E::Texture(3, targets.depth),
+                                          E::StorageTex(4, writeTex),
+                                          E::Sampler(5, targets.linearSampler),
+                                          E::Sampler(6, targets.nearestSampler),
+                                      },
+                                      PassHelpers::DivUp(targets.displayExtent.width, 8u),
+                                      PassHelpers::DivUp(targets.displayExtent.height, 8u), 1u, pc)) {
+        return;
+    }
 
     fc.cmd->TransitionTexture(writeTex, rhi::ResourceState::ShaderRead);
     if (fc.allowHistoryWrite) {
@@ -134,12 +90,6 @@ void TaaPass::Execute(FrameContext& fc) {
 
 void TaaPass::Destroy(rhi::IRhiDevice& device) {
     device.DestroyPipeline(mPipeline);
-    for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
-        device.DestroyBindGroup(mBindGroups[fi]);
-        mBoundSrc[fi] = {};
-        mBoundReadHist[fi] = {};
-        mBoundWriteHist[fi] = {};
-    }
     device.DestroyBindGroupLayout(mBindLayout);
 }
 

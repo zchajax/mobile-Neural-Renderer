@@ -40,7 +40,10 @@ set(MNR_CORE_SOURCES
     src/core/OptionRegistry.cpp
     src/core/TelemetrySink.cpp
     src/rhi/RhiTypes.cpp
+    src/rhi/ShaderReflection.cpp
     src/render_graph/DebugViewRegistry.cpp
+    src/render_graph/FrameUniformArena.cpp
+    src/render_graph/PassHelpers.cpp
     src/render_graph/ResourceBlackboard.cpp
     src/render_graph/TransientTexturePool.cpp
     src/render_graph/RenderGraph.cpp
@@ -196,18 +199,23 @@ endif()
 
 # Shader compilation target (Single-Source HLSL -> DXC -> SPIR-V 1.1 -> SPIRV-Cross -> MSL 2.4)
 if(MNR_COMPILE_SHADERS)
+    set(MNR_SHADER_REFLECTION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/ShaderReflectionTable.inc")
     if(MNR_PLATFORM_ANDROID)
         mnr_add_shader_target(mnr_shaders
             HLSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders_hlsl"
             OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders_spv"
+            REFLECTION_HEADER "${MNR_SHADER_REFLECTION_HEADER}"
         )
     else()
         mnr_add_shader_target(mnr_shaders
             HLSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders_hlsl"
             OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders_spv"
             MSL_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders_msl"
+            REFLECTION_HEADER "${MNR_SHADER_REFLECTION_HEADER}"
         )
     endif()
+    target_include_directories(mnr_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_compile_definitions(mnr_core PRIVATE MNR_HAS_SHADER_REFLECTION_TABLE=1)
     add_dependencies(mnr_core mnr_shaders)
 endif()
 

@@ -3,6 +3,7 @@
 #include "core/FileSystem.h"
 #include "render_graph/DebugViewRegistry.h"
 #include "render_graph/RenderGraph.h"
+#include "rhi/ShaderReflection.h"
 #include "scene/SceneFactory.h"
 
 #include <algorithm>
@@ -939,6 +940,64 @@ bool RunCoreInfraSelfTest(std::string* outReport) {
               std::string(ord[0]->GetName()) == "lambda_ao" &&
               std::string(ord[1]->GetName()) == "lambda_post",
               "RenderGraph AddLambdaPass stage ordering");
+    }
+
+    // 13. R4 Build-time ShaderReflection table lookup & layout derivation
+    {
+        const size_t total = rhi::GetReflectedShaderCount();
+        const auto* edgeRefl = rhi::FindShaderReflection("template_edge_probe.comp");
+        const auto* gtaoRefl = rhi::FindShaderReflection("gtao_denoise.comp");
+        const auto* missingRefl = rhi::FindShaderReflection("does_not_exist.comp");
+        rhi::BindGroupLayoutDesc edgeBgl{};
+        const bool builtEdge = rhi::BuildBindGroupLayoutDescFromShader("template_edge_probe.comp", 0u, edgeBgl);
+        rhi::BindGroupLayoutDesc gtaoBgl{};
+        const bool builtGtao = rhi::BuildBindGroupLayoutDescFromShader("gtao_denoise.comp", 0u, gtaoBgl, "GtaoTest", {0u});
+        check(total >= 50u && edgeRefl != nullptr && gtaoRefl != nullptr && missingRefl == nullptr &&
+              edgeRefl->workgroupX == 8u && edgeRefl->workgroupY == 8u && edgeRefl->workgroupZ == 1u &&
+              edgeRefl->pushConstantBytes == 16u &&
+              builtEdge && edgeBgl.entries.size() == 2u &&
+              edgeBgl.entries[0].binding == 0u && edgeBgl.entries[0].type == rhi::BindingType::SampledTexture &&
+              edgeBgl.entries[1].binding == 1u && edgeBgl.entries[1].type == rhi::BindingType::StorageTexture &&
+              builtGtao && gtaoBgl.entries.size() == 10u &&
+              gtaoBgl.entries[0].type == rhi::BindingType::UniformBufferDynamic,
+              "ShaderReflection table lookup, workgroups & BindGroupLayout derivation");
+    }
+
+    // 14. R4 FrameUniformArena alignment math & overflow protection
+    {
+        check(FrameUniformArena::AlignUp(0u, 256u) == 0u &&
+              FrameUniformArena::AlignUp(1u, 256u) == 256u &&
+              FrameUniformArena::AlignUp(256u, 256u) == 256u &&
+              FrameUniformArena::AlignUp(257u, 256u) == 512u &&
+              FrameUniformArena::AlignUp(UINT64_MAX - 10u, 256u) == UINT64_MAX,
+              "FrameUniformArena AlignUp boundary & overflow guard");
+    }
+
+    // 15. R4 BindGroupCacheKey canonical ordering & exact structural equality
+    {
+        using E = rhi::BindGroupEntry;
+        const rhi::BindGroupLayoutHandle lay{7};
+        const auto k1 = BindGroupCacheKey::Build(lay, {
+            E::StorageTex(1, rhi::TextureHandle{20}),
+            E::Texture(0, rhi::TextureHandle{10}),
+        });
+        const auto k2 = BindGroupCacheKey::Build(lay, {
+            E::Texture(0, rhi::TextureHandle{10}),
+            E::StorageTex(1, rhi::TextureHandle{20}),
+        });
+        const auto k3 = BindGroupCacheKey::Build(lay, {
+            E::Texture(0, rhi::TextureHandle{10}),
+            E::StorageTex(1, rhi::TextureHandle{21}),
+        });
+        auto tGeneral = E::Texture(0, rhi::TextureHandle{10});
+        tGeneral.textureState = rhi::ResourceState::StorageReadWrite;
+        const auto k4 = BindGroupCacheKey::Build(lay, {
+            tGeneral,
+            E::StorageTex(1, rhi::TextureHandle{20}),
+        });
+        check(k1 == k2 && !(k1 == k3) && !(k1 == k4) &&
+              k1.entries[0].binding == 0u && k1.entries[1].binding == 1u,
+              "BindGroupCacheKey order-independence, textureState & exact handle inequality");
     }
 
     if (outReport) *outReport = log.str();

@@ -27,19 +27,10 @@ private:
         glm::vec4 aoRawSizeInvSize;
     };
 
-    void UpdateDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets);
-
-    static constexpr uint32_t kViewSlots = 2; // 0 = Main view, 1 = TexCompareRef view
-
     rhi::BindGroupLayoutHandle mGtaoBindLayout;
     rhi::BindGroupLayoutHandle mDenoiseBindLayout;
-    rhi::BindGroupHandle mGtaoGroups[kMaxFramesInFlight][kViewSlots]{};
-    rhi::BindGroupHandle mDenoiseGroups[kMaxFramesInFlight][kViewSlots]{};
-    rhi::TextureHandle mBoundAoRaw[kMaxFramesInFlight][kViewSlots]{};
-    rhi::TextureHandle mBoundAoHistory[kMaxFramesInFlight][kViewSlots]{};
     rhi::PipelineHandle mGtaoPipeline;
     rhi::PipelineHandle mDenoisePipeline;
-    rhi::BufferHandle mUbos[kMaxFramesInFlight][kViewSlots]{};
     glm::vec2 mPrevJitterUv{0.0f};
 };
 

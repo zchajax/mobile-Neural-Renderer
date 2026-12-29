@@ -1,6 +1,7 @@
 #include "features/TemplateExperimentModule.h"
-#include "core/Log.h"
 #include "render_graph/DebugViewRegistry.h"
+#include "render_graph/PassHelpers.h"
+#include "rhi/ShaderReflection.h"
 
 #if defined(MNR_ENABLE_IMGUI)
 #include <imgui.h>
@@ -20,40 +21,11 @@ public:
     }
 
     bool Initialize(rhi::IRhiDevice& device, const RenderTargets& /*targets*/, rhi::Format /*outputFormat*/) override {
-        mLayout = device.CreateBindGroupLayout({
-            {
-                {0, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
-                {1, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute},
-            },
-            "TemplateEdgeProbeBGL"
-        });
-        if (!mLayout.IsValid()) return false;
-
-        for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
-            mGroups[fi] = device.CreateBindGroup({mLayout, {}, "TemplateEdgeProbeBG"});
-            if (!mGroups[fi].IsValid()) {
-                Destroy(device);
-                return false;
-            }
-        }
-
-        // Explicit inline workgroup size (8,8,1) matching [numthreads(8,8,1)] in template_edge_probe.comp.hlsl
-        mPipeline = device.CreateComputePipeline({
-            "template_edge_probe.comp", {mLayout}, sizeof(glm::vec4), "TemplateEdgeProbePipe", 8, 8, 1
-        });
-        if (!mPipeline.IsValid()) {
-            Destroy(device);
-            return false;
-        }
-        return true;
+        mPipeline = rhi::CreateComputePipelineReflected(device, "template_edge_probe.comp", mLayout, "TemplateEdgeProbe");
+        return mPipeline.IsValid();
     }
 
-    void OnResize(rhi::IRhiDevice& /*device*/, const RenderTargets& /*targets*/, rhi::Format /*outputFormat*/) override {
-        for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
-            mBoundSceneColor[fi] = {};
-            mBoundOutTex[fi] = {};
-        }
-    }
+    void OnResize(rhi::IRhiDevice&, const RenderTargets&, rhi::Format) override {}
 
     void Setup(RenderGraphBuilder& b, const FrameContext& fc) override {
         if (!fc.targets || fc.targets->renderExtent.width == 0 || fc.targets->renderExtent.height == 0) return;
@@ -70,9 +42,7 @@ public:
     }
 
     void Execute(FrameContext& fc) override {
-        if (!fc.device || !fc.cmd || !fc.targets || !fc.blackboard || fc.frameIndex >= kMaxFramesInFlight) {
-            return fc.Fail("TemplateEdgeProbePass: invalid frame context");
-        }
+        if (!fc.targets || !fc.blackboard) return fc.Fail("TemplateEdgeProbePass: invalid frame context");
         const auto ext = fc.targets->renderExtent;
         const rhi::TextureHandle sceneColor = fc.blackboard->SceneColor();
         const rhi::TextureHandle outTex = fc.blackboard->GetTexture("TemplateExp.EdgeMag");
@@ -80,42 +50,23 @@ public:
             return fc.Fail("TemplateEdgeProbePass: missing blackboard textures");
         }
 
-        const uint32_t fi = fc.frameIndex;
-        if (mBoundSceneColor[fi] != sceneColor || mBoundOutTex[fi] != outTex) {
-            using E = rhi::BindGroupEntry;
-            fc.device->UpdateBindGroup(mGroups[fi], {
-                E::Texture(0, sceneColor),
-                E::StorageTex(1, outTex),
-            });
-            mBoundSceneColor[fi] = sceneColor;
-            mBoundOutTex[fi] = outTex;
-        }
-
-        fc.cmd->BindComputePipeline(mPipeline);
-        fc.cmd->BindGroup(0, mGroups[fi]);
+        using E = rhi::BindGroupEntry;
         const glm::vec4 pc{mGain ? *mGain : 2.0f, static_cast<float>(ext.width), static_cast<float>(ext.height), 0.0f};
-        fc.cmd->PushConstants(rhi::ShaderStage::Compute, 0, sizeof(pc), &pc);
-        fc.cmd->Dispatch((ext.width + 7u) / 8u, (ext.height + 7u) / 8u, 1u);
+        PassHelpers::DispatchCompute(fc, mPipeline, mLayout,
+                                     {E::Texture(0, sceneColor), E::StorageTex(1, outTex)},
+                                     PassHelpers::DivUp(ext.width, 8u), PassHelpers::DivUp(ext.height, 8u), 1u, pc);
     }
 
     void Destroy(rhi::IRhiDevice& device) override {
         device.DestroyPipeline(mPipeline);
-        for (auto& g : mGroups) device.DestroyBindGroup(g);
         device.DestroyBindGroupLayout(mLayout);
-        for (uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
-            mBoundSceneColor[fi] = {};
-            mBoundOutTex[fi] = {};
-        }
     }
 
 private:
     const bool* mEnabled = nullptr;
     const float* mGain = nullptr;
     rhi::BindGroupLayoutHandle mLayout;
-    rhi::BindGroupHandle mGroups[kMaxFramesInFlight]{};
     rhi::PipelineHandle mPipeline;
-    rhi::TextureHandle mBoundSceneColor[kMaxFramesInFlight]{};
-    rhi::TextureHandle mBoundOutTex[kMaxFramesInFlight]{};
 };
 
 void TemplateExperimentModule::RegisterOptions(OptionRegistry& opts) {

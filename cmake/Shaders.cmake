@@ -136,7 +136,7 @@ function(mnr_compile_hlsl_unit DXC_BIN SC_BIN HLSL_SRC HLSL_DIR HLSL_INCLUDES ST
 endfunction()
 
 function(mnr_add_shader_target TARGET_NAME)
-    cmake_parse_arguments(ARG "" "HLSL_DIR;OUTPUT_DIR;MSL_OUTPUT_DIR" "" ${ARGN})
+    cmake_parse_arguments(ARG "" "HLSL_DIR;OUTPUT_DIR;MSL_OUTPUT_DIR;REFLECTION_HEADER" "" ${ARGN})
 
     mnr_find_dxc(DXC_BIN)
     mnr_find_spirv_cross(SC_BIN)
@@ -164,16 +164,20 @@ function(mnr_add_shader_target TARGET_NAME)
     )
     file(GLOB HLSL_INCLUDES CONFIGURE_DEPENDS
         "${ARG_HLSL_DIR}/common/*.hlsli"
+        "${ARG_HLSL_DIR}/neural/*.hlsli"
     )
 
-    # Shaders that generate an automatic FP16 permutation (<stem>_fp16.<stage>) from the same HLSL source
-    set(FP16_PERMUTATION_STEMS
-        "neural_upscale"
-        "gi_fallback_mlp"
-        "gi_infill_mlp"
-        "ntc_decode_tile"
-        "gbuffer_pbr_ntc_inline"
-    )
+    # Data-driven shader permutation table (shaders_hlsl/permutations.json)
+    set(_perm_manifest "${ARG_HLSL_DIR}/permutations.json")
+    set(_perm_count 0)
+    set(_matched_perms "")
+    if(EXISTS "${_perm_manifest}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_perm_manifest}")
+        file(READ "${_perm_manifest}" _perm_json)
+        string(JSON _perm_count LENGTH "${_perm_json}" "permutations")
+    else()
+        message(WARNING "[MNR] Shader permutation manifest missing: ${_perm_manifest}")
+    endif()
 
     foreach(HSRC ${HLSL_SOURCES})
         get_filename_component(FNAME "${HSRC}" NAME)
@@ -201,14 +205,42 @@ function(mnr_add_shader_target TARGET_NAME)
             "${STAGE}" "${PROF}" "${STEM}" "${ARG_OUTPUT_DIR}" "${ARG_MSL_OUTPUT_DIR}"
             "${_extra_defs}" ALL_OUTPUTS)
 
-        # Automatic FP16 permutation (UE-style single source, dual precision)
-        list(FIND FP16_PERMUTATION_STEMS "${STEM}" _fp16_idx)
-        if(NOT _fp16_idx EQUAL -1)
-            mnr_compile_hlsl_unit("${DXC_BIN}" "${SC_BIN}" "${HSRC}" "${ARG_HLSL_DIR}" "${HLSL_INCLUDES}"
-                "${STAGE}" "${PROF}" "${STEM}_fp16" "${ARG_OUTPUT_DIR}" "${ARG_MSL_OUTPUT_DIR}"
-                "-enable-16bit-types;-DMNR_FP16=1" ALL_OUTPUTS)
+        # Data-driven permutations from shaders_hlsl/permutations.json
+        if(_perm_count GREATER 0)
+            math(EXPR _perm_last "${_perm_count} - 1")
+            foreach(_pi RANGE 0 ${_perm_last})
+                string(JSON _p_stem GET "${_perm_json}" "permutations" ${_pi} "stem")
+                if(_p_stem STREQUAL "${STEM}")
+                    list(APPEND _matched_perms "${_pi}")
+                    string(JSON _p_suffix GET "${_perm_json}" "permutations" ${_pi} "suffix")
+                    string(JSON _p_defs_len LENGTH "${_perm_json}" "permutations" ${_pi} "defines")
+                    set(_p_defs "")
+                    if(_p_defs_len GREATER 0)
+                        math(EXPR _d_last "${_p_defs_len} - 1")
+                        foreach(_di RANGE 0 ${_d_last})
+                            string(JSON _d_val GET "${_perm_json}" "permutations" ${_pi} "defines" ${_di})
+                            list(APPEND _p_defs "${_d_val}")
+                        endforeach()
+                    endif()
+                    mnr_compile_hlsl_unit("${DXC_BIN}" "${SC_BIN}" "${HSRC}" "${ARG_HLSL_DIR}" "${HLSL_INCLUDES}"
+                        "${STAGE}" "${PROF}" "${STEM}${_p_suffix}" "${ARG_OUTPUT_DIR}" "${ARG_MSL_OUTPUT_DIR}"
+                        "${_p_defs}" ALL_OUTPUTS)
+                endif()
+            endforeach()
         endif()
     endforeach()
+
+    # Fail closed if any entry in shaders_hlsl/permutations.json references a nonexistent HLSL stem
+    if(_perm_count GREATER 0)
+        math(EXPR _perm_last "${_perm_count} - 1")
+        foreach(_pi RANGE 0 ${_perm_last})
+            list(FIND _matched_perms "${_pi}" _was_matched)
+            if(_was_matched EQUAL -1)
+                string(JSON _bad_stem GET "${_perm_json}" "permutations" ${_pi} "stem")
+                message(FATAL_ERROR "[MNR] shaders_hlsl/permutations.json entry #${_pi} references missing HLSL stem '${_bad_stem}'")
+            endif()
+        endforeach()
+    endif()
 
     # Remove stale .spv/.metal outputs left over from deleted or renamed shaders
     file(GLOB _existing_spvs "${ARG_OUTPUT_DIR}/*.spv")
@@ -233,6 +265,14 @@ function(mnr_add_shader_target TARGET_NAME)
     set(_validator "${_mnr_root}/python/validate_shaders.py")
     mnr_find_python(_py_bin)
     mnr_find_spirv_val(_val_bin)
+    if(ARG_REFLECTION_HEADER)
+        if(NOT SC_BIN)
+            message(FATAL_ERROR "[MNR] REFLECTION_HEADER requires SPIRV-Cross (.tools/spirv-cross or VULKAN_SDK) to generate ShaderReflectionTable.inc!")
+        endif()
+        if(NOT _py_bin OR NOT EXISTS "${_validator}")
+            message(FATAL_ERROR "[MNR] REFLECTION_HEADER requires Python 3 and python/validate_shaders.py to generate ShaderReflectionTable.inc!")
+        endif()
+    endif()
     if(_py_bin AND EXISTS "${_validator}")
         get_filename_component(_manifest_dir "${ARG_OUTPUT_DIR}" DIRECTORY)
         set(_manifest "${_manifest_dir}/shader_reflection_manifest.json")
@@ -251,6 +291,11 @@ function(mnr_add_shader_target TARGET_NAME)
         if(_val_bin)
             list(APPEND _val_args --spirv-val "${_val_bin}")
         endif()
+        set(_val_byproducts "")
+        if(ARG_REFLECTION_HEADER)
+            list(APPEND _val_args --cpp-header "${ARG_REFLECTION_HEADER}")
+            set(_val_byproducts BYPRODUCTS "${ARG_REFLECTION_HEADER}")
+        endif()
         file(GLOB_RECURSE _cpp_compute_sources CONFIGURE_DEPENDS
             "${_mnr_root}/src/passes/*.cpp"
             "${_mnr_root}/src/features/*.cpp"
@@ -258,6 +303,7 @@ function(mnr_add_shader_target TARGET_NAME)
         )
         add_custom_command(
             OUTPUT "${_manifest}"
+            ${_val_byproducts}
             COMMAND "${_py_bin}" ${_val_args}
             DEPENDS ${ALL_OUTPUTS} "${_validator}" ${_cpp_compute_sources}
             COMMENT "Validating SPIR-V capabilities, reflection ABI, compute workgroups & MSL"

@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "permutations": [
+    {
+      "stem": "neural_upscale",
+      "suffix": "_fp16",
+      "defines": ["-enable-16bit-types", "-DMNR_FP16=1"]
+    },
+    {
+      "stem": "gi_fallback_mlp",
+      "suffix": "_fp16",
+      "defines": ["-enable-16bit-types", "-DMNR_FP16=1"]
+    },
+    {
+      "stem": "gi_infill_mlp",
+      "suffix": "_fp16",
+      "defines": ["-enable-16bit-types", "-DMNR_FP16=1"]
+    },
+    {
+      "stem": "ntc_decode_tile",
+      "suffix": "_fp16",
+      "defines": ["-enable-16bit-types", "-DMNR_FP16=1"]
+    },
+    {
+      "stem": "gbuffer_pbr_ntc_inline",
+      "suffix": "_fp16",
+      "defines": ["-enable-16bit-types", "-DMNR_FP16=1"]
+    }
+  ]
+}

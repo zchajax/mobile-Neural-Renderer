@@ -1,6 +1,8 @@
 #pragma once
 
 #include "render_graph/DebugViewRegistry.h"
+#include "render_graph/FrameUniformArena.h"
+#include "render_graph/PassHelpers.h"
 #include "render_graph/RenderPass.h"
 #include "render_graph/ResourceBlackboard.h"
 #include "render_graph/TransientTexturePool.h"
@@ -156,6 +158,8 @@ public:
     ResourceBlackboard& GetBlackboard() { return mBlackboard; }
     const ResourceBlackboard& GetBlackboard() const { return mBlackboard; }
     const TransientPoolStats& GetTransientPoolStats() const { return mPool.GetStats(); }
+    const BindGroupCacheStats& GetBindGroupCacheStats() const { return mBindGroupCache.GetStats(); }
+    const FrameUniformArena& GetUniformArena() const { return mUniformArena; }
     void ReportTelemetry(TelemetrySink& sink) const;
 
 private:
@@ -170,6 +174,8 @@ private:
     std::vector<IRenderPass*> mOrderedView;
     ResourceBlackboard mBlackboard;
     TransientTexturePool mPool;
+    FrameUniformArena mUniformArena;
+    TransientBindGroupCache mBindGroupCache;
     uint32_t mNextOrder = 0;
     bool mSorted = true;
 };

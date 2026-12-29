@@ -17,6 +17,8 @@ class NeuralJobScheduler;
 class DebugViewRegistry;
 class ResourceBlackboard;
 class RenderGraphBuilder;
+class FrameUniformArena;
+class TransientBindGroupCache;
 
 // Validate the full descriptor range. A valid allocation need not be mapped, and
 // UpdateBuffer's staging fallback requires TransferDst, which upload buffers lack.
@@ -103,6 +105,8 @@ struct FrameContext {
     NeuralJobScheduler* neuralScheduler = nullptr;
     DebugViewRegistry* debugViews = nullptr;
     ResourceBlackboard* blackboard = nullptr;
+    FrameUniformArena* uniforms = nullptr;
+    TransientBindGroupCache* bindGroupCache = nullptr;
 
     // Semantic inter-pass frame flags (eliminates cross-pass #include coupling, e.g. "IndirectGI.Active")
     std::unordered_set<std::string> semanticFlags;

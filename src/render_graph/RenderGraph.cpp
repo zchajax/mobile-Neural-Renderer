@@ -205,6 +205,10 @@ const std::vector<IRenderPass*>& RenderGraph::GetOrderedPasses() {
 
 bool RenderGraph::InitializeAll(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) {
     SortPasses();
+    if (!mUniformArena.Initialize(device)) {
+        MNR_LOG_ERROR("RenderGraph: failed to initialize FrameUniformArena.");
+        return false;
+    }
     for (size_t i = 0; i < mSlots.size(); ++i) {
         if (!mSlots[i].pass->Initialize(device, targets, outputFormat)) {
             MNR_LOG_ERROR("RenderGraph: pass '%s' failed to initialize; rolling back initialized passes.",
@@ -212,6 +216,8 @@ bool RenderGraph::InitializeAll(rhi::IRhiDevice& device, const RenderTargets& ta
             for (size_t j = i + 1; j > 0; --j) {
                 mSlots[j - 1].pass->Destroy(device);
             }
+            mBindGroupCache.PurgeAll(device);
+            mUniformArena.Destroy(device);
             return false;
         }
     }
@@ -238,6 +244,7 @@ void RenderGraph::PreFrameAll(FrameContext& fc) {
 
 void RenderGraph::PurgeTransientPool(rhi::IRhiDevice& device) {
     mPool.PurgeAll(device);
+    mBindGroupCache.PurgeAll(device);
 }
 
 void RenderGraph::ReportTelemetry(TelemetrySink& sink) const {
@@ -248,8 +255,13 @@ void RenderGraph::ReportTelemetry(TelemetrySink& sink) const {
     if (st.aliasedSavedBytes > 0) {
         sink.RecordMemory("RenderGraph", "transient_aliased_saved", st.aliasedSavedBytes);
     }
+    if (mUniformArena.GetTotalAllocatedBytes() > 0) {
+        sink.RecordMemory("RenderGraph", "uniform_arena", mUniformArena.GetTotalAllocatedBytes());
+    }
     sink.RecordMetric("RenderGraph", "transient_logical_cnt", static_cast<double>(st.logicalTransientCount));
     sink.RecordMetric("RenderGraph", "transient_physical_cnt", static_cast<double>(st.physicalTransientCount));
+    sink.RecordMetric("RenderGraph", "uniform_peak_bytes", static_cast<double>(mUniformArena.GetPeakBytes()));
+    sink.RecordMetric("RenderGraph", "bg_cache_live", static_cast<double>(mBindGroupCache.GetStats().liveGroups));
 }
 
 bool RenderGraph::ExecuteAll(FrameContext& fc) {
@@ -266,12 +278,16 @@ bool RenderGraph::ExecuteAll(FrameContext& fc) {
         return false;
     }
 
-    // 1. Seed per-frame ResourceBlackboard from core RenderTargets
+    // 1. Seed per-frame ResourceBlackboard, FrameUniformArena & TransientBindGroupCache
     mBlackboard.BeginFrame();
     if (fc.targets) {
         mBlackboard.SeedFromRenderTargets(*fc.targets, fc.backbufferTexture);
     }
+    mUniformArena.BeginFrame(fc.frameIndex);
+    mBindGroupCache.BeginFrame(fc.frameIndex);
     fc.blackboard = &mBlackboard;
+    fc.uniforms = &mUniformArena;
+    fc.bindGroupCache = &mBindGroupCache;
 
     // 2. Collect enabled passes in deterministic stage order
     std::vector<IRenderPass*> enabledPasses;
@@ -431,9 +447,10 @@ bool RenderGraph::ExecuteAll(FrameContext& fc) {
         }
     }
 
-    // 6. Advance pool GC & update resident / aliasing statistics only on successful frame recording
+    // 6. Advance pool & bind-group cache GC only on successful frame recording
     if (!fc.Failed()) {
         mPool.EndFrame(*fc.device);
+        mBindGroupCache.EndFrame(*fc.device, fc.frameIndex);
         return true;
     }
 
@@ -442,6 +459,8 @@ bool RenderGraph::ExecuteAll(FrameContext& fc) {
 }
 
 void RenderGraph::DestroyAll(rhi::IRhiDevice& device) {
+    // Purge cached BindGroups before passes destroy their BindGroupLayouts (canonical Vulkan/Metal order)
+    mBindGroupCache.PurgeAll(device);
     for (auto it = mSlots.rbegin(); it != mSlots.rend(); ++it) {
         it->pass->Destroy(device);
     }
@@ -449,6 +468,7 @@ void RenderGraph::DestroyAll(rhi::IRhiDevice& device) {
     mOrderedView.clear();
     mBlackboard.BeginFrame();
     mPool.PurgeAll(device);
+    mUniformArena.Destroy(device);
     mNextOrder = 0;
     mSorted = true;
 }
