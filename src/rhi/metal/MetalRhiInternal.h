@@ -113,7 +113,7 @@ public:
     void BeginDebugLabel(const char* label, const glm::vec4& color) override;
     void EndDebugLabel() override;
 
-    void ResetTimestamps(uint32_t frameIndex) override;
+    void ResetTimestamps(uint32_t frameIndex, uint64_t frameNumber = 0) override;
     uint32_t BeginTimestampScope(uint32_t frameIndex, const std::string& name) override;
     void EndTimestampScope(uint32_t frameIndex, uint32_t scopeId) override;
 
@@ -369,9 +369,10 @@ private:
         explicit ProfilerAdapter(const MetalRhiDevice& d) : mDev(d) {}
         const std::vector<ScopeTiming>& GetLastTimings() const override { return mDev.mLastTimings; }
         float GetTotalGpuMs() const override { return mDev.mTotalGpuMs; }
-        float GetLastFrameGpuMs() const override {
-            return mDev.mLastFrameGpuMs ? mDev.mLastFrameGpuMs->load(std::memory_order_relaxed) : 0.0f;
-        }
+        float GetLastFrameGpuMs() const override { return mDev.mLastFrameTopSumMs; }
+        float GetLastFrameGpuSpanMs() const override { return mDev.mLastFrameGpuSpanMs; }
+        uint64_t GetLastResolvedFrameNumber() const override { return mDev.mLastResolvedFrameNumber; }
+        bool HasResolvedFrame() const override { return mDev.mHasResolvedFrame; }
     private:
         const MetalRhiDevice& mDev;
     };
@@ -460,13 +461,22 @@ private:
         std::string name;
         uint32_t startIdx = 0;
         uint32_t endIdx = 0;
+        bool nested = false;
     };
     std::vector<FrameScopeRec> mFrameScopes[kMetalMaxFramesInFlight];
+    uint32_t mFrameScopeDepth[kMetalMaxFramesInFlight]{0, 0};
+    uint64_t mFrameTimestampNumber[kMetalMaxFramesInFlight]{0, 0};
+    bool mFrameRecorded[kMetalMaxFramesInFlight]{false, false};
     std::vector<ScopeTiming> mLastTimings;
     std::unordered_map<std::string, float> mSmoothedTimings;
     float mTotalGpuMs = 0.0f;
+    float mLastFrameTopSumMs = 0.0f;
+    float mLastFrameGpuSpanMs = 0.0f;
+    uint64_t mLastResolvedFrameNumber = 0;
+    bool mHasResolvedFrame = false;
     float mPendingFrameGpuMs = 0.0f;
-    std::shared_ptr<std::atomic<float>> mLastFrameGpuMs = std::make_shared<std::atomic<float>>(0.0f);
+    std::shared_ptr<std::array<std::atomic<float>, kMetalMaxFramesInFlight>> mSlotGpuMs =
+        std::make_shared<std::array<std::atomic<float>, kMetalMaxFramesInFlight>>();
     std::mutex mTimingMutex;
 
     UploadUtilsAdapter mUploadUtils{*this};

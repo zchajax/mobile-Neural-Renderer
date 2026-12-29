@@ -95,9 +95,10 @@ private:
     bool valid = false;
 };
 
-bool ChecksumMatches(std::string_view data, std::string_view expected) {
+bool ChecksumMatches(std::string_view data, std::string_view expected, uint64_t& outHash) {
     uint64_t h = 14695981039346656037ULL;
     for (unsigned char c : data) h = (h ^ c) * 1099511628211ULL;
+    outHash = h;
     char hex[17];
     std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
     return expected == hex;
@@ -153,9 +154,11 @@ bool LoadLabSnapshot(const std::string& path, LabSnapshot& out, std::string& err
     const auto length = header.UInt(1, kMaxBytes);
     const auto digest = header.Word();
     if (!header.Done() || length != input.size()) return fail("Invalid MNRGI version, header or payload length");
-    if (!ChecksumMatches(input, digest)) return fail("Snapshot checksum mismatch");
+    uint64_t payloadHash = 0;
+    if (!ChecksumMatches(input, digest, payloadHash)) return fail("Snapshot checksum mismatch");
 
     LabSnapshot result;
+    result.payloadKey = payloadHash;
     auto& st = result.state;
     Row meta(input, "STATE");
     st.layoutVersion = meta.Name();

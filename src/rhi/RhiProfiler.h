@@ -22,6 +22,9 @@ public:
     virtual const std::vector<ScopeTiming>& GetLastTimings() const = 0;
     virtual float GetTotalGpuMs() const = 0;
     virtual float GetLastFrameGpuMs() const = 0;
+    virtual float GetLastFrameGpuSpanMs() const = 0;
+    virtual uint64_t GetLastResolvedFrameNumber() const = 0;
+    virtual bool HasResolvedFrame() const = 0;
 };
 
 } // namespace mnr::rhi

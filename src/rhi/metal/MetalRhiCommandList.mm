@@ -647,9 +647,12 @@ void MetalCommandList::EndDebugLabel() {
     [mCmdBuf popDebugGroup];
 }
 
-void MetalCommandList::ResetTimestamps(uint32_t frameIndex) {
+void MetalCommandList::ResetTimestamps(uint32_t frameIndex, uint64_t frameNumber) {
     const uint32_t fi = frameIndex % kMetalMaxFramesInFlight;
     mDev.mFrameScopes[fi].clear();
+    mDev.mFrameScopeDepth[fi] = 0;
+    mDev.mFrameTimestampNumber[fi] = frameNumber;
+    mDev.mFrameRecorded[fi] = true;
 }
 
 uint32_t MetalCommandList::BeginTimestampScope(uint32_t frameIndex, const std::string& name) {
@@ -657,7 +660,9 @@ uint32_t MetalCommandList::BeginTimestampScope(uint32_t frameIndex, const std::s
     if (mDev.mFrameScopes[fi].size() >= kMetalMaxTimestampScopes) return UINT32_MAX;
     const uint32_t id = static_cast<uint32_t>(mDev.mFrameScopes[fi].size());
     const uint32_t startIdx = id * 2u;
-    mDev.mFrameScopes[fi].push_back({name, startIdx, startIdx + 1u});
+    const bool nested = mDev.mFrameScopeDepth[fi] > 0;
+    ++mDev.mFrameScopeDepth[fi];
+    mDev.mFrameScopes[fi].push_back({name, startIdx, startIdx + 1u, nested});
     if (@available(iOS 14.0, macOS 11.0, *)) {
         if (mDev.mSupportsBlitCounterSampling && mDev.mTimestampBufs[fi]) {
             auto blit = EnsureBlitEncoder();
@@ -670,6 +675,7 @@ uint32_t MetalCommandList::BeginTimestampScope(uint32_t frameIndex, const std::s
 void MetalCommandList::EndTimestampScope(uint32_t frameIndex, uint32_t scopeId) {
     const uint32_t fi = frameIndex % kMetalMaxFramesInFlight;
     if (scopeId >= mDev.mFrameScopes[fi].size()) return;
+    if (mDev.mFrameScopeDepth[fi] > 0) --mDev.mFrameScopeDepth[fi];
     if (@available(iOS 14.0, macOS 11.0, *)) {
         if (mDev.mSupportsBlitCounterSampling && mDev.mTimestampBufs[fi]) {
             auto blit = EnsureBlitEncoder();

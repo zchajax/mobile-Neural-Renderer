@@ -298,6 +298,7 @@ bool VulkanRhiDevice::FlushAndRestartCommandList(ICommandList* cmdBase, bool* ou
 
 void VulkanRhiDevice::AbortFrame(uint32_t frameIndex) {
     const uint32_t fi = frameIndex % kMaxFramesInFlight;
+    mProfiler.DiscardFrame(fi);
     VkDevice dev = mCtx.GetDevice();
     if (mFrameCmdList) {
         mFrameCmdList->Reset(VK_NULL_HANDLE);

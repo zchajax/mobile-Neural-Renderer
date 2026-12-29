@@ -53,6 +53,7 @@ set(MNR_CORE_SOURCES
     src/passes/TexCompareRefPass.cpp
     src/passes/GBufferPbrPass.cpp
     src/passes/LabDirectPass.cpp
+    src/passes/LabTransportPass.cpp
     src/passes/GtaoPass.cpp
     src/passes/NeuralFeaturePass.cpp
     src/passes/NeuralGiPass.cpp

@@ -217,6 +217,77 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
                 }
             }
 
+            const std::string labTransport = readExtra(intent, midGetStr, "lab_transport");
+            if (!labTransport.empty()) {
+                if (scene != "gilab" || cfg.labSnapshotPath.empty()) {
+                    MNR_LOG_ERROR("Invalid lab_transport launch: requires scene=gilab and valid lab_snapshot.");
+                    outCam.valid = false;
+                } else if (labTransport == "off") {
+                    cfg.labTransportMode = mnr::LabTransportMode::Off;
+                } else if (labTransport == "inputs") {
+                    cfg.labTransportMode = mnr::LabTransportMode::Inputs;
+                } else if (labTransport == "b3") {
+                    cfg.labTransportMode = mnr::LabTransportMode::B3;
+                } else {
+                    MNR_LOG_ERROR("Unknown lab_transport '%s' (expected off|inputs|b3).", labTransport.c_str());
+                    outCam.valid = false;
+                }
+            }
+
+            const std::string labTrDetail = readExtra(intent, midGetStr, "lab_transport_detail");
+            if (!labTrDetail.empty()) {
+                if (labTrDetail == "1" || labTrDetail == "true") {
+                    if (cfg.labTransportMode == mnr::LabTransportMode::Off) {
+                        MNR_LOG_ERROR("Invalid lab_transport_detail: requires lab_transport inputs|b3.");
+                        outCam.valid = false;
+                    } else {
+                        cfg.labTransportDetail = true;
+                    }
+                } else if (labTrDetail != "0" && labTrDetail != "false") {
+                    MNR_LOG_ERROR("Invalid lab_transport_detail '%s'.", labTrDetail.c_str());
+                    outCam.valid = false;
+                }
+            }
+
+            const std::string labPerfCsv = readExtra(intent, midGetStr, "lab_perf_csv");
+            if (!labPerfCsv.empty()) {
+                constexpr const char* allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+                if (scene != "gilab" || !androidApp->activity->externalDataPath ||
+                    androidApp->activity->externalDataPath[0] == '\0' ||
+                    labPerfCsv.size() > 96 || labPerfCsv.front() == '.' ||
+                    labPerfCsv.find_first_not_of(allowed) != std::string::npos ||
+                    labPerfCsv.size() <= 4 || labPerfCsv.compare(labPerfCsv.size() - 4, 4, ".csv") != 0) {
+                    MNR_LOG_ERROR("Invalid lab_perf_csv: use scene=gilab and a local *.csv filename only.");
+                    outCam.valid = false;
+                } else {
+                    cfg.labPerfCsvPath = mnr::FileSystem::JoinPath(androidApp->activity->externalDataPath, labPerfCsv);
+                }
+            }
+
+            const std::string labPerfFrames = readExtra(intent, midGetStr, "lab_perf_frames");
+            if (!labPerfFrames.empty()) {
+                char* endPtr = nullptr;
+                long parsed = std::strtol(labPerfFrames.c_str(), &endPtr, 10);
+                if (!endPtr || *endPtr != '\0' || parsed < 1 || parsed > 200000 || cfg.labPerfCsvPath.empty()) {
+                    MNR_LOG_ERROR("Invalid lab_perf_frames '%s' (requires lab_perf_csv and 1..200000).", labPerfFrames.c_str());
+                    outCam.valid = false;
+                } else {
+                    cfg.labPerfMaxFrames = static_cast<uint32_t>(parsed);
+                }
+            }
+
+            const std::string fpsCapStr = readExtra(intent, midGetStr, "fps_cap");
+            if (!fpsCapStr.empty()) {
+                char* endPtr = nullptr;
+                long parsed = std::strtol(fpsCapStr.c_str(), &endPtr, 10);
+                if (!endPtr || *endPtr != '\0' || parsed < 0 || parsed > 240) {
+                    MNR_LOG_ERROR("Invalid fps_cap '%s' (expected integer 0..240).", fpsCapStr.c_str());
+                    outCam.valid = false;
+                } else {
+                    s.targetFpsCap = static_cast<int>(parsed);
+                }
+            }
+
             const std::string texMode = readExtra(intent, midGetStr, "tex_mode");
             if (texMode == "raw" || texMode == "uncompressed") s.texCompressionMode = mnr::TextureCompressionMode::Uncompressed;
             else if (texMode == "astc4x4") s.texCompressionMode = mnr::TextureCompressionMode::Astc4x4;
@@ -468,7 +539,10 @@ void android_main(android_app* androidApp) {
                 }
             }
             state.app->RenderFrame();
-            if (state.app->HasRenderError()) {
+            if (state.app->HasRenderError() || state.app->IsLabPerfFinished()) {
+                if (state.app->HasLabPerfError()) {
+                    MNR_LOG_ERROR("Lab perf CSV write failed; terminating Android benchmark activity.");
+                }
                 state.initialized = false;
                 state.finishing = true;
                 ANativeActivity_finish(androidApp->activity);

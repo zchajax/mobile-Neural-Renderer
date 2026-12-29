@@ -6,6 +6,7 @@
 #include "neural/INeuralRuntime.h"
 #include "neural/NeuralJobScheduler.h"
 #include "neural/NeuralWeightBank.h"
+#include "passes/LabTransportPass.h"
 #include "render_graph/RenderGraph.h"
 #include "research/BenchmarkRunner.h"
 #include "research/LabCapture.h"
@@ -55,6 +56,10 @@ struct AppConfig {
     RenderSettings initialSettings;
     LabControls initialLabControls;
     std::string labSnapshotPath;
+    LabTransportMode labTransportMode = LabTransportMode::Off;
+    bool labTransportDetail = false;
+    std::string labPerfCsvPath;
+    uint32_t labPerfMaxFrames = 0;
     std::string labDumpDir;
     std::vector<uint32_t> labCaptureFrames;
     bool labFixedSingleFrame = false;
@@ -82,7 +87,10 @@ public:
     bool DumpDataset(const std::string& outputDir);
     bool SaveScreenshot(const std::string& pngPath);
     bool FinalizeLabCapture();
+    bool FlushLabPerfCsv();
     bool HasLabCaptureError() const { return mLabCaptureFailed; }
+    bool HasLabPerfError() const { return mLabPerfWriteFailed; }
+    bool IsLabPerfFinished() const { return mLabPerfMaxFrames > 0 && mLabPerfFlushed; }
     LabControls& GetLabControls() { return mLabControls; }
 
     // Unified Mobile Touch input API (Left half = Virtual Joystick movement, Right half = Look/Orbit)
@@ -111,6 +119,7 @@ private:
     NeuralWeightBank mWeights;
     NeuralRuntimeManager mNeuralRuntime;
     NeuralJobScheduler mNeuralScheduler;
+    std::unique_ptr<LabSnapshot> mLabSnapshot; // Declared before mGraph so LabTransportPass reference stays valid on unwind
     RenderGraph mGraph;
     ImGuiOverlay mUi;
     BenchmarkRunner mBenchmark;
@@ -121,6 +130,7 @@ private:
     TexCompareRefPass* mTexCompareRefPass = nullptr;
     GBufferPbrPass* mGBufferPass = nullptr;
     LabDirectPass* mLabDirectPass = nullptr;
+    LabTransportPass* mLabTransportPass = nullptr;
     GtaoPass* mGtaoPass = nullptr;
     NeuralGiPass* mGiPass = nullptr;
     IblPass* mIblPass = nullptr;
@@ -166,7 +176,6 @@ private:
 
     // DynamicGI_Lab deterministic replay & capture state
     LabDefinition mLabDef;
-    std::unique_ptr<LabSnapshot> mLabSnapshot;
     LabControls mLabControls;
     LabState mLabCurrState;
     LabState mLabPrevState;
@@ -182,6 +191,26 @@ private:
     std::string mLabCliSummary;
     std::vector<LabCapturedFrameEntry> mLabCapturedEntries;
     bool mLabCaptureFailed = false;
+    LabTransportMode mLabTransportMode = LabTransportMode::Off;
+    bool mLabTransportReadback = false;
+    bool mLabTransportDetail = false;
+
+    struct LabPerfSample {
+        uint64_t frame = 0;
+        float cpuMs = 0.0f;
+        uint64_t gpuSampleFrame = 0;
+        uint8_t gpuValid = 0;
+        float gpuSpanMs = 0.0f;
+        float gpuTopSumMs = 0.0f;
+        float labDirectMs = 0.0f;
+        float labTransportMs = 0.0f;
+        float stageMs[10]{};
+    };
+    std::string mLabPerfCsvPath;
+    uint32_t mLabPerfMaxFrames = 0;
+    bool mLabPerfFlushed = false;
+    bool mLabPerfWriteFailed = false;
+    std::vector<LabPerfSample> mLabPerfSamples;
 };
 
 } // namespace mnr

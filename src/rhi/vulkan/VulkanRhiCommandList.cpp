@@ -619,8 +619,8 @@ void VulkanCommandList::EndDebugLabel() {
     mDev.mCtx.EndDebugLabel(mCmd);
 }
 
-void VulkanCommandList::ResetTimestamps(uint32_t frameIndex) {
-    mDev.mProfiler.BeginFrame(mCmd, frameIndex);
+void VulkanCommandList::ResetTimestamps(uint32_t frameIndex, uint64_t frameNumber) {
+    mDev.mProfiler.BeginFrame(mCmd, frameIndex, frameNumber);
 }
 
 uint32_t VulkanCommandList::BeginTimestampScope(uint32_t frameIndex, const std::string& name) {

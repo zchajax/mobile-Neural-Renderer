@@ -207,6 +207,9 @@ void GetMetalFormatLayoutMetrics(Format fmt, uint32_t width, uint32_t height,
 
 MetalRhiDevice::MetalRhiDevice() {
     mFrameCmdList = std::make_unique<MetalCommandList>(*this);
+    for (auto& slot : *mSlotGpuMs) {
+        slot.store(0.0f, std::memory_order_relaxed);
+    }
 }
 
 MetalRhiDevice::~MetalRhiDevice() {
@@ -471,35 +474,63 @@ FormatSupportFlags MetalRhiDevice::QueryFormatSupport(Format fmt) const {
 
 void MetalRhiDevice::ResolveFrameTimestamps(uint32_t frameIndex) {
     const uint32_t fi = frameIndex % kMetalMaxFramesInFlight;
+    if (!mFrameRecorded[fi]) return;
     if (!mSupportsBlitCounterSampling) {
-        mTotalGpuMs = mProfilerAdapter.GetLastFrameGpuMs();
+        const float ms = mSlotGpuMs ? (*mSlotGpuMs)[fi].load(std::memory_order_acquire) : 0.0f;
+        mLastFrameTopSumMs = ms;
+        mLastFrameGpuSpanMs = ms;
+        mTotalGpuMs = (mTotalGpuMs <= 0.0f) ? ms : (mTotalGpuMs * 0.9f + ms * 0.1f);
+        mLastResolvedFrameNumber = mFrameTimestampNumber[fi];
+        mHasResolvedFrame = (ms > 0.0f);
+        mFrameRecorded[fi] = false;
         return;
     }
     if (@available(iOS 14.0, macOS 11.0, *)) {
         id<MTLCounterSampleBuffer> buf = mTimestampBufs[fi];
         const auto& scopes = mFrameScopes[fi];
-        if (!buf || scopes.empty()) return;
+        if (!buf || scopes.empty()) {
+            mFrameRecorded[fi] = false;
+            return;
+        }
 
         NSData* data = [buf resolveCounterRange:NSMakeRange(0, scopes.size() * 2u)];
-        if (!data || data.length < scopes.size() * 2u * sizeof(MTLCounterResultTimestamp)) return;
+        if (!data || data.length < scopes.size() * 2u * sizeof(MTLCounterResultTimestamp)) {
+            mFrameRecorded[fi] = false;
+            return;
+        }
         const auto* ts = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
 
         std::lock_guard<std::mutex> lk(mTimingMutex);
         mLastTimings.clear();
-        float total = 0.0f;
+        float rawTopSum = 0.0f;
+        float emaTopSum = 0.0f;
+        uint64_t minStart = UINT64_MAX;
+        uint64_t maxEnd = 0;
+        bool anyValid = false;
         for (const auto& s : scopes) {
             const uint64_t t0 = ts[s.startIdx].timestamp;
             const uint64_t t1 = ts[s.endIdx].timestamp;
             float ms = 0.0f;
-            if (t0 != MTLCounterErrorValue && t1 != MTLCounterErrorValue && t1 > t0) {
+            if (t0 != MTLCounterErrorValue && t1 != MTLCounterErrorValue && t1 >= t0) {
                 ms = static_cast<float>(t1 - t0) * 1e-6f;
+                if (t0 < minStart) minStart = t0;
+                if (t1 > maxEnd) maxEnd = t1;
+                anyValid = true;
             }
             float& avg = mSmoothedTimings[s.name];
             avg = (avg <= 0.0f) ? ms : (avg * 0.9f + ms * 0.1f);
             mLastTimings.push_back({s.name, ms, avg});
-            total += ms;
+            if (!s.nested) {
+                rawTopSum += ms;
+                emaTopSum += avg;
+            }
         }
-        mTotalGpuMs = total;
+        mLastFrameTopSumMs = rawTopSum;
+        mTotalGpuMs = emaTopSum;
+        mLastFrameGpuSpanMs = (anyValid && maxEnd >= minStart) ? static_cast<float>(maxEnd - minStart) * 1e-6f : 0.0f;
+        mLastResolvedFrameNumber = mFrameTimestampNumber[fi];
+        mHasResolvedFrame = true;
+        mFrameRecorded[fi] = false;
     }
 }
 

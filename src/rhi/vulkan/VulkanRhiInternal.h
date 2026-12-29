@@ -101,7 +101,7 @@ public:
     void BeginDebugLabel(const char* label, const glm::vec4& color) override;
     void EndDebugLabel() override;
 
-    void ResetTimestamps(uint32_t frameIndex) override;
+    void ResetTimestamps(uint32_t frameIndex, uint64_t frameNumber = 0) override;
     uint32_t BeginTimestampScope(uint32_t frameIndex, const std::string& name) override;
     void EndTimestampScope(uint32_t frameIndex, uint32_t scopeId) override;
 
@@ -336,6 +336,9 @@ private:
         const std::vector<ScopeTiming>& GetLastTimings() const override { return mDev.mCachedTimings; }
         float GetTotalGpuMs() const override { return mDev.mProfiler.GetTotalGpuMs(); }
         float GetLastFrameGpuMs() const override { return mDev.mProfiler.GetLastFrameGpuMs(); }
+        float GetLastFrameGpuSpanMs() const override { return mDev.mProfiler.GetLastFrameGpuSpanMs(); }
+        uint64_t GetLastResolvedFrameNumber() const override { return mDev.mProfiler.GetLastResolvedFrameNumber(); }
+        bool HasResolvedFrame() const override { return mDev.mProfiler.HasResolvedFrame(); }
     private:
         const VulkanRhiDevice& mDev;
     };

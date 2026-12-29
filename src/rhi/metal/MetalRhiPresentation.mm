@@ -142,8 +142,12 @@ bool MetalRhiDevice::FlushAndRestartCommandList(ICommandList* cmd, bool* outPreB
 }
 
 void MetalRhiDevice::AbortFrame(uint32_t frameIndex) {
+    const uint32_t fi = frameIndex % kMetalMaxFramesInFlight;
+    mFrameScopes[fi].clear();
+    mFrameScopeDepth[fi] = 0;
+    mFrameRecorded[fi] = false;
     if (mFrameCmdList) {
-        mFrameCmdList->Reset(nil, frameIndex % kMetalMaxFramesInFlight);
+        mFrameCmdList->Reset(nil, fi);
     }
     ClearDrawableProxy();
     mCurrentDrawable = nil;
@@ -168,7 +172,8 @@ FrameStatus MetalRhiDevice::EndFrameAndPresent(uint32_t /*frameIndex*/, uint32_t
 
     dispatch_semaphore_t sem = mInFlightSem;
     mFrameSemaphoreAcquired = false;
-    std::shared_ptr<std::atomic<float>> frameGpuMs = mLastFrameGpuMs;
+    const uint32_t slotIdx = mCurrentFrame % kMetalMaxFramesInFlight;
+    auto slotGpuMs = mSlotGpuMs;
     const float priorMs = mPendingFrameGpuMs;
     mPendingFrameGpuMs = 0.0f;
     [mActiveFrameCmdBuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -176,8 +181,8 @@ FrameStatus MetalRhiDevice::EndFrameAndPresent(uint32_t /*frameIndex*/, uint32_t
             const CFTimeInterval dt = cb.GPUEndTime - cb.GPUStartTime;
             const float partMs = (dt > 0.0 && dt < 10.0) ? static_cast<float>(dt * 1000.0) : 0.0f;
             const float totalMs = priorMs + partMs;
-            if (totalMs > 0.0f && frameGpuMs) {
-                frameGpuMs->store(totalMs, std::memory_order_relaxed);
+            if (slotGpuMs) {
+                (*slotGpuMs)[slotIdx].store(totalMs, std::memory_order_release);
             }
         } else {
             NSError* err = cb.error;
@@ -196,7 +201,13 @@ FrameStatus MetalRhiDevice::EndFrameAndPresent(uint32_t /*frameIndex*/, uint32_t
         if (!CheckMetalCommandBufferCompleted(submitted, "EndFrameAndPresent(headless)")) {
             status = FrameStatus::DeviceLost;
         } else {
-            ResolveFrameTimestamps(mCurrentFrame);
+            // Store synchronously before ResolveFrameTimestamps so headless never races with addCompletedHandler.
+            const CFTimeInterval dt = submitted.GPUEndTime - submitted.GPUStartTime;
+            const float partMs = (dt > 0.0 && dt < 10.0) ? static_cast<float>(dt * 1000.0) : 0.0f;
+            if (mSlotGpuMs) {
+                (*mSlotGpuMs)[slotIdx].store(priorMs + partMs, std::memory_order_release);
+            }
+            ResolveFrameTimestamps(slotIdx);
         }
     }
 

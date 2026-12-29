@@ -79,7 +79,7 @@ public:
     virtual void EndDebugLabel() = 0;
 
     // GPU Profiler Timestamp Scopes
-    virtual void ResetTimestamps(uint32_t frameIndex) = 0;
+    virtual void ResetTimestamps(uint32_t frameIndex, uint64_t frameNumber = 0) = 0;
     virtual uint32_t BeginTimestampScope(uint32_t frameIndex, const std::string& name) = 0;
     virtual void EndTimestampScope(uint32_t frameIndex, uint32_t scopeId) = 0;
 };

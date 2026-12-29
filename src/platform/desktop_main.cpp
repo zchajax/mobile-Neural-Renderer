@@ -70,6 +70,9 @@ void PrintHelp() {
         "  --lab-seed <uint>       DynamicGI_Lab world seed (default 0 = room_v1)\n"
         "  --lab-frame <f>         DynamicGI_Lab fixed cold-start frame (requires --frames 1)\n"
         "  --lab-snapshot <file>   Replay a frozen MNRGI world instead of --lab-case/seed/frame\n"
+        "  --lab-transport <off|inputs|b3> Run fixed world-point GPU E4/B3 prototype (requires --lab-snapshot)\n"
+        "  --lab-transport-detail  Emit per-stage GPU timestamps inside LabTransportPass\n"
+        "  --lab-perf-csv <file>   Write per-frame raw CPU/GPU timing samples to CSV on completion\n"
         "  --lab-solver <none>     DynamicGI_Lab GI solver (default none)\n"
         "  --lab-calibrate         Enforce calibrated DynamicGI_Lab pure-Lambert lighting switches\n"
         "  --lab-dump <dir>        Write DynamicGI_Lab run directory (manifest.json + frames/)\n"
@@ -134,6 +137,7 @@ int main(int argc, char** argv) {
     bool hasZeroDimRequest = false;
     bool runLabSelfTest = false;
     bool hasLabScript = false;
+    bool hasLabTransportArg = false;
     struct ScheduledTodJump { uint32_t frame; float hour; };
     std::vector<ScheduledTodJump> todJumps;
 
@@ -233,6 +237,29 @@ int main(int argc, char** argv) {
             cfg.labSnapshotPath = nextArg();
             if (cfg.labSnapshotPath.empty() || cfg.labSnapshotPath.rfind("--", 0) == 0) {
                 MNR_LOG_ERROR("--lab-snapshot requires a file path.");
+                return 1;
+            }
+        } else if (a == "--lab-transport") {
+            if (hasLabTransportArg) {
+                MNR_LOG_ERROR("Duplicate --lab-transport option.");
+                return 1;
+            }
+            hasLabTransportArg = true;
+            std::string tm = nextArg();
+            if (tm == "off") cfg.labTransportMode = mnr::LabTransportMode::Off;
+            else if (tm == "inputs") cfg.labTransportMode = mnr::LabTransportMode::Inputs;
+            else if (tm == "b3") cfg.labTransportMode = mnr::LabTransportMode::B3;
+            else {
+                MNR_LOG_ERROR("Unknown --lab-transport '%s'. Valid: off, inputs, b3", tm.c_str());
+                return 1;
+            }
+        } else if (a == "--lab-transport-detail") {
+            cfg.labTransportDetail = true;
+        } else if (a == "--lab-perf-csv") {
+            if (!cfg.labPerfCsvPath.empty()) return 1;
+            cfg.labPerfCsvPath = nextArg();
+            if (cfg.labPerfCsvPath.empty() || cfg.labPerfCsvPath.rfind("--", 0) == 0) {
+                MNR_LOG_ERROR("--lab-perf-csv requires a file path.");
                 return 1;
             }
         } else if (a == "--lab-solver") {
@@ -457,6 +484,20 @@ int main(int argc, char** argv) {
         }
         // The same cold pose can be timed repeatedly but only published once.
         cfg.labFixedSingleFrame = !cfg.labDumpDir.empty();
+    }
+    if (cfg.labTransportMode != mnr::LabTransportMode::Off || cfg.labTransportDetail) {
+        if (!lab || cfg.labSnapshotPath.empty()) {
+            MNR_LOG_ERROR("--lab-transport requires --scene gilab and a valid --lab-snapshot.");
+            return 1;
+        }
+        if (cfg.labTransportDetail && cfg.labTransportMode == mnr::LabTransportMode::Off) {
+            MNR_LOG_ERROR("--lab-transport-detail requires --lab-transport inputs|b3.");
+            return 1;
+        }
+    }
+    if (!cfg.labPerfCsvPath.empty() && (!lab || !cfg.labDumpDir.empty())) {
+        MNR_LOG_ERROR("--lab-perf-csv requires --scene gilab and cannot be combined with --lab-dump.");
+        return 1;
     }
     if (runLabSelfTest) {
         std::string report;
@@ -755,10 +796,15 @@ int main(int argc, char** argv) {
         if (maxFrames > 0 && renderedFrames >= maxFrames) break;
     }
 
-    bool exitOk = !app.HasRenderError() && !app.HasLabCaptureError();
+    bool exitOk = !app.HasRenderError() && !app.HasLabCaptureError() && !app.HasLabPerfError();
     if (exitOk && !cfg.labDumpDir.empty()) {
         if (maxFrames && renderedFrames != maxFrames) exitOk = false;
         else if (!app.FinalizeLabCapture()) {
+            exitOk = false;
+        }
+    }
+    if (exitOk && !cfg.labPerfCsvPath.empty()) {
+        if (!app.FlushLabPerfCsv()) {
             exitOk = false;
         }
     }
