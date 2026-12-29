@@ -107,7 +107,7 @@ bool ImGuiOverlay::Initialize(rhi::IRhiDevice& device, rhi::Format outputFormat,
     style.Colors[ImGuiCol_TabActive] = ImVec4(0.20f, 0.45f, 0.72f, 1.00f);
     style.ScaleAllSizes(mUiScale);
 
-    if (!device.InitImGuiBackend(outputFormat, imageCount, nativeWindowHandle)) {
+    if (!device.GetUiBackend().Init(outputFormat, imageCount, nativeWindowHandle)) {
         ImGui::DestroyContext();
         return false;
     }
@@ -125,7 +125,7 @@ bool ImGuiOverlay::Initialize(rhi::IRhiDevice& device, rhi::Format outputFormat,
 void ImGuiOverlay::Shutdown(rhi::IRhiDevice& device) {
 #if defined(MNR_ENABLE_IMGUI)
     if (!mInitialized) return;
-    device.ShutdownImGuiBackend();
+    device.GetUiBackend().Shutdown();
     ImGui::DestroyContext();
     mHasPlatformBackend = false;
     mWindowRects.clear();
@@ -149,7 +149,7 @@ void ImGuiOverlay::InjectTouchPointer(float x, float y, bool down) {
 void ImGuiOverlay::BeginFrame(rhi::IRhiDevice& device, rhi::Extent2D displayExtent, float dt) {
 #if defined(MNR_ENABLE_IMGUI)
     if (!mInitialized) return;
-    device.BeginImGuiBackendFrame();
+    device.GetUiBackend().BeginFrame();
     if (!mHasPlatformBackend) {
         ImGuiIO& io = ImGui::GetIO();
         io.DisplaySize = ImVec2(static_cast<float>(displayExtent.width), static_cast<float>(displayExtent.height));
@@ -952,13 +952,13 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
 #endif
 }
 
-void ImGuiOverlay::EndFrameAndRender(rhi::ICommandList& cmd) {
+void ImGuiOverlay::EndFrameAndRender(rhi::IRhiDevice& device, rhi::ICommandList& cmd) {
 #if defined(MNR_ENABLE_IMGUI)
     if (!mInitialized) return;
     ImGui::Render();
-    cmd.RenderImGui();
+    device.GetUiBackend().Render(cmd);
 #else
-    (void)cmd;
+    (void)device; (void)cmd;
 #endif
 }
 

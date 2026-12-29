@@ -14,7 +14,6 @@ public:
     bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void Execute(FrameContext& fc) override;
-    void ExecuteWithMode(FrameContext& fc, bool forceReference);
     void Destroy(rhi::IRhiDevice& device) override;
 
     void UpdateSceneTextures(rhi::IRhiDevice& device, const Scene& scene, rhi::SamplerHandle repeatSampler);
@@ -46,11 +45,13 @@ private:
         glm::vec4 extraParams; // pbrArrayIndex (-1 legacy), normalStrength, 0, 0
     };
 
+    static constexpr uint32_t kViewSlots = 2; // 0 = Main view, 1 = TexCompareRef view
+
     rhi::BindGroupLayoutHandle mLayout;
     rhi::BindGroupLayoutHandle mNtcInlineSet0Layout;
     rhi::BindGroupLayoutHandle mNtcInlineLayout;
-    rhi::BindGroupHandle mGroups[kMaxFramesInFlight]{};
-    rhi::BindGroupHandle mNtcInlineSet0Groups[kMaxFramesInFlight]{};
+    rhi::BindGroupHandle mGroups[kMaxFramesInFlight][kViewSlots]{};
+    rhi::BindGroupHandle mNtcInlineSet0Groups[kMaxFramesInFlight][kViewSlots]{};
     rhi::BindGroupHandle mNtcInlineGroupQuality;
     rhi::BindGroupHandle mNtcInlineGroupFast32;
     bool mNtcInlineQualityBound = false;
@@ -61,7 +62,7 @@ private:
     rhi::PipelineHandle mNtcInlineFp16Pipeline;
     rhi::PipelineHandle mNtcInlineFast32Fp16Pipeline;
 
-    rhi::BufferHandle mFrameUbos[kMaxFramesInFlight]{};
+    rhi::BufferHandle mFrameUbos[kMaxFramesInFlight][kViewSlots]{};
     rhi::BufferHandle mObjectSsbos[kMaxFramesInFlight]{};
 };
 

@@ -49,6 +49,7 @@ set(MNR_CORE_SOURCES
     src/neural/QualcommQnnRuntime.cpp
     src/neural/MobileNpuBackends.cpp
     src/passes/ShadowMapPass.cpp
+    src/passes/TexCompareRefPass.cpp
     src/passes/GBufferPbrPass.cpp
     src/passes/GtaoPass.cpp
     src/passes/NeuralFeaturePass.cpp
@@ -71,8 +72,15 @@ endif()
 
 if(MNR_PLATFORM_IOS)
     option(MNR_ENABLE_COREML "Enable Apple CoreML ANE zero-copy runtime on iOS" ON)
-    list(APPEND MNR_CORE_SOURCES src/rhi/MetalRhi.mm)
-    set_source_files_properties(src/rhi/MetalRhi.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    set(MNR_METAL_RHI_SOURCES
+        src/rhi/metal/MetalRhiDevice.mm
+        src/rhi/metal/MetalRhiCommandList.mm
+        src/rhi/metal/MetalRhiResources.mm
+        src/rhi/metal/MetalRhiPipeline.mm
+        src/rhi/metal/MetalRhiPresentation.mm
+    )
+    list(APPEND MNR_CORE_SOURCES ${MNR_METAL_RHI_SOURCES})
+    set_source_files_properties(${MNR_METAL_RHI_SOURCES} PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     if(MNR_ENABLE_COREML)
         list(APPEND MNR_CORE_SOURCES src/neural/AppleCoreMlRuntime.mm)
         set_source_files_properties(src/neural/AppleCoreMlRuntime.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
@@ -83,8 +91,12 @@ else()
         src/rhi/VulkanSwapchain.cpp
         src/rhi/VulkanResources.cpp
         src/rhi/VulkanPipeline.cpp
-        src/rhi/VulkanRhi.cpp
         src/rhi/GpuProfiler.cpp
+        src/rhi/vulkan/VulkanRhiDevice.cpp
+        src/rhi/vulkan/VulkanRhiCommandList.cpp
+        src/rhi/vulkan/VulkanRhiResources.cpp
+        src/rhi/vulkan/VulkanRhiPipeline.cpp
+        src/rhi/vulkan/VulkanRhiPresentation.cpp
     )
 endif()
 

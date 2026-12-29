@@ -114,7 +114,7 @@ bool DatasetDumper::DumpFrameBundle(rhi::IRhiDevice& device, RenderTargets& targ
 
     // 1. Low-res linear HDR SceneColor (.pfm + preview .png)
     std::vector<uint8_t> raw;
-    if (device.ReadbackTextureRaw(targets.sceneColor, 8, raw)) {
+    if (device.GetUploadUtils().ReadbackTextureRaw(targets.sceneColor, 8, raw)) {
         std::vector<float> rgb;
         std::vector<uint8_t> png;
         DecodeRGBA16FToFloatRGB(raw, rw, rh, rgb, png, settings.exposure);
@@ -123,12 +123,12 @@ bool DatasetDumper::DumpFrameBundle(rhi::IRhiDevice& device, RenderTargets& targ
     }
 
     // 2. Albedo + Metallic (.png RGBA)
-    if (device.ReadbackTextureRaw(targets.albedo, 4, raw)) {
+    if (device.GetUploadUtils().ReadbackTextureRaw(targets.albedo, 4, raw)) {
         stbi_write_png(FileSystem::JoinPath(dir, "albedo.png").c_str(), rw, rh, 4, raw.data(), rw * 4);
     }
 
     // 3. World Normal + Roughness (.pfm + preview .png)
-    if (device.ReadbackTextureRaw(targets.normalRoughness, 8, raw)) {
+    if (device.GetUploadUtils().ReadbackTextureRaw(targets.normalRoughness, 8, raw)) {
         const uint16_t* h = reinterpret_cast<const uint16_t*>(raw.data());
         std::vector<float> nrmRgb(static_cast<size_t>(rw) * rh * 3);
         std::vector<uint8_t> nrmPng(static_cast<size_t>(rw) * rh * 3);
@@ -148,7 +148,7 @@ bool DatasetDumper::DumpFrameBundle(rhi::IRhiDevice& device, RenderTargets& targ
     }
 
     // 4. Motion Vectors (.pfm RGB with z=0; motionVectors RT packs xy=motion, zw=Lightmap UV2 in RGBA16F)
-    if (device.ReadbackTextureRaw(targets.motionVectors, 8, raw)) {
+    if (device.GetUploadUtils().ReadbackTextureRaw(targets.motionVectors, 8, raw)) {
         const uint16_t* h = reinterpret_cast<const uint16_t*>(raw.data());
         std::vector<float> mvRgb(static_cast<size_t>(rw) * rh * 3, 0.0f);
         for (size_t i = 0; i < static_cast<size_t>(rw) * rh; ++i) {
@@ -159,7 +159,7 @@ bool DatasetDumper::DumpFrameBundle(rhi::IRhiDevice& device, RenderTargets& targ
     }
 
     // 5. Reversed-Z Depth (.pfm grayscale)
-    if (device.ReadbackTextureRaw(targets.depth, 4, raw)) {
+    if (device.GetUploadUtils().ReadbackTextureRaw(targets.depth, 4, raw)) {
         const float* d = reinterpret_cast<const float*>(raw.data());
         WritePfm(FileSystem::JoinPath(dir, "depth.pfm"), rw, rh, 1, d);
     }
@@ -173,7 +173,7 @@ bool DatasetDumper::DumpFrameBundle(rhi::IRhiDevice& device, RenderTargets& targ
                                               : targets.sceneColor);
     if (neuralSrc.IsValid() && device.GetTextureState(neuralSrc) != rhi::ResourceState::Undefined) {
         const auto td = device.GetTextureDesc(neuralSrc);
-        if (device.ReadbackTextureRaw(neuralSrc, 8, raw)) {
+        if (device.GetUploadUtils().ReadbackTextureRaw(neuralSrc, 8, raw)) {
             std::vector<float> rgb;
             std::vector<uint8_t> png;
             DecodeRGBA16FToFloatRGB(raw, td.width, td.height, rgb, png, settings.exposure);
@@ -215,7 +215,7 @@ bool DatasetDumper::SaveScreenshotPng(rhi::IRhiDevice& device, RenderTargets& ta
     if (device.IsHeadless() && targets.backbufferCopy.IsValid()) {
         const auto td = device.GetTextureDesc(targets.backbufferCopy);
         std::vector<uint8_t> rgba;
-        if (device.ReadbackTextureRaw(targets.backbufferCopy, 4, rgba)) {
+        if (device.GetUploadUtils().ReadbackTextureRaw(targets.backbufferCopy, 4, rgba)) {
             int ok = stbi_write_png(pngPath.c_str(), static_cast<int>(td.width), static_cast<int>(td.height),
                                     4, rgba.data(), static_cast<int>(td.width * 4));
             if (ok) {
@@ -235,7 +235,7 @@ bool DatasetDumper::SaveScreenshotPng(rhi::IRhiDevice& device, RenderTargets& ta
 
     const auto td = device.GetTextureDesc(src);
     std::vector<uint8_t> raw;
-    if (!device.ReadbackTextureRaw(src, 8, raw)) return false;
+    if (!device.GetUploadUtils().ReadbackTextureRaw(src, 8, raw)) return false;
 
     std::vector<float> rgb;
     std::vector<uint8_t> png;

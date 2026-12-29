@@ -163,7 +163,37 @@ def run_spirv_reflect(sc_bin: Path, spv_path: Path) -> Tuple[Optional[Dict[str, 
         return None, f"Failed to parse spirv-cross reflection JSON: {exc}"
 
 
+def extract_struct_members(type_name: str, types_dict: Dict[str, Any],
+                           visited: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
+    if visited is None:
+        visited = set()
+    if type_name in visited:
+        return []
+    tdef = types_dict.get(type_name)
+    if not isinstance(tdef, dict):
+        return []
+    next_visited = visited | {type_name}
+    out: List[Dict[str, Any]] = []
+    for m in tdef.get("members", []):
+        mtype = str(m.get("type", ""))
+        rec: Dict[str, Any] = {
+            "name": str(m.get("name", "")),
+            "type": mtype,
+            "offset": int(m.get("offset", 0)),
+        }
+        if "array" in m and m["array"]:
+            rec["array"] = [int(x) for x in m["array"]]
+        if "array_stride" in m:
+            rec["array_stride"] = int(m["array_stride"])
+        nested = extract_struct_members(mtype, types_dict, next_visited)
+        if nested:
+            rec["members"] = nested
+        out.append(rec)
+    return out
+
+
 def extract_shader_bindings(refl: Dict[str, Any]) -> List[Dict[str, Any]]:
+    types_dict = refl.get("types", {})
     categories = [
         ("ubos", "uniform_buffer"),
         ("ssbos", "storage_buffer"),
@@ -182,16 +212,27 @@ def extract_shader_bindings(refl: Dict[str, Any]) -> List[Dict[str, Any]]:
             if arr:
                 for d in arr:
                     count *= max(int(d), 1)
+            type_name = str(item.get("type", ""))
             entry: Dict[str, Any] = {
                 "kind": kind,
                 "name": item.get("name", ""),
-                "type": item.get("type", ""),
+                "type": type_name,
                 "set": int(item.get("set", 0)),
                 "binding": int(item.get("binding", 0)),
                 "count": count,
             }
             if "block_size" in item:
                 entry["block_size"] = int(item["block_size"])
+            elif kind in ("uniform_buffer", "storage_buffer") and type_name:
+                inferred = compute_type_size(type_name, types_dict)
+                if inferred > 0:
+                    entry["block_size"] = inferred
+            if kind in ("uniform_buffer", "storage_buffer") and type_name:
+                members = extract_struct_members(type_name, types_dict)
+                if members:
+                    entry["members"] = members
+            if "format" in item:
+                entry["format"] = str(item["format"])
             if "readonly" in item:
                 entry["readonly"] = bool(item["readonly"])
             out.append(entry)

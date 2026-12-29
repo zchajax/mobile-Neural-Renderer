@@ -15,9 +15,11 @@ namespace mnr {
 // Reusable base IRenderPass for ANY NPU-accelerated + GPU-fallback rendering feature
 // (Neural GI, Neural Denoiser, Neural Upscaler, Neural Relighting, Style Transfer, etc.).
 // 100% backend-agnostic over rhi::IRhiDevice / ICommandList!
-class NeuralFeaturePass : public IRenderPass {
+class NeuralFeaturePass : public IRenderPass, public IHostSyncPass {
 public:
     static constexpr uint32_t kSlotCount = 3;
+
+    IHostSyncPass* GetHostSyncInterface() override { return this; }
 
     bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
@@ -26,7 +28,7 @@ public:
     void RecordPreHostSync(FrameContext& fc) override;
     void ExecuteHostSync(FrameContext& fc) override;
     void RecordPostHostSync(FrameContext& fc) override;
-    void OnHostSyncFlushFailed(FrameContext& fc) override;
+    void OnHostSyncFlushFailed(FrameContext& fc, bool preBatchGpuCompleted) override;
     void Execute(FrameContext& fc) override;
     void Destroy(rhi::IRhiDevice& device) override;
 
@@ -86,8 +88,6 @@ private:
     std::array<std::atomic<bool>, kSlotCount> mSlotHasOutput{};
     std::array<glm::mat4, kSlotCount> mSlotViewProj{glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f)};
     std::array<uint64_t, kSlotCount> mSlotLightingVersion{0, 0, 0};
-    std::array<bool, kSlotCount> mInReleasedToForeign{false, false, false};
-    std::array<bool, kSlotCount> mOutReleasedToForeign{false, false, false};
 
     NeuralTensorSpec mAllocatedInSpec{};
     NeuralTensorSpec mAllocatedOutSpec{};
@@ -115,6 +115,8 @@ private:
     uint32_t mStaleVersionRejects = 0;
     uint32_t mCurrentGpuSlot = 0;
     bool mUseGpuFallbackThisFrame = true;
+    bool mPreHostSyncInOwned = false;
+    bool mPreHostSyncOutOwned = false;
     void LogExecutionTrace(const char* eventTag) const;
 };
 

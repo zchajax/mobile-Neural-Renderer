@@ -259,7 +259,7 @@ void BuildFallbackPbrLayer(uint32_t idx, uint32_t res,
 void Scene::CreateDefaultTextures(rhi::IRhiDevice& ctx) {
     // Tex 0: 4x4 pure white
     std::vector<uint8_t> white(4 * 4 * 4, 255);
-    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(white.data(), 4, 4, true, "Tex_White"));
+    mTextures.push_back(ctx.GetUploadUtils().CreateTexture2DFromRGBA8(white.data(), 4, 4, true, "Tex_White"));
 
     const uint32_t sz = 512;
 
@@ -277,7 +277,7 @@ void Scene::CreateDefaultTextures(rhi::IRhiDevice& ctx) {
             checker[o + 0] = c; checker[o + 1] = c; checker[o + 2] = c; checker[o + 3] = 255;
         }
     }
-    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(checker.data(), sz, sz, true, "Tex_CheckerGrid"));
+    mTextures.push_back(ctx.GetUploadUtils().CreateTexture2DFromRGBA8(checker.data(), sz, sz, true, "Tex_CheckerGrid"));
 
     // Tex 2: 512x512 high-contrast colored diagonal stripes
     std::vector<uint8_t> stripes(sz * sz * 4);
@@ -291,7 +291,7 @@ void Scene::CreateDefaultTextures(rhi::IRhiDevice& ctx) {
             stripes[o + 0] = r; stripes[o + 1] = g; stripes[o + 2] = b; stripes[o + 3] = 255;
         }
     }
-    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(stripes.data(), sz, sz, true, "Tex_DiagonalStripes"));
+    mTextures.push_back(ctx.GetUploadUtils().CreateTexture2DFromRGBA8(stripes.data(), sz, sz, true, "Tex_DiagonalStripes"));
 
     // Tex 3: 512x512 Classic Optical Resolution Target (36-spoke Siemens Star + Concentric Frequency Rings + Line Pairs)
     std::vector<uint8_t> siemens(sz * sz * 4);
@@ -326,7 +326,7 @@ void Scene::CreateDefaultTextures(rhi::IRhiDevice& ctx) {
             siemens[o + 0] = c; siemens[o + 1] = c; siemens[o + 2] = c; siemens[o + 3] = 255;
         }
     }
-    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(siemens.data(), sz, sz, true, "Tex_SiemensStar"));
+    mTextures.push_back(ctx.GetUploadUtils().CreateTexture2DFromRGBA8(siemens.data(), sz, sz, true, "Tex_SiemensStar"));
 
     // Tex 4: 512x512 Sponza warm limestone ashlar masonry blocks
     std::vector<uint8_t> stone(sz * sz * 4);
@@ -349,7 +349,7 @@ void Scene::CreateDefaultTextures(rhi::IRhiDevice& ctx) {
             stone[o + 3] = 255;
         }
     }
-    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(stone.data(), sz, sz, true, "Tex_StoneBrick"));
+    mTextures.push_back(ctx.GetUploadUtils().CreateTexture2DFromRGBA8(stone.data(), sz, sz, true, "Tex_StoneBrick"));
 
     // Tex 5: 512x512 Sponza medieval woven fabric banner with gold trim & diamond motif
     std::vector<uint8_t> fabric(sz * sz * 4);
@@ -375,7 +375,7 @@ void Scene::CreateDefaultTextures(rhi::IRhiDevice& ctx) {
             fabric[o + 3] = 255;
         }
     }
-    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(fabric.data(), sz, sz, true, "Tex_WovenBanner"));
+    mTextures.push_back(ctx.GetUploadUtils().CreateTexture2DFromRGBA8(fabric.data(), sz, sz, true, "Tex_WovenBanner"));
     CreateDummyPbrArraySet(ctx);
 }
 
@@ -388,9 +388,9 @@ void Scene::CreateDummyPbrArraySet(rhi::IRhiDevice& ctx) {
         flatNor[i * 4 + 0] = 128; flatNor[i * 4 + 1] = 128; flatNor[i * 4 + 2] = 255; flatNor[i * 4 + 3] = 255;
         defOrm[i * 4 + 0] = 255; defOrm[i * 4 + 1] = 128; defOrm[i * 4 + 2] = 0; defOrm[i * 4 + 3] = 255;
     }
-    mDummyPbrSet.albedoArray = ctx.CreateTexture2DArrayFromRGBA8({white.data()}, 4, 4, true, "PbrDummyAlbedo");
-    mDummyPbrSet.normalArray = ctx.CreateTexture2DArrayFromRGBA8({flatNor.data()}, 4, 4, false, "PbrDummyNormal");
-    mDummyPbrSet.ormArray = ctx.CreateTexture2DArrayFromRGBA8({defOrm.data()}, 4, 4, false, "PbrDummyOrm");
+    mDummyPbrSet.albedoArray = ctx.GetUploadUtils().CreateTexture2DArrayFromRGBA8({white.data()}, 4, 4, true, "PbrDummyAlbedo");
+    mDummyPbrSet.normalArray = ctx.GetUploadUtils().CreateTexture2DArrayFromRGBA8({flatNor.data()}, 4, 4, false, "PbrDummyNormal");
+    mDummyPbrSet.ormArray = ctx.GetUploadUtils().CreateTexture2DArrayFromRGBA8({defOrm.data()}, 4, 4, false, "PbrDummyOrm");
     mDummyPbrSet.layerCount = 1;
     mDummyPbrSet.resolution = 4;
     mDummyPbrSet.valid = true;
@@ -595,9 +595,9 @@ bool Scene::EnsurePbrModeLoaded(rhi::IRhiDevice& ctx, TextureCompressionMode mod
                                       : ((bw == 6) ? rhi::Format::ASTC_6x6_Srgb : rhi::Format::ASTC_8x8_Srgb);
             const rhi::Format linFmt  = (bw == 4) ? rhi::Format::ASTC_4x4_Unorm
                                       : ((bw == 6) ? rhi::Format::ASTC_6x6_Unorm : rhi::Format::ASTC_8x8_Unorm);
-            dst.albedoArray = ctx.CreateTexture2DArrayCompressed(albMips, w, h, srgbFmt, "TexLab_ASTC_Albedo");
-            dst.normalArray = ctx.CreateTexture2DArrayCompressed(norMips, w, h, linFmt, "TexLab_ASTC_Normal");
-            dst.ormArray = ctx.CreateTexture2DArrayCompressed(ormMips, w, h, linFmt, "TexLab_ASTC_ORM");
+            dst.albedoArray = ctx.GetUploadUtils().CreateTexture2DArrayCompressed(albMips, w, h, srgbFmt, "TexLab_ASTC_Albedo");
+            dst.normalArray = ctx.GetUploadUtils().CreateTexture2DArrayCompressed(norMips, w, h, linFmt, "TexLab_ASTC_Normal");
+            dst.ormArray = ctx.GetUploadUtils().CreateTexture2DArrayCompressed(ormMips, w, h, linFmt, "TexLab_ASTC_ORM");
             if (dst.albedoArray.IsValid() && dst.normalArray.IsValid() && dst.ormArray.IsValid()) {
                 dst.layerCount = layerCount;
                 dst.loadedFileCount = layerCount;
@@ -651,9 +651,9 @@ bool Scene::EnsurePbrModeLoaded(rhi::IRhiDevice& ctx, TextureCompressionMode mod
         }
     }
 
-    dst.albedoArray = ctx.CreateTexture2DArrayFromRGBA8(albPtrs, targetRes, targetRes, true, "TexLab_RGBA_Albedo");
-    dst.normalArray = ctx.CreateTexture2DArrayFromRGBA8(norPtrs, targetRes, targetRes, false, "TexLab_RGBA_Normal");
-    dst.ormArray = ctx.CreateTexture2DArrayFromRGBA8(ormPtrs, targetRes, targetRes, false, "TexLab_RGBA_ORM");
+    dst.albedoArray = ctx.GetUploadUtils().CreateTexture2DArrayFromRGBA8(albPtrs, targetRes, targetRes, true, "TexLab_RGBA_Albedo");
+    dst.normalArray = ctx.GetUploadUtils().CreateTexture2DArrayFromRGBA8(norPtrs, targetRes, targetRes, false, "TexLab_RGBA_Normal");
+    dst.ormArray = ctx.GetUploadUtils().CreateTexture2DArrayFromRGBA8(ormPtrs, targetRes, targetRes, false, "TexLab_RGBA_ORM");
     dst.layerCount = layerCount;
     dst.loadedFileCount = loadedCount;
     dst.resolution = targetRes;
@@ -1889,7 +1889,7 @@ bool Scene::LoadGltf(rhi::IRhiDevice& ctx, const std::string& gltfPath) {
     mLightingProfile = 0.0f;
     // Keep slot 0 white texture so custom glTF keeps up to (kMaxTextures - 1) custom texture slots
     std::vector<uint8_t> white(4 * 4 * 4, 255);
-    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(white.data(), 4, 4, true, "Tex_White"));
+    mTextures.push_back(ctx.GetUploadUtils().CreateTexture2DFromRGBA8(white.data(), 4, 4, true, "Tex_White"));
     CreateDummyPbrArraySet(ctx);
 
     std::vector<uint32_t> imgToTexIndex(data->images_count, 0);
@@ -1913,7 +1913,7 @@ bool Scene::LoadGltf(rhi::IRhiDevice& ctx, const std::string& gltfPath) {
         }
         if (pixels && w > 0 && h > 0) {
             imgToTexIndex[i] = static_cast<uint32_t>(mTextures.size());
-            mTextures.push_back(ctx.CreateTexture2DFromRGBA8(pixels, static_cast<uint32_t>(w), static_cast<uint32_t>(h), true, "Tex_glTF"));
+            mTextures.push_back(ctx.GetUploadUtils().CreateTexture2DFromRGBA8(pixels, static_cast<uint32_t>(w), static_cast<uint32_t>(h), true, "Tex_glTF"));
             stbi_image_free(pixels);
         }
     }

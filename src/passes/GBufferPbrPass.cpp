@@ -54,19 +54,22 @@ bool GBufferPbrPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& ta
     });
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
-        mFrameUbos[i] = device.CreateBuffer({
-            sizeof(FrameUniformsGpu), rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true, "FrameUBO"
-        });
         mObjectSsbos[i] = device.CreateBuffer({
             sizeof(ObjectGpuData) * kMaxObjects, rhi::BufferUsage::Storage, rhi::MemoryUsage::CpuToGpu, true, "ObjectSSBO"
         });
         using E = rhi::BindGroupEntry;
-        const std::vector<E> commonBufs = {
-            E::Uniform(0, mFrameUbos[i], sizeof(FrameUniformsGpu)),
-            E::StorageBuf(1, mObjectSsbos[i], sizeof(ObjectGpuData) * kMaxObjects),
-        };
-        mGroups[i] = device.CreateBindGroup({mLayout, commonBufs, "GBufferSet0Group"});
-        mNtcInlineSet0Groups[i] = device.CreateBindGroup({mNtcInlineSet0Layout, commonBufs, "GBufferNtcInlineSet0Group"});
+        for (uint32_t v = 0; v < kViewSlots; ++v) {
+            mFrameUbos[i][v] = device.CreateBuffer({
+                sizeof(FrameUniformsGpu), rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true,
+                v == 0 ? "FrameUBO_Main" : "FrameUBO_Ref"
+            });
+            const std::vector<E> commonBufs = {
+                E::Uniform(0, mFrameUbos[i][v], sizeof(FrameUniformsGpu)),
+                E::StorageBuf(1, mObjectSsbos[i], sizeof(ObjectGpuData) * kMaxObjects),
+            };
+            mGroups[i][v] = device.CreateBindGroup({mLayout, commonBufs, "GBufferSet0Group"});
+            mNtcInlineSet0Groups[i][v] = device.CreateBindGroup({mNtcInlineSet0Layout, commonBufs, "GBufferNtcInlineSet0Group"});
+        }
     }
 
     mNtcInlineGroupQuality = device.CreateBindGroup({mNtcInlineLayout, {}, "GBufferNtcInlineQualityGroup"});
@@ -120,14 +123,16 @@ void GBufferPbrPass::UpdateShadowDescriptor(rhi::IRhiDevice& device, const Rende
     if (!targets.shadowMap.IsValid() || !targets.shadowSampler.IsValid()) return;
     using E = rhi::BindGroupEntry;
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        device.UpdateBindGroup(mGroups[f], {
-            E::Texture(2, targets.shadowMap),
-            E::Sampler(10, targets.shadowSampler),
-        });
-        device.UpdateBindGroup(mNtcInlineSet0Groups[f], {
-            E::Texture(2, targets.shadowMap),
-            E::Sampler(7, targets.shadowSampler),
-        });
+        for (uint32_t v = 0; v < kViewSlots; ++v) {
+            device.UpdateBindGroup(mGroups[f][v], {
+                E::Texture(2, targets.shadowMap),
+                E::Sampler(10, targets.shadowSampler),
+            });
+            device.UpdateBindGroup(mNtcInlineSet0Groups[f][v], {
+                E::Texture(2, targets.shadowMap),
+                E::Sampler(7, targets.shadowSampler),
+            });
+        }
     }
 }
 
@@ -160,8 +165,10 @@ void GBufferPbrPass::UpdateSceneTextures(rhi::IRhiDevice& device, const Scene& s
     ntcEntries.push_back(E::Sampler(6, repeatSampler));
 
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        device.UpdateBindGroup(mGroups[f], entries);
-        device.UpdateBindGroup(mNtcInlineSet0Groups[f], ntcEntries);
+        for (uint32_t v = 0; v < kViewSlots; ++v) {
+            device.UpdateBindGroup(mGroups[f][v], entries);
+            device.UpdateBindGroup(mNtcInlineSet0Groups[f][v], ntcEntries);
+        }
     }
 
     // Bind Zero-Cache NTC-Inline Set 1 buffers whenever NtcDecoder is initialized
@@ -193,10 +200,8 @@ void GBufferPbrPass::OnResize(rhi::IRhiDevice& device, const RenderTargets& targ
 }
 
 void GBufferPbrPass::Execute(FrameContext& fc) {
-    ExecuteWithMode(fc, false);
-}
-
-void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
+    const bool forceReference = (fc.viewRole == RenderViewRole::TexCompareRef);
+    const uint32_t vi = forceReference ? 1u : 0u;
     auto& targets = *fc.targets;
     const uint32_t fi = fc.frameIndex % kMaxFramesInFlight;
 
@@ -248,14 +253,14 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
     const bool refPbrReady = inTexLab && fc.scene->IsReferencePbrResident();
     const bool texSplitActive = refPbrReady && fc.settings && fc.settings->texSplitCompare &&
                                 (fc.settings->debugView == DebugViewMode::SplitCompare);
-    const bool texErrActive = refPbrReady && fc.settings &&
+    const bool texErrActive = !forceReference && refPbrReady && fc.settings &&
                               (fc.settings->debugView == DebugViewMode::CompressionError);
     ubo.texCompareParams = glm::vec4(
         texSplitActive ? 1.0f : 0.0f,
         fc.settings ? fc.settings->splitPosition : 0.5f,
         texErrActive ? 1.0f : 0.0f,
         fc.settings ? fc.settings->normalMapStrength : 1.0f);
-    fc.device->UpdateBuffer(mFrameUbos[fi], &ubo, sizeof(ubo));
+    fc.device->UpdateBuffer(mFrameUbos[fi][vi], &ubo, sizeof(ubo));
 
     // Upload per-object transform & material SSBO
     const auto& objs = fc.scene->GetObjects();
@@ -324,7 +329,7 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
     }
 
     fc.cmd->BindGraphicsPipeline(activePipe);
-    fc.cmd->BindGroup(0, inlineGroup.IsValid() ? mNtcInlineSet0Groups[fi] : mGroups[fi]);
+    fc.cmd->BindGroup(0, inlineGroup.IsValid() ? mNtcInlineSet0Groups[fi][vi] : mGroups[fi][vi]);
     if (inlineGroup.IsValid()) {
         fc.cmd->BindGroup(1, inlineGroup);
     }
@@ -352,8 +357,14 @@ void GBufferPbrPass::Destroy(rhi::IRhiDevice& device) {
     device.DestroyPipeline(mNtcInlineFp32Pipeline);
     device.DestroyPipeline(mNtcInlineFp16Pipeline);
     device.DestroyPipeline(mNtcInlineFast32Fp16Pipeline);
-    for (auto& g : mGroups) device.DestroyBindGroup(g);
-    for (auto& g : mNtcInlineSet0Groups) device.DestroyBindGroup(g);
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        for (uint32_t v = 0; v < kViewSlots; ++v) {
+            device.DestroyBindGroup(mGroups[f][v]);
+            device.DestroyBindGroup(mNtcInlineSet0Groups[f][v]);
+            device.DestroyBuffer(mFrameUbos[f][v]);
+        }
+        device.DestroyBuffer(mObjectSsbos[f]);
+    }
     device.DestroyBindGroup(mNtcInlineGroupQuality);
     device.DestroyBindGroup(mNtcInlineGroupFast32);
     device.DestroyBindGroupLayout(mLayout);
@@ -361,8 +372,6 @@ void GBufferPbrPass::Destroy(rhi::IRhiDevice& device) {
     device.DestroyBindGroupLayout(mNtcInlineLayout);
     mNtcInlineQualityBound = false;
     mNtcInlineFast32Bound = false;
-    for (auto& u : mFrameUbos) device.DestroyBuffer(u);
-    for (auto& s : mObjectSsbos) device.DestroyBuffer(s);
 }
 
 } // namespace mnr

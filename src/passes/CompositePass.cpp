@@ -28,8 +28,9 @@ bool CompositePass::Initialize(rhi::IRhiDevice& device, const RenderTargets& tar
     for (uint32_t i = 0; i < 9; ++i) {
         bgl.entries.push_back({i, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Fragment});
     }
-    bgl.entries.push_back({9,  rhi::BindingType::Sampler, 1, rhi::ShaderStage::Fragment});
-    bgl.entries.push_back({10, rhi::BindingType::Sampler, 1, rhi::ShaderStage::Fragment});
+    bgl.entries.push_back({9,  rhi::BindingType::Sampler,        1, rhi::ShaderStage::Fragment});
+    bgl.entries.push_back({10, rhi::BindingType::Sampler,        1, rhi::ShaderStage::Fragment});
+    bgl.entries.push_back({11, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Fragment});
     mBindLayout = device.CreateBindGroupLayout(bgl);
 
     for (int s = 0; s < 3; ++s) {
@@ -63,6 +64,7 @@ void CompositePass::UpdateDescriptors(rhi::IRhiDevice& device, const RenderTarge
             E::Texture(8, targets.aoBuffer),
             E::Sampler(9, targets.linearSampler),
             E::Sampler(10, targets.nearestSampler),
+            E::Texture(11, targets.referenceColor.IsValid() ? targets.referenceColor : targets.indirectGi),
         });
     }
 }
@@ -96,6 +98,9 @@ void CompositePass::Execute(FrameContext& fc) {
     if (targets.indirectGi.IsValid()) {
         fc.cmd->TransitionTexture(targets.indirectGi, rhi::ResourceState::ShaderRead);
     }
+    if (targets.referenceColor.IsValid()) {
+        fc.cmd->TransitionTexture(targets.referenceColor, rhi::ResourceState::ShaderRead);
+    }
 
     rhi::RenderPassBeginDesc rp{};
     rp.extent = targets.displayExtent;
@@ -125,9 +130,11 @@ void CompositePass::Execute(FrameContext& fc) {
         static_cast<float>(targets.displayExtent.height)
     };
     const bool texCompareActive =
+        targets.referenceColor.IsValid() &&
         fc.scene && fc.scene->HasPbrLabMaterials() &&
         fc.scene->IsReferencePbrResident() &&
         fc.scene->GetActiveTexCompressionMode() != TextureCompressionMode::Uncompressed &&
+        (fc.settings->debugView != DebugViewMode::CompressionError) &&
         ((fc.settings->debugView == DebugViewMode::SplitCompare) ||
          (fc.settings->debugView == DebugViewMode::ErrorHeatmap) ||
          fc.settings->enableLoupe);

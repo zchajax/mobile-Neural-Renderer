@@ -167,10 +167,10 @@ void NeuralGiPass::RecreateLightmapPlanes(rhi::IRhiDevice& device, uint32_t res,
         if (clearToZero) {
             if (useInt8) {
                 std::vector<uint8_t> zeros(static_cast<size_t>(res) * res * 4, 0u);
-                device.UploadTexture2DRGBA8(mLightmapPlanes[p], zeros.data());
+                device.GetUploadUtils().UploadTexture2DRGBA8(mLightmapPlanes[p], zeros.data());
             } else {
                 std::vector<float> zeros(static_cast<size_t>(res) * res * 4, 0.0f);
-                device.UploadTexture2DRGBA16F(mLightmapPlanes[p], zeros.data());
+                device.GetUploadUtils().UploadTexture2DRGBA16F(mLightmapPlanes[p], zeros.data());
             }
         }
     }
@@ -212,13 +212,13 @@ void NeuralGiPass::UploadCachedLightmapPlanes(rhi::IRhiDevice& device, uint32_t 
                     qBytes[i * 4 + c] = static_cast<uint8_t>(std::clamp(q, 0.0f, 255.0f));
                 }
             }
-            device.UploadTexture2DRGBA8(mLightmapPlanes[p], qBytes.data());
+            device.GetUploadUtils().UploadTexture2DRGBA8(mLightmapPlanes[p], qBytes.data());
         }
     } else {
         for (int p = 0; p < 3; ++p) {
             mLmScale[p] = glm::vec4(1.0f);
             mLmBias[p] = glm::vec4(0.0f);
-            device.UploadTexture2DRGBA16F(mLightmapPlanes[p], mCachedLmFloats[p].data());
+            device.GetUploadUtils().UploadTexture2DRGBA16F(mLightmapPlanes[p], mCachedLmFloats[p].data());
         }
     }
     UpdateLightmapDescriptors(device);
@@ -409,7 +409,7 @@ bool NeuralGiPass::OnFeatureInitialize(rhi::IRhiDevice& device, const RenderTarg
             kTriPlaneRes, kTriPlaneRes, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float,
             rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst, planeNames[p]
         });
-        device.UploadTexture2DRGBA16F(mTriPlanes[p], zeroPlane.data());
+        device.GetUploadUtils().UploadTexture2DRGBA16F(mTriPlanes[p], zeroPlane.data());
     }
     RecreateLightmapPlanes(device, 4, mUseInt8Lightmap);
     UploadFallbackBootstrapWeights(device, ScenePreset::CornellBox_GI);
@@ -612,9 +612,9 @@ void NeuralGiPass::OnFeatureModelReloaded(rhi::IRhiDevice& device, const NeuralM
         for (int p = 0; p < 3; ++p) {
             auto it = tensors.find(triNames[p]);
             if (it != tensors.end() && it->second.size() == kSinglePlaneFloats) {
-                device.UploadTexture2DRGBA16F(mTriPlanes[p], it->second.data());
+                device.GetUploadUtils().UploadTexture2DRGBA16F(mTriPlanes[p], it->second.data());
             } else {
-                device.UploadTexture2DRGBA16F(mTriPlanes[p], zeroPlane.data());
+                device.GetUploadUtils().UploadTexture2DRGBA16F(mTriPlanes[p], zeroPlane.data());
             }
         }
 
@@ -653,7 +653,7 @@ void NeuralGiPass::OnFeatureModelReloaded(rhi::IRhiDevice& device, const NeuralM
         MNR_LOG_WARN("Trained GI .mnrw not found at %s -> using analytic bootstrap GI weights", pkg.mnrwPath.c_str());
         std::vector<float> zeroPlane(kSinglePlaneFloats, 0.0f);
         for (int p = 0; p < 3; ++p) {
-            device.UploadTexture2DRGBA16F(mTriPlanes[p], zeroPlane.data());
+            device.GetUploadUtils().UploadTexture2DRGBA16F(mTriPlanes[p], zeroPlane.data());
         }
         UploadFallbackBootstrapWeights(device, mActiveScenePreset);
     }

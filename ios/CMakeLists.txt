@@ -39,6 +39,8 @@ target_link_libraries(MobileNeuralRendererIOS PRIVATE
     "-framework CoreVideo"
 )
 
+option(MNR_PRECOMPILE_METALLIB "Precompile .metal shaders to binary .metallib in non-Debug iOS builds" ON)
+
 add_custom_command(TARGET MobileNeuralRendererIOS POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/shaders_msl"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -50,3 +52,18 @@ add_custom_command(TARGET MobileNeuralRendererIOS POST_BUILD
         "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/assets"
     COMMENT "Bundling native MSL 2.4 shaders and neural assets into iOS app bundle"
 )
+
+if(MNR_PRECOMPILE_METALLIB AND APPLE)
+    set(_mnr_ios_min "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    if(NOT _mnr_ios_min)
+        set(_mnr_ios_min "15.0")
+    endif()
+    add_custom_command(TARGET MobileNeuralRendererIOS POST_BUILD
+        COMMAND /bin/sh "${CMAKE_CURRENT_LIST_DIR}/compile_metallib.sh"
+            "$<CONFIG>"
+            "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/shaders_msl"
+            "${_mnr_ios_min}"
+        COMMENT "Precompiling .metal shaders into binary .metallib (non-Debug; Debug keeps runtime .metal)"
+        VERBATIM
+    )
+endif()

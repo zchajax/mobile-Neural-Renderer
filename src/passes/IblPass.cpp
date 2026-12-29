@@ -106,17 +106,19 @@ bool IblPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, 
         mGenUbos[f] = device.CreateBuffer({
             sizeof(IblGenUboGpu), rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true, "IblGenUBO"
         });
-        mApplyUbos[f] = device.CreateBuffer({
-            sizeof(IblApplyUboGpu), rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true, "IblApplyUBO"
-        });
-
         using E = rhi::BindGroupEntry;
         mGenGroups[f] = device.CreateBindGroup({
             mGenLayout,
             {E::Uniform(0, mGenUbos[f], sizeof(IblGenUboGpu)), E::StorageTexView(1, mEnvArrayView)},
             "IblGenGroup"
         });
-        mApplyGroups[f] = device.CreateBindGroup({mApplyLayout, {}, "IblApplyGroup"});
+        for (uint32_t v = 0; v < kViewSlots; ++v) {
+            mApplyUbos[f][v] = device.CreateBuffer({
+                sizeof(IblApplyUboGpu), rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true,
+                v == 0 ? "IblApplyUBO_Main" : "IblApplyUBO_Ref"
+            });
+            mApplyGroups[f][v] = device.CreateBindGroup({mApplyLayout, {}, "IblApplyGroup"});
+        }
     }
 
     for (uint32_t m = 0; m < kPrefilterMips; ++m) {
@@ -146,18 +148,20 @@ bool IblPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, 
 void IblPass::UpdateApplyDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets) {
     using E = rhi::BindGroupEntry;
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        device.UpdateBindGroup(mApplyGroups[f], {
-            E::Uniform(0, mApplyUbos[f], sizeof(IblApplyUboGpu)),
-            E::Texture(1, targets.depth),
-            E::Texture(2, targets.normalRoughness),
-            E::Texture(3, targets.albedo),
-            E::Texture(4, targets.aoBuffer),
-            E::Texture(5, targets.indirectGi),
-            E::Texture(6, mPrefilteredCube),
-            E::Texture(7, mBrdfLut),
-            E::StorageTex(8, targets.sceneColor),
-            E::Sampler(9, targets.linearSampler),
-        });
+        for (uint32_t v = 0; v < kViewSlots; ++v) {
+            device.UpdateBindGroup(mApplyGroups[f][v], {
+                E::Uniform(0, mApplyUbos[f][v], sizeof(IblApplyUboGpu)),
+                E::Texture(1, targets.depth),
+                E::Texture(2, targets.normalRoughness),
+                E::Texture(3, targets.albedo),
+                E::Texture(4, targets.aoBuffer),
+                E::Texture(5, targets.indirectGi),
+                E::Texture(6, mPrefilteredCube),
+                E::Texture(7, mBrdfLut),
+                E::StorageTex(8, targets.sceneColor),
+                E::Sampler(9, targets.linearSampler),
+            });
+        }
     }
 }
 
@@ -246,6 +250,7 @@ void IblPass::Execute(FrameContext& fc) {
     RebuildProbeIfDirty(fc, lightingProfile, probeCenter);
 
     const uint32_t fi = fc.frameIndex % kMaxFramesInFlight;
+    const uint32_t vi = (fc.viewRole == RenderViewRole::TexCompareRef) ? 1u : 0u;
     const uint32_t rw = targets.renderExtent.width;
     const uint32_t rh = targets.renderExtent.height;
     const glm::mat4 vp = fc.camera ? fc.camera->GetViewProjJittered() : glm::mat4(1.0f);
@@ -271,11 +276,11 @@ void IblPass::Execute(FrameContext& fc) {
         debugIsolate ? 1.0f : 0.0f,
         0.0f
     };
-    fc.device->UpdateBuffer(mApplyUbos[fi], &ubo, sizeof(ubo));
+    fc.device->UpdateBuffer(mApplyUbos[fi][vi], &ubo, sizeof(ubo));
 
     fc.cmd->TransitionTexture(targets.sceneColor, rhi::ResourceState::StorageReadWrite);
     fc.cmd->BindComputePipeline(mApplyPipeline);
-    fc.cmd->BindGroup(0, mApplyGroups[fi]);
+    fc.cmd->BindGroup(0, mApplyGroups[fi][vi]);
     fc.cmd->Dispatch((rw + 7) / 8, (rh + 7) / 8, 1);
     fc.cmd->TransitionTexture(targets.sceneColor, rhi::ResourceState::ShaderRead);
 }
@@ -286,14 +291,18 @@ void IblPass::Destroy(rhi::IRhiDevice& device) {
     device.DestroyPipeline(mApplyPipeline);
     for (auto& g : mGenGroups) device.DestroyBindGroup(g);
     for (auto& g : mPrefilterGroups) device.DestroyBindGroup(g);
-    for (auto& g : mApplyGroups) device.DestroyBindGroup(g);
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        for (uint32_t v = 0; v < kViewSlots; ++v) {
+            device.DestroyBindGroup(mApplyGroups[f][v]);
+            device.DestroyBuffer(mApplyUbos[f][v]);
+        }
+    }
     device.DestroyBindGroupLayout(mGenLayout);
     device.DestroyBindGroupLayout(mPrefilterLayout);
     device.DestroyBindGroupLayout(mApplyLayout);
     device.DestroyTextureView(mEnvArrayView);
     for (auto& v : mPrefilterMipViews) device.DestroyTextureView(v);
     for (auto& u : mGenUbos) device.DestroyBuffer(u);
-    for (auto& u : mApplyUbos) device.DestroyBuffer(u);
     device.DestroyTexture(mBrdfLut);
     device.DestroyTexture(mEnvCube);
     device.DestroyTexture(mPrefilteredCube);

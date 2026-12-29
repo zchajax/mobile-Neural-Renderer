@@ -28,13 +28,15 @@ private:
 
     void UpdateDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets);
 
+    static constexpr uint32_t kViewSlots = 2; // 0 = Main view, 1 = TexCompareRef view
+
     rhi::BindGroupLayoutHandle mGtaoBindLayout;
     rhi::BindGroupLayoutHandle mDenoiseBindLayout;
-    rhi::BindGroupHandle mGtaoGroups[kMaxFramesInFlight]{};
-    rhi::BindGroupHandle mDenoiseGroups[kMaxFramesInFlight]{};
+    rhi::BindGroupHandle mGtaoGroups[kMaxFramesInFlight][kViewSlots]{};
+    rhi::BindGroupHandle mDenoiseGroups[kMaxFramesInFlight][kViewSlots]{};
     rhi::PipelineHandle mGtaoPipeline;
     rhi::PipelineHandle mDenoisePipeline;
-    rhi::BufferHandle mUbos[kMaxFramesInFlight]{};
+    rhi::BufferHandle mUbos[kMaxFramesInFlight][kViewSlots]{};
     glm::vec2 mPrevJitterUv{0.0f};
 };
 

@@ -64,16 +64,18 @@ private:
     rhi::BindGroupLayoutHandle mPrefilterLayout;
     rhi::BindGroupLayoutHandle mApplyLayout;
 
+    static constexpr uint32_t kViewSlots = 2; // 0 = Main view, 1 = TexCompareRef view
+
     rhi::BindGroupHandle mGenGroups[kMaxFramesInFlight]{};
     std::array<rhi::BindGroupHandle, kPrefilterMips> mPrefilterGroups{};
-    rhi::BindGroupHandle mApplyGroups[kMaxFramesInFlight]{};
+    rhi::BindGroupHandle mApplyGroups[kMaxFramesInFlight][kViewSlots]{};
 
     rhi::PipelineHandle mGenPipeline;
     rhi::PipelineHandle mPrefilterPipeline;
     rhi::PipelineHandle mApplyPipeline;
 
     rhi::BufferHandle mGenUbos[kMaxFramesInFlight]{};
-    rhi::BufferHandle mApplyUbos[kMaxFramesInFlight]{};
+    rhi::BufferHandle mApplyUbos[kMaxFramesInFlight][kViewSlots]{};
 
     // Dirty-tracking state so env cubemap & GGX mips only rebuild when lighting/scene actually changes
     bool mProbeInitialized = false;

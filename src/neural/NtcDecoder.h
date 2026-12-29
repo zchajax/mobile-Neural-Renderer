@@ -177,8 +177,6 @@ private:
         NeuralTensorDesc inDesc;
         NeuralTensorDesc outDesc;
         bool isZeroCopy = false;
-        bool inReleasedToForeign = false;
-        bool outReleasedToForeign = false;
     };
 
     struct ScratchMaterialTarget {

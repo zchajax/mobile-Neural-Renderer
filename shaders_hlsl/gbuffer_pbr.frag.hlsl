@@ -92,7 +92,7 @@ PsOut main(PsIn i) {
     float emissive = obj.pbrParams.z;
     float matAo = 1.0;
 
-    bool texErrorView = uFrame.texCompareParams.z > 0.5;
+    bool texErrorView = (uDraw.forceRef == 0u) && (uFrame.texCompareParams.z > 0.5);
     float3 compressionErrHeat = float3(0.0, 0.0, 0.0);
 
     if (pbrArrayIdx >= 0) {

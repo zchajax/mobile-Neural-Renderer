@@ -20,6 +20,7 @@
 namespace mnr {
 
 class ShadowMapPass;
+class TexCompareRefPass;
 class GBufferPbrPass;
 class GtaoPass;
 class NeuralGiPass;
@@ -84,6 +85,7 @@ public:
 
 private:
     void CreateRenderTargets(rhi::Extent2D displayExtent, float renderScale);
+    bool EnsureReferenceColorTarget();
     void DestroyRenderTargets();
     bool HandlePendingResizeOrScaleChange();
 
@@ -101,6 +103,7 @@ private:
 
     // Direct pointers to default passes (owned by mGraph)
     ShadowMapPass* mShadowPass = nullptr;
+    TexCompareRefPass* mTexCompareRefPass = nullptr;
     GBufferPbrPass* mGBufferPass = nullptr;
     GtaoPass* mGtaoPass = nullptr;
     NeuralGiPass* mGiPass = nullptr;
@@ -130,6 +133,7 @@ private:
     bool mLastTaaEnabled = false;
     bool mLastViewUsedJitter = false;
     bool mIndirectGiHasData = false;
+    bool mReferenceColorFullRes = false;
     rhi::Extent2D mPendingExtent{1280, 720};
     bool mPendingResize = false;
     bool mVsync = true;

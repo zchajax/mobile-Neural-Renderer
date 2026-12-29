@@ -183,14 +183,14 @@ bool NeuralFeaturePass::AllocateTensorSlots(rhi::IRhiDevice& device, rhi::Extent
 
             rhi::ExternalSharedBufferInfo inExt{};
             rhi::ExternalSharedBufferInfo outExt{};
-            bool okIn = device.CreateExternalSharedBuffer(
+            bool okIn = device.GetInterop().CreateExternalSharedBuffer(
                 inBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst,
                 inExt, "NeuralTensorInShared");
-            bool okOut = okIn && device.CreateExternalSharedBuffer(
+            bool okOut = okIn && device.GetInterop().CreateExternalSharedBuffer(
                 outBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferSrc | rhi::BufferUsage::TransferDst,
                 outExt, "NeuralTensorOutShared");
             if (!okIn || !okOut) {
-                if (okIn) device.DestroyExternalSharedBuffer(inExt);
+                if (okIn) device.GetInterop().DestroyExternalSharedBuffer(inExt);
                 allOk = false;
                 break;
             }
@@ -291,8 +291,6 @@ bool NeuralFeaturePass::AllocateTensorSlots(rhi::IRhiDevice& device, rhi::Extent
         mSlotJobTokens[i] = 0;
         mSlotHasOutput[i].store(false, std::memory_order_release);
         mSlotLightingVersion[i] = 0;
-        mInReleasedToForeign[i] = false;
-        mOutReleasedToForeign[i] = false;
     }
 
     mAllocatedInSpec = {inDesc.dtype, inDesc.layout, allocatedZeroCopy};
@@ -314,7 +312,7 @@ void NeuralFeaturePass::DestroyTensorSlots(rhi::IRhiDevice& device) {
             info.mappedPtr = slot.mappedPtr;
             info.size = slot.byteSize;
             info.usesForeignQueue = slot.usesForeignQueue;
-            device.DestroyExternalSharedBuffer(info);
+            device.GetInterop().DestroyExternalSharedBuffer(info);
         } else if (slot.gpuBuffer.IsValid()) {
             device.DestroyBuffer(slot.gpuBuffer);
         }
@@ -330,8 +328,6 @@ void NeuralFeaturePass::DestroyTensorSlots(rhi::IRhiDevice& device) {
         releaseSlot(mOutputSlots[i]);
         mSlotJobTokens[i] = 0;
         mSlotHasOutput[i].store(false, std::memory_order_release);
-        mInReleasedToForeign[i] = false;
-        mOutReleasedToForeign[i] = false;
     }
 }
 
@@ -350,13 +346,12 @@ void NeuralFeaturePass::TryBindZeroCopySlots(rhi::IRhiDevice& device) {
         outViews[i] = MakeBufferView(mOutputSlots[i], i);
     }
 
-    // Release slot 0 to FOREIGN_EXT before BindZeroCopySlots runs its bind-time NPU smoke probe
+    // Release slot 0 to external runtime before BindZeroCopySlots runs its bind-time NPU smoke probe
     bool foreignReleaseOk = true;
-    if (mSupportsForeignQueue && mInputSlots[0].usesForeignQueue &&
-        (!mInReleasedToForeign[0] || !mOutReleasedToForeign[0])) {
+    if (mSupportsForeignQueue && mInputSlots[0].usesForeignQueue) {
         foreignReleaseOk = device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
-            cmd.ReleaseBufferToForeignQueue(mInputSlots[0].gpuBuffer, mInReleasedToForeign[0], true);
-            cmd.ReleaseBufferToForeignQueue(mOutputSlots[0].gpuBuffer, mOutReleasedToForeign[0], true);
+            cmd.TransitionBufferForExternalRuntime(mInputSlots[0].gpuBuffer, true);
+            cmd.TransitionBufferForExternalRuntime(mOutputSlots[0].gpuBuffer, true);
         });
     }
 
@@ -699,10 +694,17 @@ bool NeuralFeaturePass::NeedsHostSync(const FrameContext& fc) const {
 
 void NeuralFeaturePass::RecordPreHostSync(FrameContext& fc) {
     const uint32_t s = mCurrentGpuSlot;
-    fc.cmd->AcquireBufferFromForeignQueue(mInputSlots[s].gpuBuffer, mInReleasedToForeign[s]);
+    if (fc.device) {
+        mPreHostSyncInOwned = fc.device->GetInterop().IsBufferOwnedByExternalRuntime(mInputSlots[s].gpuBuffer);
+        mPreHostSyncOutOwned = fc.device->GetInterop().IsBufferOwnedByExternalRuntime(mOutputSlots[s].gpuBuffer);
+    } else {
+        mPreHostSyncInOwned = false;
+        mPreHostSyncOutOwned = false;
+    }
+    fc.cmd->TransitionBufferForGpu(mInputSlots[s].gpuBuffer, false);
     RecordGpuPack(fc, s, mInputSlots[s], mGridExtent);
-    fc.cmd->ReleaseBufferToForeignQueue(mInputSlots[s].gpuBuffer, mInReleasedToForeign[s], true);
-    fc.cmd->ReleaseBufferToForeignQueue(mOutputSlots[s].gpuBuffer, mOutReleasedToForeign[s], false);
+    fc.cmd->TransitionBufferForExternalRuntime(mInputSlots[s].gpuBuffer, true);
+    fc.cmd->TransitionBufferForExternalRuntime(mOutputSlots[s].gpuBuffer, false);
     mSlotViewProj[s] = fc.camera ? fc.camera->GetViewProjJittered() : glm::mat4(1.0f);
     mSlotLightingVersion[s] = mCurrentLightingVersion;
 }
@@ -747,24 +749,30 @@ void NeuralFeaturePass::ExecuteHostSync(FrameContext& fc) {
     }
 }
 
-void NeuralFeaturePass::OnHostSyncFlushFailed(FrameContext& /*fc*/) {
-    MNR_LOG_ERROR("NeuralFeaturePass(%s): pre-host-sync GPU flush failed -> skipping host inference on stale tensor data", GetName());
+void NeuralFeaturePass::OnHostSyncFlushFailed(FrameContext& fc, bool preBatchGpuCompleted) {
+    MNR_LOG_ERROR("NeuralFeaturePass(%s): pre-host-sync GPU flush failed (preBatchCompleted=%d) -> skipping host inference",
+                  GetName(), preBatchGpuCompleted ? 1 : 0);
     mUseGpuFallbackThisFrame = true;
     mSlotHasOutput[mCurrentGpuSlot].store(false, std::memory_order_release);
-    mInReleasedToForeign[mCurrentGpuSlot] = false;
-    mOutReleasedToForeign[mCurrentGpuSlot] = false;
+    // Only roll back external-runtime ownership if the GPU never completed the recorded release barriers.
+    // If the pre-sync GPU batch already completed (e.g. command buffer restart failed afterward), the recorded
+    // TransitionBufferForExternalRuntime barriers DID execute on GPU and the current ownership state is accurate.
+    if (!preBatchGpuCompleted && fc.device) {
+        fc.device->GetInterop().SetBufferExternalOwnership(mInputSlots[mCurrentGpuSlot].gpuBuffer, mPreHostSyncInOwned);
+        fc.device->GetInterop().SetBufferExternalOwnership(mOutputSlots[mCurrentGpuSlot].gpuBuffer, mPreHostSyncOutOwned);
+    }
 }
 
 void NeuralFeaturePass::RecordPostHostSync(FrameContext& fc) {
     const uint32_t s = mCurrentGpuSlot;
     if (mUseGpuFallbackThisFrame) {
-        fc.cmd->AcquireBufferFromForeignQueue(mInputSlots[s].gpuBuffer, mInReleasedToForeign[s]);
-        fc.cmd->AcquireBufferFromForeignQueue(mOutputSlots[s].gpuBuffer, mOutReleasedToForeign[s]);
+        fc.cmd->TransitionBufferForGpu(mInputSlots[s].gpuBuffer, false);
+        fc.cmd->TransitionBufferForGpu(mOutputSlots[s].gpuBuffer, false);
         RecordGpuFallbackInfer(fc, s, mInputSlots[s], mOutputSlots[s], mGridExtent);
         fc.cmd->BufferBarrier(mOutputSlots[s].gpuBuffer, rhi::BufferBarrierKind::ComputeWriteToComputeRead);
     } else {
-        fc.cmd->AcquireBufferFromForeignQueue(mInputSlots[s].gpuBuffer, mInReleasedToForeign[s]);
-        fc.cmd->AcquireBufferFromForeignQueue(mOutputSlots[s].gpuBuffer, mOutReleasedToForeign[s]);
+        fc.cmd->TransitionBufferForGpu(mInputSlots[s].gpuBuffer, false);
+        fc.cmd->TransitionBufferForGpu(mOutputSlots[s].gpuBuffer, true);
     }
     RecordGpuApply(fc, s, mOutputSlots[s], mGridExtent, mSlotViewProj[s]);
     ++mPassFrameCounter;
@@ -783,8 +791,8 @@ void NeuralFeaturePass::Execute(FrameContext& fc) {
     }
 
     if (mUseGpuFallbackThisFrame || !slotReady || !versionFresh) {
-        fc.cmd->AcquireBufferFromForeignQueue(mInputSlots[s].gpuBuffer, mInReleasedToForeign[s]);
-        fc.cmd->AcquireBufferFromForeignQueue(mOutputSlots[s].gpuBuffer, mOutReleasedToForeign[s]);
+        fc.cmd->TransitionBufferForGpu(mInputSlots[s].gpuBuffer, false);
+        fc.cmd->TransitionBufferForGpu(mOutputSlots[s].gpuBuffer, false);
 
         RecordGpuPack(fc, s, mInputSlots[s], mGridExtent);
         fc.cmd->BufferBarrier(mInputSlots[s].gpuBuffer, rhi::BufferBarrierKind::ComputeWriteToComputeRead);
@@ -798,20 +806,20 @@ void NeuralFeaturePass::Execute(FrameContext& fc) {
         RecordGpuApply(fc, s, mOutputSlots[s], mGridExtent, currVp);
 
         if (!mUseGpuFallbackThisFrame) {
-            fc.cmd->ReleaseBufferToForeignQueue(mInputSlots[s].gpuBuffer, mInReleasedToForeign[s], true);
-            fc.cmd->ReleaseBufferToForeignQueue(mOutputSlots[s].gpuBuffer, mOutReleasedToForeign[s], true);
+            fc.cmd->TransitionBufferForExternalRuntime(mInputSlots[s].gpuBuffer, true);
+            fc.cmd->TransitionBufferForExternalRuntime(mOutputSlots[s].gpuBuffer, true);
         }
     } else {
         const glm::mat4 tensorVp = mSlotViewProj[s];
-        fc.cmd->AcquireBufferFromForeignQueue(mInputSlots[s].gpuBuffer, mInReleasedToForeign[s]);
-        fc.cmd->AcquireBufferFromForeignQueue(mOutputSlots[s].gpuBuffer, mOutReleasedToForeign[s]);
+        fc.cmd->TransitionBufferForGpu(mInputSlots[s].gpuBuffer, false);
+        fc.cmd->TransitionBufferForGpu(mOutputSlots[s].gpuBuffer, true);
         RecordGpuApply(fc, s, mOutputSlots[s], mGridExtent, tensorVp);
 
         fc.cmd->BufferBarrier(mInputSlots[s].gpuBuffer, rhi::BufferBarrierKind::ComputeWriteToComputeRead);
         RecordGpuPack(fc, s, mInputSlots[s], mGridExtent);
 
-        fc.cmd->ReleaseBufferToForeignQueue(mInputSlots[s].gpuBuffer, mInReleasedToForeign[s], true);
-        fc.cmd->ReleaseBufferToForeignQueue(mOutputSlots[s].gpuBuffer, mOutReleasedToForeign[s], false);
+        fc.cmd->TransitionBufferForExternalRuntime(mInputSlots[s].gpuBuffer, true);
+        fc.cmd->TransitionBufferForExternalRuntime(mOutputSlots[s].gpuBuffer, false);
         mSlotViewProj[s] = currVp;
         mSlotLightingVersion[s] = mCurrentLightingVersion;
     }

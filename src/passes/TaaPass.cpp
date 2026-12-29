@@ -82,7 +82,9 @@ void TaaPass::Execute(FrameContext& fc) {
     fc.cmd->Dispatch((targets.displayExtent.width + 7) / 8, (targets.displayExtent.height + 7) / 8, 1);
 
     fc.cmd->TransitionTexture(writeTex, rhi::ResourceState::ShaderRead);
-    targets.historyValid = true;
+    if (fc.allowHistoryWrite) {
+        targets.historyValid = true;
+    }
 }
 
 void TaaPass::Destroy(rhi::IRhiDevice& device) {

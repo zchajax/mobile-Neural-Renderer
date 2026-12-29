@@ -25,7 +25,6 @@ struct GpuImage {
     uint32_t mipLevels = 1;
     uint32_t arrayLayers = 1;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     bool IsValid() const { return handle != VK_NULL_HANDLE; }
 };
@@ -59,26 +58,14 @@ GpuImage CreateTexture2DArrayFromRGBA8(VulkanContext& ctx, const std::vector<con
                                        uint32_t width, uint32_t height, bool srgb = true,
                                        const char* debugName = nullptr);
 
-// Upload interleaved float32 RGBA data (size = width * height * 4) as compact FP16 (RGBA16F) into an existing 2D image
-void UploadImage2DRGBA16F(VulkanContext& ctx, GpuImage& dst, const float* rgbaFloats);
-
-// Upload interleaved uint8 RGBA data (size = width * height * 4) into an existing RGBA8_UNORM 2D image
-void UploadImage2DRGBA8(VulkanContext& ctx, GpuImage& dst, const uint8_t* rgbaBytes);
-
 void DestroyImage(VulkanContext& ctx, GpuImage& img);
 
-void TransitionImage(VkCommandBuffer cmd, GpuImage& img, VkImageLayout newLayout,
-                     VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                     VkAccessFlags dstAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-
+// Low-level barrier for newly created images prior to RHI TextureSlot registration
 void TransitionRawImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
                         VkImageLayout oldLayout, VkImageLayout newLayout,
                         VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
                         VkPipelineStageFlags dstStage, VkAccessFlags dstAccess,
                         uint32_t mipLevels = 1, uint32_t arrayLayers = 1);
-
-// GPU -> CPU readback helpers for DatasetDumper and headless screenshots
-bool ReadbackImageRaw(VulkanContext& ctx, GpuImage& img, uint32_t bytesPerPixel, std::vector<uint8_t>& outBytes);
 
 } // namespace rhi
 } // namespace mnr

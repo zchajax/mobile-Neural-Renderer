@@ -11,6 +11,7 @@
 #include "passes/NeuralUpscalePass.h"
 #include "passes/ShadowMapPass.h"
 #include "passes/TaaPass.h"
+#include "passes/TexCompareRefPass.h"
 #include "passes/TranslucentPass.h"
 #include "research/DatasetDumper.h"
 
@@ -22,7 +23,7 @@ namespace mnr {
 
 namespace {
 
-std::vector<PassTiming> ToPassTimings(const std::vector<rhi::IRhiDevice::ScopeTiming>& src) {
+std::vector<PassTiming> ToPassTimings(const std::vector<rhi::ScopeTiming>& src) {
     std::vector<PassTiming> out;
     out.reserve(src.size());
     for (const auto& s : src) {
@@ -149,6 +150,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
         mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
         mLastTexCompressionMode = mSettings.texCompressionMode;
     }
+    EnsureReferenceColorTarget();
 
     ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
 
@@ -165,12 +167,14 @@ bool RendererApp::Initialize(const AppConfig& config) {
     }
 
     mShadowPass = mGraph.AddPass<ShadowMapPass>();
+    mTexCompareRefPass = mGraph.AddPass<TexCompareRefPass>();
     mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
     mGtaoPass = mGraph.AddPass<GtaoPass>();
     mGiPass = mGraph.AddPass<NeuralGiPass>();
     mGiPass->SetGridScaleMode(mAppliedGiGridScaleMode);
     mGiPass->SetUseInt8Lightmap(*mDevice, mAppliedGiInt8Lightmap);
     mIblPass = mGraph.AddPass<IblPass>();
+    mTexCompareRefPass->SetSubPasses(mGBufferPass, mGtaoPass, mIblPass);
     mTranslucentPass = mGraph.AddPass<TranslucentPass>();
     mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
     mMlpPass = mGraph.AddPass<NeuralMaterialMlpPass>();
@@ -277,12 +281,46 @@ void RendererApp::CreateRenderTargets(rhi::Extent2D displayExtent, float renderS
     mTargets.historyValid = false;
     mTargets.aoHistoryValid = false;
     mIndirectGiHasData = false;
+    EnsureReferenceColorTarget();
+}
+
+bool RendererApp::EnsureReferenceColorTarget() {
+    if (!mDevice) return false;
+    const bool wantFullRes = mScene.HasPbrLabMaterials();
+    const uint32_t wantW = wantFullRes ? std::max(1u, mTargets.renderExtent.width) : 4u;
+    const uint32_t wantH = wantFullRes ? std::max(1u, mTargets.renderExtent.height) : 4u;
+
+    if (mTargets.referenceColor.IsValid()) {
+        const auto td = mDevice->GetTextureDesc(mTargets.referenceColor);
+        if (td.width == wantW && td.height == wantH && mReferenceColorFullRes == wantFullRes) {
+            return false;
+        }
+        mDevice->DestroyTexture(mTargets.referenceColor);
+    }
+
+    const rhi::TextureUsage refUsage = rhi::TextureUsage::Sampled |
+                                       rhi::TextureUsage::TransferSrc |
+                                       rhi::TextureUsage::TransferDst;
+    mTargets.referenceColor = mDevice->CreateTexture({
+        wantW, wantH, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float,
+        refUsage, wantFullRes ? "RT_TexCompareReference" : "RT_TexCompareReferenceDummy"
+    });
+    mReferenceColorFullRes = wantFullRes;
+    if (mTargets.referenceColor.IsValid()) {
+        mDevice->ImmediateSubmit([&](rhi::ICommandList& cmd) {
+            cmd.ClearColorTexture(mTargets.referenceColor, {0.0f, 0.0f, 0.0f, 1.0f});
+            cmd.TransitionTexture(mTargets.referenceColor, rhi::ResourceState::ShaderRead);
+        });
+    }
+    return true;
 }
 
 void RendererApp::DestroyRenderTargets() {
     if (!mDevice) return;
     mDevice->DestroyTexture(mTargets.sceneColor);
     mDevice->DestroyTexture(mTargets.indirectGi);
+    mDevice->DestroyTexture(mTargets.referenceColor);
+    mReferenceColorFullRes = false;
     mDevice->DestroyTexture(mTargets.albedo);
     mDevice->DestroyTexture(mTargets.normalRoughness);
     mDevice->DestroyTexture(mTargets.motionVectors);
@@ -416,6 +454,9 @@ void RendererApp::RenderFrame() {
             mLastUseFp16Hint = mSettings.useFp16Hint;
         }
         ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
+        if (EnsureReferenceColorTarget() && mCompositePass) {
+            mCompositePass->OnResize(*mDevice, mTargets, mDevice->GetSwapchainFormat());
+        }
         mGBufferPass->UpdateSceneTextures(*mDevice, mScene, mTargets.repeatSampler);
         mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
                           mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
@@ -639,13 +680,13 @@ void RendererApp::RenderFrame() {
     }
     mCamera.PrepareFrame(mFrameNumber, mTargets.renderExtent, useJitter);
 
-    const auto passTimings = ToPassTimings(mDevice->GetLastGpuTimings());
+    const auto passTimings = ToPassTimings(mDevice->GetProfiler().GetLastTimings());
 
     if (!mDevice->IsHeadless()) {
         UiTelemetry tel{};
         tel.fps = mTimer.GetFps();
         tel.cpuFrameMs = mTimer.GetAvgFrameMs();
-        tel.gpuTotalMs = mDevice->GetTotalGpuMs();
+        tel.gpuTotalMs = mDevice->GetProfiler().GetTotalGpuMs();
         tel.renderExtent = mTargets.renderExtent;
         tel.displayExtent = mTargets.displayExtent;
         tel.sceneName = mScene.GetName();
@@ -843,10 +884,10 @@ void RendererApp::RenderFrame() {
     fc.neuralRuntime = &mNeuralRuntime;
     fc.neuralScheduler = &mNeuralScheduler;
     if (!mDevice->IsHeadless()) {
-        fc.drawUiFn = [this](rhi::ICommandList& c) { mUi.EndFrameAndRender(c); };
+        fc.drawUiFn = [this](rhi::ICommandList& c) { mUi.EndFrameAndRender(*mDevice, c); };
     }
-    fc.flushAndRestartCmdFn = [this, cmd]() -> bool {
-        return mDevice->FlushAndRestartCommandList(cmd);
+    fc.flushAndRestartCmdFn = [this, cmd](bool* outPreBatchCompleted) -> bool {
+        return mDevice->FlushAndRestartCommandList(cmd, outPreBatchCompleted);
     };
 
     mGraph.PreFrameAll(fc);
@@ -859,23 +900,6 @@ void RendererApp::RenderFrame() {
         cmd->ClearColorTexture(mTargets.indirectGi, {0.0f, 0.0f, 0.0f, 1.0f});
         cmd->TransitionTexture(mTargets.indirectGi, rhi::ResourceState::ShaderRead);
         mIndirectGiHasData = false;
-    }
-
-    const bool needTexCompareRef =
-        mScene.HasPbrLabMaterials() &&
-        mScene.IsReferencePbrResident() &&
-        mScene.GetActiveTexCompressionMode() != TextureCompressionMode::Uncompressed &&
-        ((mSettings.debugView == DebugViewMode::SplitCompare) ||
-         (mSettings.debugView == DebugViewMode::ErrorHeatmap) ||
-         mSettings.enableLoupe);
-    if (needTexCompareRef) {
-        if (mShadowPass && mShadowPass->IsEnabled(fc)) mShadowPass->Execute(fc);
-        if (mGBufferPass) mGBufferPass->ExecuteWithMode(fc, true);
-        if (mGtaoPass && mGtaoPass->IsEnabled(fc)) mGtaoPass->Execute(fc);
-        if (mIblPass && mIblPass->IsEnabled(fc)) mIblPass->Execute(fc);
-        cmd->CopyTexture(mTargets.sceneColor, mTargets.indirectGi, mTargets.renderExtent);
-        cmd->TransitionTexture(mTargets.sceneColor, rhi::ResourceState::ShaderRead);
-        cmd->TransitionTexture(mTargets.indirectGi, rhi::ResourceState::ShaderRead);
     }
 
     if (!mGraph.ExecuteAll(fc)) {
@@ -901,8 +925,8 @@ void RendererApp::RenderFrame() {
     if (mBenchmark.IsActive()) {
         const NeuralFeatureStats giSt = (mGiPass && giActive) ? mGiPass->GetFeatureStats() : NeuralFeatureStats{};
         const float npuMs = giActive ? giSt.lastInferMs : 0.0f;
-        mBenchmark.RecordFrame(realDtSec * 1000.0f, mDevice->GetLastFrameGpuMs(), npuMs,
-                               ToPassTimings(mDevice->GetLastGpuTimings()));
+        mBenchmark.RecordFrame(realDtSec * 1000.0f, mDevice->GetProfiler().GetLastFrameGpuMs(), npuMs,
+                               ToPassTimings(mDevice->GetProfiler().GetLastTimings()));
         if (mBenchmark.IsFinished()) {
             BenchmarkExecutionEvidence ev{};
             ev.sceneName = mScene.GetName();
@@ -938,7 +962,7 @@ void RendererApp::RenderFrame() {
 #if defined(MNR_MOBILE)
     if (mFrameNumber > 0 && (mFrameNumber % 120) == 0) {
         std::string passSummary;
-        for (const auto& pt : mDevice->GetLastGpuTimings()) {
+        for (const auto& pt : mDevice->GetProfiler().GetLastTimings()) {
             char buf[96];
             std::snprintf(buf, sizeof(buf), " | %s=%.2fms", pt.name.c_str(), pt.gpuMs);
             passSummary += buf;
@@ -979,7 +1003,7 @@ void RendererApp::RenderFrame() {
                      giBackendStr.c_str(), (giActive && giSt.usingHardwareNpu) ? 1 : 0,
                      giActive ? giSt.avgInferMs : 0.0f,
                      mSettings.gtaoHalfRes ? "half" : "full",
-                     mTimer.GetFps(), mTimer.GetAvgFrameMs(), mDevice->GetTotalGpuMs(),
+                     mTimer.GetFps(), mTimer.GetAvgFrameMs(), mDevice->GetProfiler().GetTotalGpuMs(),
                      passSummary.c_str(), texSummary.c_str());
     }
 #endif

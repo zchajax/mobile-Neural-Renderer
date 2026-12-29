@@ -11,6 +11,7 @@ MNR_BIND(7, 0) Texture2D<float4> uIndirectGi;
 MNR_BIND(8, 0) Texture2D<float4> uAoBuffer;
 MNR_BIND(9, 0)  SamplerState uLinearSampler;
 MNR_BIND(10, 0) SamplerState uNearestSampler;
+MNR_BIND(11, 0) Texture2D<float4> uReferenceColor;
 
 // 64 bytes (half of 128B mobile Vulkan 1.1 push constant limit)
 MNR_PUSH_CONST struct CompositePush {
@@ -70,7 +71,7 @@ float3 EvalView(float2 uv, int mode, float splitPos, bool resolvedActive) {
     bool texCompare = (uPC.loupeParams.w > 1.5);
     float3 resolvedHdr = resolvedActive ? uResolvedColor.SampleLevel(uLinearSampler, uv, 0.0).rgb
                                         : uBaselineColor.SampleLevel(uLinearSampler, lowUv, 0.0).rgb;
-    float3 baselineHdr = texCompare ? uIndirectGi.SampleLevel(uLinearSampler, lowUv, 0.0).rgb
+    float3 baselineHdr = texCompare ? uReferenceColor.SampleLevel(uLinearSampler, lowUv, 0.0).rgb
                                     : uBaselineColor.SampleLevel(uLinearSampler, lowUv, 0.0).rgb;
     if (giSplit && (mode == 8 || uv.x < splitPos)) {
         // Exact per-texel albedo-invariant direct-light ratio (evaluated on co-located 0.5x G-Buffer texels
@@ -199,7 +200,7 @@ float3 EvalView(float2 uv, int mode, float splitPos, bool resolvedActive) {
             float3 leftHdr;
             float3 rightHdr;
             if (texCompare) {
-                leftHdr = uIndirectGi.SampleLevel(uLinearSampler, snapLowUv, 0.0).rgb;
+                leftHdr = uReferenceColor.SampleLevel(uLinearSampler, snapLowUv, 0.0).rgb;
                 rightHdr = resolvedActive ? uResolvedColor.SampleLevel(uLinearSampler, snapResUv, 0.0).rgb
                                           : uBaselineColor.SampleLevel(uLinearSampler, snapLowUv, 0.0).rgb;
             } else if (giSplit) {
@@ -219,7 +220,9 @@ float3 EvalView(float2 uv, int mode, float splitPos, bool resolvedActive) {
                 rightHdr = resolvedActive ? uResolvedColor.SampleLevel(uLinearSampler, snapResUv, 0.0).rgb : leftHdr;
             }
 
-            finalSrgb = ApplyPostAndSrgb(isRightPane ? rightHdr : leftHdr, srcUv, true);
+            float3 chosenHdr = isRightPane ? rightHdr : leftHdr;
+            finalSrgb = (mode == 12) ? clamp(chosenHdr, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0))
+                                     : ApplyPostAndSrgb(chosenHdr, srcUv, true);
 
             if (abs(local.x - 0.5) * boxSize.x * screenSz.x < 1.25) {
                 finalSrgb = float3(0.2, 0.95, 1.0);

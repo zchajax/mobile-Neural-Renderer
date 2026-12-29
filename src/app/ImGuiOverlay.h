@@ -90,7 +90,7 @@ public:
     void BeginFrame(rhi::IRhiDevice& device, rhi::Extent2D displayExtent, float dt);
     void BuildResearchPanel(const rhi::IRhiDevice& device, RenderSettings& settings,
                             const NeuralWeightBank& weights, const UiTelemetry& telemetry);
-    void EndFrameAndRender(rhi::ICommandList& cmd);
+    void EndFrameAndRender(rhi::IRhiDevice& device, rhi::ICommandList& cmd);
 
     // Direct pointer forwarding for iOS (or custom touch platforms without built-in ImGui backend)
     void InjectTouchPointer(float x, float y, bool down);

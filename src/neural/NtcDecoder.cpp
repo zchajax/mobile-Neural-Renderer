@@ -84,7 +84,9 @@ std::string DescribeNtcTensorPath(const NeuralTensorDesc& desc, bool zeroCopy) {
 bool HasShaderAsset(const rhi::IRhiDevice& device, const char* stem) {
     std::vector<uint8_t> probe;
     if (device.GetBackend() == rhi::BackendType::Metal) {
-        return FileSystem::ReadBinary(std::string("shaders_msl/") + stem + ".metal", probe) ||
+        return FileSystem::ReadBinary(std::string("shaders_msl/") + stem + ".metallib", probe) ||
+               FileSystem::ReadBinary(std::string("shaders/") + stem + ".metallib", probe) ||
+               FileSystem::ReadBinary(std::string("shaders_msl/") + stem + ".metal", probe) ||
                FileSystem::ReadBinary(std::string("shaders/") + stem + ".metal", probe);
     }
     return FileSystem::ReadBinary(std::string("shaders/") + stem + ".spv", probe);
@@ -765,13 +767,13 @@ bool NtcDecoder::AllocateNpuTileSlots(rhi::IRhiDevice& device, const NeuralTenso
             mNpuSlots[s].inDesc = inDesc;
             mNpuSlots[s].outDesc = outDesc;
             rhi::ExternalSharedBufferInfo inExt{}, outExt{};
-            bool okIn = device.CreateExternalSharedBuffer(
+            bool okIn = device.GetInterop().CreateExternalSharedBuffer(
                 inBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst, inExt, "NTC_TileInShared");
-            bool okOut = okIn && device.CreateExternalSharedBuffer(
+            bool okOut = okIn && device.GetInterop().CreateExternalSharedBuffer(
                 outBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferSrc | rhi::BufferUsage::TransferDst,
                 outExt, "NTC_TileOutShared");
             if (!okIn || !okOut) {
-                if (okIn) device.DestroyExternalSharedBuffer(inExt);
+                if (okIn) device.GetInterop().DestroyExternalSharedBuffer(inExt);
                 okAll = false;
                 break;
             }
@@ -865,8 +867,8 @@ void NtcDecoder::DestroyNpuTileSlots(rhi::IRhiDevice& device) {
             rhi::ExternalSharedBufferInfo outInfo{mNpuSlots[s].outBuf, mNpuSlots[s].outNativeHandle,
                                                   mNpuSlots[s].outMapped, mNpuSlots[s].outBytes,
                                                   mNpuSlots[s].outUsesForeignQueue};
-            device.DestroyExternalSharedBuffer(inInfo);
-            device.DestroyExternalSharedBuffer(outInfo);
+            device.GetInterop().DestroyExternalSharedBuffer(inInfo);
+            device.GetInterop().DestroyExternalSharedBuffer(outInfo);
         } else {
             device.DestroyBuffer(mNpuSlots[s].inBuf);
             device.DestroyBuffer(mNpuSlots[s].outBuf);
@@ -986,10 +988,10 @@ bool NtcDecoder::EnsureNpuRuntime(rhi::IRhiDevice& device, const NeuralRuntimeMa
             foreignReleaseOk = device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
                 for (int s = 0; s < 2; ++s) {
                     if (mNpuSlots[s].inUsesForeignQueue) {
-                        cmd.ReleaseBufferToForeignQueue(mNpuSlots[s].inBuf, mNpuSlots[s].inReleasedToForeign, true);
+                        cmd.TransitionBufferForExternalRuntime(mNpuSlots[s].inBuf, true);
                     }
                     if (mNpuSlots[s].outUsesForeignQueue) {
-                        cmd.ReleaseBufferToForeignQueue(mNpuSlots[s].outBuf, mNpuSlots[s].outReleasedToForeign, true);
+                        cmd.TransitionBufferForExternalRuntime(mNpuSlots[s].outBuf, true);
                     }
                 }
             });
@@ -1194,24 +1196,20 @@ bool NtcDecoder::DecodeViaNpuTiles(rhi::IRhiDevice& device, NeuralJobScheduler* 
 
     auto recordPack = [&](rhi::ICommandList& cmd, int slot) {
         auto& sl = mNpuSlots[slot];
-        if (sl.inUsesForeignQueue && mSupportsForeignQueue && sl.inReleasedToForeign) {
-            cmd.AcquireBufferFromForeignQueue(sl.inBuf, sl.inReleasedToForeign);
-        }
+        cmd.TransitionBufferForGpu(sl.inBuf, false);
         cmd.BindComputePipeline(mPackPipe);
         cmd.BindGroup(0, mPackGroups[slot]);
         cmd.Dispatch(gx, gy, 1);
-        cmd.ReleaseBufferToForeignQueue(sl.inBuf, sl.inReleasedToForeign, true);
+        cmd.TransitionBufferForExternalRuntime(sl.inBuf, true);
     };
 
     auto recordUnpack = [&](rhi::ICommandList& cmd, int slot) {
         auto& sl = mNpuSlots[slot];
-        cmd.AcquireBufferFromForeignQueue(sl.outBuf, sl.outReleasedToForeign);
+        cmd.TransitionBufferForGpu(sl.outBuf, true);
         cmd.BindComputePipeline(mUnpackPipe);
         cmd.BindGroup(0, mUnpackGroups[0][slot]);
         cmd.Dispatch(gx, gy, 1);
-        if (sl.outUsesForeignQueue && mSupportsForeignQueue) {
-            cmd.ReleaseBufferToForeignQueue(sl.outBuf, sl.outReleasedToForeign, false);
-        }
+        cmd.TransitionBufferForExternalRuntime(sl.outBuf, false);
     };
 
     double accumNpuMs = 0.0;
@@ -1222,8 +1220,8 @@ bool NtcDecoder::DecodeViaNpuTiles(rhi::IRhiDevice& device, NeuralJobScheduler* 
         writePackUbo(0, tiles[0]);
         if (!device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
                 for (int s = 0; s < 2; ++s) {
-                    if (mNpuSlots[s].outUsesForeignQueue && mSupportsForeignQueue && !mNpuSlots[s].outReleasedToForeign) {
-                        cmd.ReleaseBufferToForeignQueue(mNpuSlots[s].outBuf, mNpuSlots[s].outReleasedToForeign, true);
+                    if (mNpuSlots[s].isZeroCopy) {
+                        cmd.TransitionBufferForExternalRuntime(mNpuSlots[s].outBuf, true);
                     }
                 }
                 recordPack(cmd, 0);
@@ -1717,13 +1715,11 @@ bool NtcDecoder::TranscodeAllMaterials(rhi::IRhiDevice& device,
 
             auto recordPack = [&](rhi::ICommandList& cmd, int slot) {
                 auto& sl = mNpuSlots[slot];
-                if (sl.inUsesForeignQueue && mSupportsForeignQueue && sl.inReleasedToForeign) {
-                    cmd.AcquireBufferFromForeignQueue(sl.inBuf, sl.inReleasedToForeign);
-                }
+                cmd.TransitionBufferForGpu(sl.inBuf, false);
                 cmd.BindComputePipeline(mPackPipe);
                 cmd.BindGroup(0, mPackGroups[slot]);
                 cmd.Dispatch(gxTile, gyTile, 1u);
-                cmd.ReleaseBufferToForeignQueue(sl.inBuf, sl.inReleasedToForeign, true);
+                cmd.TransitionBufferForExternalRuntime(sl.inBuf, true);
             };
 
             auto transitionScratchForWrite = [&](rhi::ICommandList& cmd, int scIdx) {
@@ -1734,21 +1730,19 @@ bool NtcDecoder::TranscodeAllMaterials(rhi::IRhiDevice& device,
 
             auto recordUnpack = [&](rhi::ICommandList& cmd, int scIdx, int slot) {
                 auto& sl = mNpuSlots[slot];
-                cmd.AcquireBufferFromForeignQueue(sl.outBuf, sl.outReleasedToForeign);
+                cmd.TransitionBufferForGpu(sl.outBuf, true);
                 cmd.BindComputePipeline(mUnpackPipe);
                 cmd.BindGroup(0, mUnpackGroups[scIdx][slot]);
                 cmd.Dispatch(gxTile, gyTile, 1u);
-                if (sl.outUsesForeignQueue && mSupportsForeignQueue) {
-                    cmd.ReleaseBufferToForeignQueue(sl.outBuf, sl.outReleasedToForeign, false);
-                }
+                cmd.TransitionBufferForExternalRuntime(sl.outBuf, false);
             };
 
             if (totalGlobalTiles > 0u) {
                 writePackUbo(0, tiles[0]);
                 if (!device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
                         for (int s = 0; s < 2; ++s) {
-                            if (mNpuSlots[s].outUsesForeignQueue && mSupportsForeignQueue && !mNpuSlots[s].outReleasedToForeign) {
-                                cmd.ReleaseBufferToForeignQueue(mNpuSlots[s].outBuf, mNpuSlots[s].outReleasedToForeign, true);
+                            if (mNpuSlots[s].isZeroCopy) {
+                                cmd.TransitionBufferForExternalRuntime(mNpuSlots[s].outBuf, true);
                             }
                         }
                         recordPack(cmd, 0);
