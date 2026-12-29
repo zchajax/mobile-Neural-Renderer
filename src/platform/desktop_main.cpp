@@ -2,6 +2,7 @@
 #include "app/RendererApp.h"
 #include "core/FileSystem.h"
 #include "core/Log.h"
+#include "neural/ModelBundle.h"
 
 #include <GLFW/glfw3.h>
 #if defined(_WIN32)
@@ -93,6 +94,7 @@ int main(int argc, char** argv) {
     if (helpRequested) {
         std::string helpText = cliOpts.FormatHelp("MobileNeuralRenderer Desktop CLI:");
         std::printf("%s", helpText.c_str());
+        std::fflush(stdout);
         return 0;
     }
 
@@ -102,18 +104,28 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (extras.runCoreSelfTest || extras.runLabSelfTest) {
+    if (extras.runCoreSelfTest || extras.runLabSelfTest || !extras.modelSelfTestPath.empty()) {
         bool ok = true;
         if (extras.runCoreSelfTest) {
             std::string report;
             ok = mnr::RunCoreInfraSelfTest(&report) && ok;
             std::printf("%s", report.c_str());
+            std::fflush(stdout);
         }
         if (extras.runLabSelfTest) {
             std::string report;
             ok = mnr::RunDynamicGiLabCpuSelfTest(&report) && ok;
             std::printf("%s", report.c_str());
+            std::fflush(stdout);
         }
+        if (!extras.modelSelfTestPath.empty()) {
+            std::string report;
+            const auto pref = mnr::BackendPrefIndexToKind(cfg.initialSettings.giBackendPref);
+            ok = mnr::RunModelBundleSelfTest(extras.modelSelfTestPath, pref, &report) && ok;
+            std::printf("%s", report.c_str());
+            std::fflush(stdout);
+        }
+        std::fflush(stdout);
         return ok ? 0 : 1;
     }
 

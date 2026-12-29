@@ -1,6 +1,8 @@
 #include "app/CoreOptions.h"
 #include "app/ModuleRegistry.h"
 #include "core/FileSystem.h"
+#include "neural/ModelBundle.h"
+#include "neural/NeuralExecutor.h"
 #include "render_graph/DebugViewRegistry.h"
 #include "render_graph/RenderGraph.h"
 #include "rhi/ShaderReflection.h"
@@ -381,6 +383,16 @@ void RegisterLaunchOptions(OptionRegistry& reg,
                     "Run pure-CPU DynamicGI_Lab unit assertions and exit", "--lab-self-test", "", true, true);
         reg.AddBool("App", "app.core_self_test", &extras.runCoreSelfTest,
                     "Run pure-CPU Core infrastructure unit assertions and exit", "--core-self-test", "", true, true);
+        reg.AddString("App", "app.model_self_test", &extras.modelSelfTestPath,
+                      "Verify a self-describing ModelBundle (manifest.json + SHA-256 + FP64 golden vectors) and exit",
+                      "--model-self-test", "", true,
+                      [](const std::string& raw, std::string& err) -> bool {
+                          if (raw.empty() || raw.rfind("--", 0) == 0) {
+                              err = "--model-self-test requires a bundle directory or manifest.json path";
+                              return false;
+                          }
+                          return true;
+                      });
 
         reg.AddString("Scene", "scene.gltf", &cfg.gltfPath, "Load custom glTF 2.0 / .glb scene", "--gltf");
         reg.AddString("Neural", "neural.weights_upscaler", &cfg.upscalerWeightsPath,
@@ -575,7 +587,7 @@ bool ValidateLaunchConfig(AppConfig& cfg,
                           bool isAndroid,
                           std::string& outError) {
     const bool lab = (cfg.initialSettings.scenePreset == ScenePreset::DynamicGiLab);
-    const bool anySelfTest = extras.runLabSelfTest || extras.runCoreSelfTest;
+    const bool anySelfTest = extras.runLabSelfTest || extras.runCoreSelfTest || !extras.modelSelfTestPath.empty();
 
     // Reject mode incompatibilities FIRST (zero filesystem side effects) before
     // LabCapture::BeginRun invalidates any pre-existing manifest in --lab-dump.
@@ -998,6 +1010,152 @@ bool RunCoreInfraSelfTest(std::string* outReport) {
         check(k1 == k2 && !(k1 == k3) && !(k1 == k4) &&
               k1.entries[0].binding == 0u && k1.entries[1].binding == 1u,
               "BindGroupCacheKey order-independence, textureState & exact handle inequality");
+    }
+
+    // 16. R5 NeuralTensorDesc arbitrary rank 1..4, INT4 packing & overflow guard
+    {
+        const auto t1 = NeuralTensorDesc::Make1D("v", 17, NeuralDType::Int4);
+        const auto t2 = NeuralTensorDesc::Make2D("pts", 128, 32, NeuralDType::Float16);
+        const auto t3 = NeuralTensorDesc::Make3D("vol", 4, 8, 16, NeuralDType::Int8);
+        const auto t4 = NeuralTensorDesc::Make4D("img", 1, 32, 8, 8, NeuralDType::Float32);
+        NeuralTensorDesc tBad = NeuralTensorDesc::Make2D("bad", 0, 16, NeuralDType::Float32);
+        NeuralTensorDesc tOvf = NeuralTensorDesc::Make2D("ovf", 10000000000LL, 10000000000LL, NeuralDType::Float32);
+        bool int4MaxOk = true;
+        if constexpr (sizeof(size_t) == 8u) {
+            const auto tMax4 = NeuralTensorDesc::Make2D("max4", 4294967297LL, 4294967295LL, NeuralDType::Int4);
+            const auto tMaxFp32 = NeuralTensorDesc::Make2D("maxf", 4294967297LL, 4294967295LL, NeuralDType::Float32);
+            int4MaxOk = tMax4.HasValidShape() && tMax4.ElementCount() == SIZE_MAX &&
+                        tMax4.ByteSize() == (SIZE_MAX / 2u) + 1u &&
+                        tMaxFp32.HasValidShape() && tMaxFp32.ByteSize() == 0u;
+        }
+        check(t1.HasValidShape() && t1.ElementCount() == 17u && t1.ByteSize() == 9u &&
+              t2.HasValidShape() && t2.EffectiveRank() == 2u && t2.ByteSize() == 128u * 32u * 2u &&
+              t3.HasValidShape() && t3.EffectiveRank() == 3u && t3.ByteSize() == 512u &&
+              t4.HasValidShape() && t4.EffectiveRank() == 4u && t4.ByteSize() == 32u * 64u * 4u &&
+              !tBad.HasValidShape() && !tOvf.HasValidShape() && int4MaxOk,
+              "NeuralTensorDesc arbitrary rank 1..4, INT4 SIZE_MAX packing & overflow guard");
+    }
+
+    // 17. R5 FIPS 180-4 SHA-256 NIST reference test vectors
+    {
+        const std::string hEmpty = ComputeSha256Hex(nullptr, 0u);
+        const char* sAbc = "abc";
+        const std::string hAbc = ComputeSha256Hex(reinterpret_cast<const uint8_t*>(sAbc), 3u);
+        const char* s448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        const std::string h448 = ComputeSha256Hex(reinterpret_cast<const uint8_t*>(s448), 56u);
+        check(hEmpty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" &&
+              hAbc   == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
+              h448   == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+              "SHA-256 matches FIPS 180-4 NIST test vectors");
+    }
+
+    // 18. R5 ModelBundle manifest parsing, multi-tensor, overflow & path-traversal rejection
+    {
+        const std::string validJson = R"({
+            "schema_version": 1,
+            "id": "dyn_gi_n3_proto",
+            "artifacts": {
+                "onnx": "model.onnx",
+                "onnx_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            "inputs": [
+                {"name": "radiance_in", "shape": [64, 16], "dtype": "fp16", "layout": "nchw"},
+                {"name": "dir_feat", "shape": [64, 8], "dtype": "fp32"}
+            ],
+            "outputs": [
+                {"name": "radiance_out", "shape": [64, 3], "dtype": "fp32"}
+            ],
+            "golden": {
+                "inputs_f64": ["g_in0.bin", "g_in1.bin"],
+                "outputs_f64": ["g_out0.bin"],
+                "max_abs_err": 0.005,
+                "min_psnr_db": 45.0
+            }
+        })";
+        ModelBundle b{};
+        std::string bErr;
+        const bool okValid = ParseModelBundleManifestJson(validJson, "bundles/n3", b, bErr);
+        check(okValid && b.id == "dyn_gi_n3_proto" && b.inputs.size() == 2u && b.outputs.size() == 1u &&
+              b.inputs[0].EffectiveRank() == 2u && b.inputs[0].dtype == NeuralDType::Float16 &&
+              b.golden.present && b.golden.inputPaths.size() == 2u && b.golden.outputPaths.size() == 1u,
+              "ModelBundle multi-tensor rank-2 manifest parsing");
+
+        const std::string badTravJson = R"({
+            "schema_version": 1, "id": "evil",
+            "artifacts": {"onnx": "../escape.onnx"},
+            "inputs": [{"name": "x", "shape": [1, 4]}],
+            "outputs": [{"name": "y", "shape": [1, 4]}]
+        })";
+        const std::string badOvfJson = R"({
+            "schema_version": 1, "id": "ovf",
+            "artifacts": {"onnx": "model.onnx"},
+            "inputs": [{"name": "x", "shape": [1073741824, 1073741824, 4], "dtype": "fp32"}],
+            "outputs": [{"name": "y", "shape": [1, 4]}]
+        })";
+        ModelBundle bBad{};
+        std::string bBadErr;
+        check(!ParseModelBundleManifestJson(badTravJson, "bundles/evil", bBad, bBadErr) &&
+              !ParseModelBundleManifestJson(badOvfJson, "bundles/ovf", bBad, bBadErr) &&
+              !IsSafeBundleRelativePath("/etc/passwd") &&
+              !IsSafeBundleRelativePath("C:/windows/win.ini") &&
+              !IsSafeBundleRelativePath("sub/../up.onnx") &&
+              !IsSafeBundleRelativePath("a//b.onnx") &&
+              !IsSafeBundleRelativePath("dir/") &&
+              !IsSafeBundleRelativePath("sub\\model.onnx") &&
+              IsSafeBundleRelativePath("weights/model.onnx"),
+              "ModelBundle rejects path traversal, empty/backslash paths & overflowing tensor byte sizes");
+    }
+
+    // 19. R5 NeuralExecutor fail-closed stats & INeuralRuntime default adapter validation
+    {
+        NeuralExecutor exec;
+        std::string err;
+        std::vector<NamedTensorView> ins, outs;
+        TelemetrySink ts;
+        exec.ReportTelemetry(ts);
+
+        NeuralRuntimeManager mgr;
+        mgr.Initialize();
+        NeuralModelPackage emptyPkg{};
+        emptyPkg.featureId = "test_empty";
+        std::string fbReason;
+        const bool loadedAuto = exec.LoadPackage(mgr, emptyPkg, NeuralBackendKind::Auto, fbReason);
+        const auto stAuto = exec.GetStats();
+        const bool loadedExplicit = exec.LoadPackage(mgr, emptyPkg, NeuralBackendKind::OnnxRuntimeDirectML, fbReason);
+        const auto stExplicit = exec.GetStats();
+        mgr.Shutdown();
+
+        class DummyLegacyRt final : public INeuralRuntime {
+        public:
+            NeuralBackendKind GetKind() const override { return NeuralBackendKind::OnnxRuntimeCpu; }
+            const char* GetName() const override { return "DummyLegacy"; }
+            bool IsAvailable() const override { return true; }
+            bool LoadModel(const NeuralModelPackage&, std::string&) override { return true; }
+            bool IsModelLoaded() const override { return true; }
+            float InferSync(const float*, const NeuralTensorDesc&, float*, const NeuralTensorDesc&, std::string&) override {
+                return 0.5f;
+            }
+            void Unload() override {}
+        } dummyRt;
+        float buf[16]{};
+        NamedTensorView badRank{"x", buf, nullptr, sizeof(buf), 0u, NeuralTensorDesc::Make2D("x", 4, 4)};
+        NamedTensorView zeroRank{"x", buf, nullptr, sizeof(buf), 0u, {"x", {1, 1, 1, 1}, NeuralDType::Float32, NeuralTensorLayout::NCHW, 0u}};
+        NamedTensorView tinyBuf{"x", buf, nullptr, 4u, 0u, NeuralTensorDesc::Make4D("x", 1, 4, 2, 2)};
+        NamedTensorView ok4d{"x", buf, nullptr, sizeof(buf), 0u, NeuralTensorDesc::Make4D("x", 1, 4, 2, 2)};
+        std::vector<NamedTensorView> out1{ok4d};
+        std::string adErr;
+        const bool rejRank2 = dummyRt.InferNamedSync({badRank}, out1, adErr) < 0.0f;
+        const bool rejRank0 = dummyRt.InferNamedSync({zeroRank}, out1, adErr) < 0.0f;
+        const bool rejTiny = dummyRt.InferNamedSync({tinyBuf}, out1, adErr) < 0.0f;
+        const bool okCall = dummyRt.InferNamedSync({ok4d}, out1, adErr) >= 0.0f;
+
+        check(!loadedAuto && !stAuto.fellBackFromRequest && stAuto.fallbackCount == 0u &&
+              !loadedExplicit && stExplicit.fellBackFromRequest && stExplicit.fallbackCount == 1u &&
+              !stExplicit.fallbackReason.empty() &&
+              !exec.HasExternalRuntime() && exec.GetResidentTensorBytes() == 0ull &&
+              exec.RunNamedSync(ins, outs, err) < 0.0f && !err.empty() &&
+              rejRank2 && rejRank0 && rejTiny && okCall,
+              "NeuralExecutor fallback stats contract & INeuralRuntime default adapter validation");
     }
 
     if (outReport) *outReport = log.str();

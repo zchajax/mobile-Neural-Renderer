@@ -1,4 +1,6 @@
 #include "common/gi_common.hlsli"
+#include "neural/mlp_fp16.hlsli"
+#include "neural/quant_load.hlsli"
 
 // Step 2 Fallback of NeuralFeaturePass (UE-style Single-Source Dual-Precision FP32/FP16 Compute MLP)
 // Compiled twice by Shaders.cmake: MNR_FP16=0 (gi_fallback_mlp.comp) & MNR_FP16=1 (gi_fallback_mlp_fp16.comp)
@@ -15,8 +17,7 @@ groupshared float3 sOutOdd[32];
 
 mhalf4 LoadWeight4(uint idx4) {
 #if defined(MNR_FP16) && (MNR_FP16 == 1)
-    uint2 p = W16[idx4];
-    return mhalf4(MnrUnpackHalf2x16(p.x), MnrUnpackHalf2x16(p.y));
+    return MnrUnpackHalf4(W16[idx4]);
 #else
     uint r = idx4 * 4u;
     return float4(W[r], W[r + 1u], W[r + 2u], W[r + 3u]);
@@ -81,7 +82,6 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint3 localId : SV_GroupThread
 
             mhalf4 hA[16];
             mhalf4 hB[16];
-            const mhalf ZERO_H = mhalf(0.0);
 
             // Layer 1: 32 -> 64 + ReLU (hA)
             for (uint og = 0u; og < 16u; ++og) {
@@ -92,9 +92,9 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint3 localId : SV_GroupThread
                     mhalf acc = b4[k];
                     uint row4 = GI_OFF4_W1 + o * 8u;
                     for (uint ig = 0u; ig < 8u; ++ig) {
-                        acc += dot(LoadWeight4(row4 + ig), x[ig]);
+                        acc = MnrDotAccum4(acc, LoadWeight4(row4 + ig), x[ig]);
                     }
-                    out4[k] = max(acc, ZERO_H);
+                    out4[k] = MnrRelu(acc);
                 }
                 hA[og] = out4;
             }
@@ -108,11 +108,11 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint3 localId : SV_GroupThread
                     mhalf acc = b4[k];
                     uint row4 = GI_OFF4_W2 + o * 16u;
                     for (uint ig = 0u; ig < 16u; ++ig) {
-                        acc += dot(LoadWeight4(row4 + ig), hA[ig]);
+                        acc = MnrDotAccum4(acc, LoadWeight4(row4 + ig), hA[ig]);
                     }
-                    out4[k] = max(acc + hA[og][k], ZERO_H);
+                    out4[k] = acc;
                 }
-                hB[og] = out4;
+                hB[og] = MnrResRelu4(out4, hA[og]);
             }
 
             // Layer 3: 64 -> 64 + Residual Skip + ReLU (hB -> hA)
@@ -124,11 +124,11 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint3 localId : SV_GroupThread
                     mhalf acc = b4[k];
                     uint row4 = GI_OFF4_W3 + o * 16u;
                     for (uint ig = 0u; ig < 16u; ++ig) {
-                        acc += dot(LoadWeight4(row4 + ig), hB[ig]);
+                        acc = MnrDotAccum4(acc, LoadWeight4(row4 + ig), hB[ig]);
                     }
-                    out4[k] = max(acc + hB[og][k], ZERO_H);
+                    out4[k] = acc;
                 }
-                hA[og] = out4;
+                hA[og] = MnrResRelu4(out4, hB[og]);
             }
 
             // Layer 4: 64 -> 3 + ReLU
@@ -137,7 +137,7 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint3 localId : SV_GroupThread
                 mhalf acc = bOut[o];
                 uint row4 = GI_OFF4_W4 + o * 16u;
                 for (uint ig = 0u; ig < 16u; ++ig) {
-                    acc += dot(LoadWeight4(row4 + ig), hA[ig]);
+                    acc = MnrDotAccum4(acc, LoadWeight4(row4 + ig), hA[ig]);
                 }
                 outRgb[o] = max(float(acc), 0.0);
             }
@@ -158,14 +158,8 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint3 localId : SV_GroupThread
         if ((localId.x & 1u) == 0u && gx + 1u < giW && gy < giH) {
             float3 raw0 = outRgb;
             float3 raw1 = sOutOdd[pairIdx];
-            float3 p0 = clamp(float3(
-                (isnan(raw0.r) || isinf(raw0.r)) ? 0.0 : raw0.r,
-                (isnan(raw0.g) || isinf(raw0.g)) ? 0.0 : raw0.g,
-                (isnan(raw0.b) || isinf(raw0.b)) ? 0.0 : raw0.b), float3(0.0, 0.0, 0.0), float3(65000.0, 65000.0, 65000.0));
-            float3 p1 = clamp(float3(
-                (isnan(raw1.r) || isinf(raw1.r)) ? 0.0 : raw1.r,
-                (isnan(raw1.g) || isinf(raw1.g)) ? 0.0 : raw1.g,
-                (isnan(raw1.b) || isinf(raw1.b)) ? 0.0 : raw1.b), float3(0.0, 0.0, 0.0), float3(65000.0, 65000.0, 65000.0));
+            float3 p0 = MnrSanitizeNonNegFp16(raw0, 65000.0);
+            float3 p1 = MnrSanitizeNonNegFp16(raw1, 65000.0);
             if (outFmt == 1u) {
                 uint wBase = (pixIdx >> 1u) * 3u;
                 uOutTensorU32[wBase + 0u] = MnrPackHalf2x16(float2(p0.r, p0.g));

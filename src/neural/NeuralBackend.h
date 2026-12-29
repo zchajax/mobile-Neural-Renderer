@@ -30,7 +30,8 @@ enum class NeuralExecMode : int {
 enum class NeuralDType : uint32_t {
     Float32 = 0,
     Float16 = 1,
-    Int8 = 2
+    Int8 = 2,
+    Int4 = 3
 };
 
 enum class NeuralTensorLayout : uint32_t {
@@ -229,23 +230,70 @@ inline NeuralBackendKind BackendPrefIndexToKind(int pref) {
 
 struct NeuralTensorDesc {
     std::string name;
-    std::array<int64_t, 4> shape{1, 1, 1, 1}; // Logical NCHW dimensions: [N, C, H, W]
+    std::array<int64_t, 4> shape{1, 1, 1, 1}; // Logical dimensions: rank 1..4 (e.g., [N, C, H, W] or [R, F])
     NeuralDType dtype = NeuralDType::Float32;
     NeuralTensorLayout layout = NeuralTensorLayout::NCHW;
+    uint32_t rank = 4;                        // Active dimension count in [1..4] (kept last for legacy aggregate init)
+
+    static NeuralTensorDesc Make1D(std::string n, int64_t d0, NeuralDType dt = NeuralDType::Float32) {
+        return {std::move(n), {d0, 1, 1, 1}, dt, NeuralTensorLayout::NCHW, 1u};
+    }
+    static NeuralTensorDesc Make2D(std::string n, int64_t d0, int64_t d1, NeuralDType dt = NeuralDType::Float32) {
+        return {std::move(n), {d0, d1, 1, 1}, dt, NeuralTensorLayout::NCHW, 2u};
+    }
+    static NeuralTensorDesc Make3D(std::string n, int64_t d0, int64_t d1, int64_t d2, NeuralDType dt = NeuralDType::Float32) {
+        return {std::move(n), {d0, d1, d2, 1}, dt, NeuralTensorLayout::NCHW, 3u};
+    }
+    static NeuralTensorDesc Make4D(std::string n, int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+                                   NeuralDType dt = NeuralDType::Float32,
+                                   NeuralTensorLayout lay = NeuralTensorLayout::NCHW) {
+        return {std::move(n), {d0, d1, d2, d3}, dt, lay, 4u};
+    }
+
+    uint32_t EffectiveRank() const {
+        return (rank >= 1u && rank <= 4u) ? rank : 4u;
+    }
+
+    bool HasValidShape() const {
+        if (rank < 1u || rank > 4u) return false;
+        size_t prod = 1;
+        for (uint32_t i = 0; i < rank; ++i) {
+            if (shape[i] <= 0) return false;
+            const size_t dim = static_cast<size_t>(shape[i]);
+            if (dim > SIZE_MAX / prod) return false;
+            prod *= dim;
+        }
+        return true;
+    }
 
     size_t ElementCount() const {
+        const uint32_t r = EffectiveRank();
         size_t n = 1;
-        for (int64_t d : shape) n *= static_cast<size_t>(d > 0 ? d : 1);
+        for (uint32_t i = 0; i < r; ++i) {
+            const int64_t d = shape[i];
+            const size_t dim = static_cast<size_t>(d > 0 ? d : 1);
+            if (dim > SIZE_MAX / n) return 0;
+            n *= dim;
+        }
         return n;
     }
 
     size_t ElementBytes() const {
         if (dtype == NeuralDType::Float16) return 2;
-        if (dtype == NeuralDType::Int8) return 1;
+        if (dtype == NeuralDType::Int8 || dtype == NeuralDType::Int4) return 1;
         return 4;
     }
 
-    size_t ByteSize() const { return ElementCount() * ElementBytes(); }
+    size_t ByteSize() const {
+        const size_t elems = ElementCount();
+        if (elems == 0) return 0;
+        if (dtype == NeuralDType::Int4) {
+            return (elems / 2u) + (elems & 1u); // Packed 2 INT4 nibbles per byte (overflow-safe at SIZE_MAX)
+        }
+        const size_t eb = ElementBytes();
+        if (elems > SIZE_MAX / eb) return 0;
+        return elems * eb;
+    }
 
     // Shader-side encoding passed via UBO (0 = FP32 NCHW, 1 = FP16 NHWC, 2 = FP16 NCHW)
     uint32_t ShaderFormatCode() const {

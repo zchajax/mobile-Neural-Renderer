@@ -28,6 +28,7 @@ struct LaunchExtras {
     bool hasZeroDimRequest = false;
     bool runLabSelfTest = false;
     bool runCoreSelfTest = false;
+    std::string modelSelfTestPath;
     bool hasLabScript = false;
     std::string benchmarkDir;
     std::string dumpDatasetDir;

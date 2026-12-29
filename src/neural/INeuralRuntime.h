@@ -17,6 +17,16 @@ struct NeuralBufferView {
     NeuralTensorDesc desc;
 };
 
+// Multi-tensor, arbitrary-rank (1..4) named view for INeuralRuntime v2
+struct NamedTensorView {
+    std::string name;
+    void* hostPtr = nullptr;
+    void* nativeHandle = nullptr; // AHardwareBuffer* / IOSurfaceRef
+    size_t byteSize = 0;
+    uint32_t slotIndex = 0;
+    NeuralTensorDesc desc;
+};
+
 // Minimal pluggable inference backend interface.
 // Every vendor NPU SDK (QNN, NeuroPilot, CoreML) and PC preview runtime (ONNX Runtime)
 // implements this isolated contract so rendering passes never touch vendor SDK headers.
@@ -38,6 +48,8 @@ public:
     virtual bool IsModelLoaded() const = 0;
     // Static-shape mobile NPU runtimes (QNN/NeuroPilot/CoreML) return false so grid-scale changes reload cleanly
     virtual bool SupportsDynamicShapes() const { return false; }
+    // True for graph-driven runtimes supporting arbitrary multi-tensor rank 1..4 InferNamedSync()
+    virtual bool SupportsMultiTensor() const { return false; }
 
     // Zero-copy tensor format & hardware handle negotiation (default: FP32 NCHW host staging)
     virtual NeuralTensorSpec GetPreferredInputSpec() const { return {}; }
@@ -66,6 +78,34 @@ public:
         }
         return InferSync(static_cast<const float*>(input.hostPtr), input.desc,
                          static_cast<float*>(output.hostPtr), output.desc, outError);
+    }
+
+    // Multi-tensor, arbitrary-rank (1..4) execution entry point (INeuralRuntime v2).
+    // Default adapter seamlessly forwards single 4D tensor calls to InferBuffersSync().
+    virtual float InferNamedSync(const std::vector<NamedTensorView>& inputs,
+                                 std::vector<NamedTensorView>& outputs,
+                                 std::string& outError) {
+        if (inputs.size() != 1u || outputs.size() != 1u) {
+            outError = std::string(GetName()) + " only supports single-input/single-output inference";
+            return -1.0f;
+        }
+        if (!inputs[0].desc.HasValidShape() || !outputs[0].desc.HasValidShape()) {
+            outError = std::string(GetName()) + " legacy adapter received invalid tensor shape/rank";
+            return -1.0f;
+        }
+        if (inputs[0].desc.rank != 4u || outputs[0].desc.rank != 4u) {
+            outError = std::string(GetName()) + " legacy adapter requires 4D tensors";
+            return -1.0f;
+        }
+        const size_t inReq = inputs[0].desc.ByteSize();
+        const size_t outReq = outputs[0].desc.ByteSize();
+        if (inReq == 0u || outReq == 0u || inputs[0].byteSize < inReq || outputs[0].byteSize < outReq) {
+            outError = std::string(GetName()) + " legacy adapter buffer smaller than tensor descriptor";
+            return -1.0f;
+        }
+        NeuralBufferView inV{inputs[0].hostPtr, inputs[0].nativeHandle, inputs[0].byteSize, inputs[0].slotIndex, inputs[0].desc};
+        NeuralBufferView outV{outputs[0].hostPtr, outputs[0].nativeHandle, outputs[0].byteSize, outputs[0].slotIndex, outputs[0].desc};
+        return InferBuffersSync(inV, outV, outError);
     }
 
     // Execute synchronous tensor inference on host FP32 NCHW pointers.

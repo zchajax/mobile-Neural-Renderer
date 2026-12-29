@@ -1,4 +1,7 @@
 #include "common/rhi_compat.hlsli"
+#include "neural/hash_grid.hlsli"
+#include "neural/mlp_fp16.hlsli"
+#include "neural/quant_load.hlsli"
 
 // Mobile Neural Texture Compression (NTC) — UE-style Single-Source Dual-Precision (FP32 & FP16) Tile Decoder
 // Compiled twice by Shaders.cmake: MNR_FP16=0 (ntc_decode_tile.comp) & MNR_FP16=1 (ntc_decode_tile_fp16.comp)
@@ -28,41 +31,23 @@ static const uint kOffB3 = 10368u;
 static const uint kOffW4 = 10432u;
 static const uint kOffB4 = 10944u;
 
-uint ReadByte(uint byteOff) {
-    return (uLatents[byteOff >> 2u] >> ((byteOff & 3u) * 8u)) & 0xFFu;
-}
-
-mhalf2 UnpackNibblePair(uint byteOff) {
-    uint b = ReadByte(byteOff);
-    return mhalf2(MnrUIntToHalf(b & 0xFu), MnrUIntToHalf((b >> 4u) & 0xFu)) * mhalf(2.0 / 15.0) - mhalf(1.0);
-}
-
 mhalf4 FetchGrid4(uint baseOff, uint x, uint y, uint shift, bool isInt8) {
     uint idx = (y << shift) + x;
     if (isInt8) {
-        uint w = uLatents[(baseOff >> 2u) + idx];
-        return mhalf4(MnrUIntToHalf(w & 0xFFu), MnrUIntToHalf((w >> 8u) & 0xFFu),
-                      MnrUIntToHalf((w >> 16u) & 0xFFu), MnrUIntToHalf((w >> 24u) & 0xFFu)) * mhalf(2.0 / 255.0) - mhalf(1.0);
+        return MnrUnpackInt8x4Norm(uLatents[(baseOff >> 2u) + idx]);
     }
     uint off = baseOff + (idx * 2u);
-    return mhalf4(UnpackNibblePair(off), UnpackNibblePair(off + 1u));
+    return mhalf4(MnrUnpackInt4PairNorm(MnrReadByteU32(uLatents, off)),
+                  MnrUnpackInt4PairNorm(MnrReadByteU32(uLatents, off + 1u)));
 }
 
 mhalf2 FetchGrid2(uint baseOff, uint x, uint y, uint shift, bool isInt8) {
     uint idx = (y << shift) + x;
     if (isInt8) {
         uint off = baseOff + (idx * 2u);
-        return mhalf2(MnrUIntToHalf(ReadByte(off)), MnrUIntToHalf(ReadByte(off + 1u))) * mhalf(2.0 / 255.0) - mhalf(1.0);
+        return MnrUnpackInt8PairNorm(MnrReadByteU32(uLatents, off), MnrReadByteU32(uLatents, off + 1u));
     }
-    return UnpackNibblePair(baseOff + idx);
-}
-
-float CellPhase(uint v, uint stepShift, uint mipLevel) {
-    uint span = 1u << mipLevel;
-    uint st = 1u << stepShift;
-    if (span >= st) return 0.0;
-    float c = float(v & (st - 1u)) + 0.5 * float(span);
-    return (c - 0.5 * float(st)) / (0.5 * float(st) - 0.5);
+    return MnrUnpackInt4PairNorm(MnrReadByteU32(uLatents, baseOff + idx));
 }
 
 [numthreads(8, 8, 1)]
@@ -112,13 +97,15 @@ void main(uint3 dispatchId : SV_DispatchThreadID) {
     uint iy0 = uint(iy & g2MaskI);
     uint iy1 = uint((iy + 1) & g2MaskI);
     uint g2Off = gridOffsets.y;
-    mhalf4 g2 = lerp(lerp(FetchGrid4(g2Off, ix0, iy0, g2Shift, isInt8), FetchGrid4(g2Off, ix1, iy0, g2Shift, isInt8), fx),
-                     lerp(FetchGrid4(g2Off, ix0, iy1, g2Shift, isInt8), FetchGrid4(g2Off, ix1, iy1, g2Shift, isInt8), fx), fy);
+    mhalf4 g2 = MnrBilinear4(FetchGrid4(g2Off, ix0, iy0, g2Shift, isInt8),
+                             FetchGrid4(g2Off, ix1, iy0, g2Shift, isInt8),
+                             FetchGrid4(g2Off, ix0, iy1, g2Shift, isInt8),
+                             FetchGrid4(g2Off, ix1, iy1, g2Shift, isInt8), fx, fy);
 
-    mhalf4 ph = mhalf4(mhalf(CellPhase(vx, g0StepShift, mipLevel)),
-                       mhalf(CellPhase(vy, g0StepShift, mipLevel)),
-                       mhalf(CellPhase(vx, g1StepShift, mipLevel)),
-                       mhalf(CellPhase(vy, g1StepShift, mipLevel)));
+    mhalf4 ph = mhalf4(mhalf(MnrGridCellPhase(vx, g0StepShift, mipLevel)),
+                       mhalf(MnrGridCellPhase(vy, g0StepShift, mipLevel)),
+                       mhalf(MnrGridCellPhase(vx, g1StepShift, mipLevel)),
+                       mhalf(MnrGridCellPhase(vy, g1StepShift, mipLevel)));
 
     uint g0Off = mipAndLayer.w;
     uint g1Off = gridOffsets.x;
