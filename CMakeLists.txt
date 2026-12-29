@@ -65,6 +65,7 @@ set(MNR_CORE_SOURCES
     src/passes/CompositePass.cpp
     src/research/DatasetDumper.cpp
     src/research/LabCapture.cpp
+    src/research/LabSnapshot.cpp
     src/research/BenchmarkRunner.cpp
     src/app/RendererApp.cpp
 )

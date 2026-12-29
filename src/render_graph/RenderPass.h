@@ -4,6 +4,7 @@
 #include "rhi/Rhi.h"
 
 #include <functional>
+#include <string>
 
 namespace mnr {
 
@@ -12,6 +13,14 @@ class Camera;
 class NeuralWeightBank;
 class NeuralRuntimeManager;
 class NeuralJobScheduler;
+
+// Validate the full descriptor range. A valid allocation need not be mapped, and
+// UpdateBuffer's staging fallback requires TransferDst, which upload buffers lack.
+template <typename T>
+T* GetMappedPassBuffer(const rhi::IRhiDevice& device, rhi::BufferHandle buffer, uint64_t count = 1) {
+    if (!buffer.IsValid() || device.GetBufferSize(buffer) / sizeof(T) < count) return nullptr;
+    return static_cast<T*>(device.GetBufferMappedPtr(buffer));
+}
 
 // Shared inter-pass textures (UE RDG-style blackboard — 100% backend-agnostic RHI handles!)
 struct RenderTargets {
@@ -95,6 +104,13 @@ struct FrameContext {
     // Optional mid-frame host-sync split callback (only invoked if a pass implements IHostSyncPass)
     // Returns false if GPU flush/restart failed; sets outPreBatchCompleted=true if the pre-sync GPU batch finished before restart failed.
     std::function<bool(bool* outPreBatchCompleted)> flushAndRestartCmdFn;
+
+    // First failure wins. Passes close their own scopes and return; the graph closes its scopes.
+    std::string failureReason;
+    bool Failed() const { return !failureReason.empty(); }
+    void Fail(const std::string& reason) {
+        if (!Failed()) failureReason = reason.empty() ? "unspecified failure" : reason;
+    }
 };
 
 // Optional interface for passes requiring GPU -> Host/NPU -> GPU synchronization stages.

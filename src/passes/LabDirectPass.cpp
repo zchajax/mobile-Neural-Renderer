@@ -3,14 +3,12 @@
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
-#include <algorithm>
-#include <cmath>
 #include <cstring>
 
 namespace mnr {
 
 bool LabDirectPass::IsEnabled(const FrameContext& fc) const {
-    return fc.scene && fc.scene->GetPreset() == ScenePreset::DynamicGiLab && mState != nullptr;
+    return fc.scene && fc.scene->GetPreset() == ScenePreset::DynamicGiLab;
 }
 
 bool LabDirectPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
@@ -39,7 +37,8 @@ bool LabDirectPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& tar
             mIdModelSsbos[i] = device.CreateBuffer({
                 sizeof(glm::mat4) * kMaxLabObjects, rhi::BufferUsage::Storage, rhi::MemoryUsage::CpuToGpu, true, "LabIdModelsSSBO"
             });
-            if (!mIdFrameUbos[i].IsValid() || !mIdModelSsbos[i].IsValid()) return false;
+            if (!GetMappedPassBuffer<IdFrameUboGpu>(device, mIdFrameUbos[i]) ||
+                !GetMappedPassBuffer<glm::mat4>(device, mIdModelSsbos[i], kMaxLabObjects)) return false;
 
             mIdGroups[i] = device.CreateBindGroup({
                 mIdLayout,
@@ -104,7 +103,9 @@ bool LabDirectPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& tar
             mCompLightSsbos[i] = device.CreateBuffer({
                 sizeof(LabLightGpu) * kMaxLabLights, rhi::BufferUsage::Storage, rhi::MemoryUsage::CpuToGpu, true, "LabLightsSSBO"
             });
-            if (!mCompUbos[i].IsValid() || !mCompObjSsbos[i].IsValid() || !mCompLightSsbos[i].IsValid()) return false;
+            if (!GetMappedPassBuffer<LabDirectUboGpu>(device, mCompUbos[i]) ||
+                !GetMappedPassBuffer<LabObjectGpu>(device, mCompObjSsbos[i], kMaxLabObjects) ||
+                !GetMappedPassBuffer<LabLightGpu>(device, mCompLightSsbos[i], kMaxLabLights)) return false;
 
             mCompGroups[i] = device.CreateBindGroup({
                 mCompLayout,
@@ -136,6 +137,7 @@ bool LabDirectPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& tar
 }
 
 bool LabDirectPass::EnsureLabTargets(rhi::IRhiDevice& device, const RenderTargets& targets) {
+    if (!targets.depth || !targets.normalRoughness || !targets.albedo || !targets.sceneColor) return false;
     if (mTargetsAllocated && mAllocatedExtent == targets.renderExtent) {
         return true;
     }
@@ -205,22 +207,40 @@ void LabDirectPass::UpdateComputeBindGroups(rhi::IRhiDevice& device, const Rende
     }
 }
 
-void LabDirectPass::OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
-    if (mTargetsAllocated) {
-        DestroyLabTargets(device);
-        EnsureLabTargets(device, targets);
-    }
+void LabDirectPass::OnResize(rhi::IRhiDevice& device, const RenderTargets& /*targets*/, rhi::Format /*outputFormat*/) {
+    // Reallocate lazily in Execute, where failure can abort the frame.
+    if (mTargetsAllocated) DestroyLabTargets(device);
 }
 
 void LabDirectPass::Execute(FrameContext& fc) {
-    if (!mState || !fc.scene || !fc.camera || !fc.targets || !fc.device || !fc.cmd) return;
+    const uint32_t fi = fc.frameIndex;
+    if (!mState || !fc.scene || !fc.camera || !fc.targets || !fc.device || !fc.cmd || fi >= kMaxFramesInFlight) {
+        return fc.Fail("missing Lab state or invalid frame inputs");
+    }
     auto& device = *fc.device;
     auto& cmd = *fc.cmd;
     auto& targets = *fc.targets;
 
-    if (!EnsureLabTargets(device, targets)) return;
+    const auto& objects = fc.scene->GetObjects();
+    const auto& meshes = fc.scene->GetMeshes();
+    if (objects.size() != mState->objects.size()) return fc.Fail("Lab scene and state object counts differ");
+    if (objects.size() > kMaxLabObjects || mState->lights.size() > kMaxLabLights) {
+        return fc.Fail("Lab object or light count exceeds SSBO capacity");
+    }
+    const uint32_t objCount = static_cast<uint32_t>(objects.size());
+    const uint32_t nLights = static_cast<uint32_t>(mState->lights.size());
 
-    const uint32_t fi = fc.frameIndex % kMaxFramesInFlight;
+    // Validate both stages before recording any ID draws.
+    auto* idFrame = GetMappedPassBuffer<IdFrameUboGpu>(device, mIdFrameUbos[fi]);
+    auto* models = GetMappedPassBuffer<glm::mat4>(device, mIdModelSsbos[fi], kMaxLabObjects);
+    auto* compFrame = GetMappedPassBuffer<LabDirectUboGpu>(device, mCompUbos[fi]);
+    auto* gpuObjs = GetMappedPassBuffer<LabObjectGpu>(device, mCompObjSsbos[fi], kMaxLabObjects);
+    auto* gpuLights = GetMappedPassBuffer<LabLightGpu>(device, mCompLightSsbos[fi], kMaxLabLights);
+    if (!idFrame || !models || !compFrame || !gpuObjs || !gpuLights) {
+        return fc.Fail("Lab UBO or SSBO unmapped or undersized");
+    }
+    if (!EnsureLabTargets(device, targets)) return fc.Fail("Lab targets unavailable or incompatible");
+
     const uint32_t rw = targets.renderExtent.width;
     const uint32_t rh = targets.renderExtent.height;
 
@@ -228,20 +248,15 @@ void LabDirectPass::Execute(FrameContext& fc) {
     // Sub-pass A: Rasterize exact uint32 stableId into R32_Uint with depth-equal
     // -------------------------------------------------------------------------
     {
-        IdFrameUboGpu idUbo{};
-        idUbo.viewProjJittered = fc.camera->GetViewProjJittered();
-        device.UpdateBuffer(mIdFrameUbos[fi], &idUbo, sizeof(idUbo));
-
-        const auto& objects = fc.scene->GetObjects();
-        const uint32_t objCount = std::min<uint32_t>(static_cast<uint32_t>(objects.size()), kMaxLabObjects);
-        if (objects.size() > kMaxLabObjects) {
-            MNR_LOG_WARN("LabDirectPass: clamping scene objects from %zu to %u", objects.size(), kMaxLabObjects);
-        }
-        std::vector<glm::mat4> models(std::max(objCount, 1u), glm::mat4(1.0f));
+        idFrame->viewProjJittered = fc.camera->GetViewProjJittered();
+        device.FlushMappedBuffer(mIdFrameUbos[fi], 0, sizeof(*idFrame));
         for (uint32_t i = 0; i < objCount; ++i) {
+            if (objects[i].meshIndex >= meshes.size() || objects[i].stableId != mState->objects[i].stableId) {
+                return fc.Fail("invalid Lab mesh index or mismatched object ID");
+            }
             models[i] = objects[i].model;
         }
-        device.UpdateBuffer(mIdModelSsbos[fi], models.data(), sizeof(glm::mat4) * models.size());
+        if (objCount) device.FlushMappedBuffer(mIdModelSsbos[fi], 0, sizeof(*models) * objCount);
 
         // Ensure G-Buffer depth is in DepthRead state before read-only depth-equal sub-pass
         cmd.TransitionTexture(targets.depth, rhi::ResourceState::DepthRead);
@@ -271,10 +286,8 @@ void LabDirectPass::Execute(FrameContext& fc) {
         cmd.BindGraphicsPipeline(mIdPipeline);
         cmd.BindGroup(0, mIdGroups[fi]);
 
-        const auto& meshes = fc.scene->GetMeshes();
         for (uint32_t i = 0; i < objCount; ++i) {
             const auto& obj = objects[i];
-            if (obj.meshIndex >= meshes.size()) continue;
             const auto& mesh = meshes[obj.meshIndex];
             const uint32_t push[2] = {i, obj.stableId};
             cmd.PushConstants(rhi::ShaderStage::Vertex, 0, sizeof(push), push);
@@ -289,15 +302,7 @@ void LabDirectPass::Execute(FrameContext& fc) {
     // Sub-pass B: FP32 calibrated Lambert direct pass + exact OBB occlusion
     // -------------------------------------------------------------------------
     {
-        const uint32_t nObj = std::min<uint32_t>(static_cast<uint32_t>(mState->objects.size()), kMaxLabObjects);
-        const uint32_t nLights = std::min<uint32_t>(static_cast<uint32_t>(mState->lights.size()), kMaxLabLights);
-        if (mState->objects.size() > kMaxLabObjects || mState->lights.size() > kMaxLabLights) {
-            MNR_LOG_WARN("LabDirectPass: clamping LabState (objs=%zu/%u, lights=%zu/%u)",
-                         mState->objects.size(), kMaxLabObjects, mState->lights.size(), kMaxLabLights);
-        }
-
-        std::vector<LabObjectGpu> gpuObjs(std::max(nObj, 1u));
-        for (uint32_t i = 0; i < nObj; ++i) {
+        for (uint32_t i = 0; i < objCount; ++i) {
             const auto& o = mState->objects[i];
             LabObjectGpu go{};
             const float yawRad = static_cast<float>(o.yawDeg * (3.14159265358979323846 / 180.0));
@@ -315,9 +320,8 @@ void LabDirectPass::Execute(FrameContext& fc) {
                                            0.0f);
             gpuObjs[i] = go;
         }
-        device.UpdateBuffer(mCompObjSsbos[fi], gpuObjs.data(), sizeof(LabObjectGpu) * gpuObjs.size());
+        if (objCount) device.FlushMappedBuffer(mCompObjSsbos[fi], 0, sizeof(*gpuObjs) * objCount);
 
-        std::vector<LabLightGpu> gpuLights(std::max(nLights, 1u));
         for (uint32_t i = 0; i < nLights; ++i) {
             const auto& l = mState->lights[i];
             LabLightGpu gl{};
@@ -333,21 +337,21 @@ void LabDirectPass::Execute(FrameContext& fc) {
             gl.outerCosPad = glm::vec4(static_cast<float>(l.outerCos), 0.0f, 0.0f, 0.0f);
             gpuLights[i] = gl;
         }
-        device.UpdateBuffer(mCompLightSsbos[fi], gpuLights.data(), sizeof(LabLightGpu) * gpuLights.size());
+        if (nLights) device.FlushMappedBuffer(mCompLightSsbos[fi], 0, sizeof(*gpuLights) * nLights);
 
         LabDirectUboGpu ubo{};
         ubo.invViewProj = glm::inverse(fc.camera->GetViewProjJittered());
         ubo.renderSizeInvSize = glm::vec4(
             static_cast<float>(rw), static_cast<float>(rh),
-            1.0f / static_cast<float>(std::max(rw, 1u)),
-            1.0f / static_cast<float>(std::max(rh, 1u)));
+            1.0f / static_cast<float>(rw), 1.0f / static_cast<float>(rh));
         ubo.countsAndMode = glm::uvec4(
-            nObj, nLights,
+            objCount, nLights,
             static_cast<uint32_t>(mInspectMode),
             mUseExactAlbedoById ? 1u : 0u);
         // Tight FP32 ray offsets matching Section 4.4 (origin offset = 1e-4 m, segment end eps = 1e-4 m)
         ubo.params = glm::vec4(1e-4f, 1e-4f, fc.camera->GetNearPlane(), fc.camera->GetFarPlane());
-        device.UpdateBuffer(mCompUbos[fi], &ubo, sizeof(ubo));
+        std::memcpy(compFrame, &ubo, sizeof(ubo));
+        device.FlushMappedBuffer(mCompUbos[fi], 0, sizeof(ubo));
 
         cmd.TransitionTexture(targets.depth, rhi::ResourceState::DepthRead);
         cmd.TransitionTexture(targets.normalRoughness, rhi::ResourceState::ShaderRead);

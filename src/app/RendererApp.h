@@ -9,6 +9,7 @@
 #include "render_graph/RenderGraph.h"
 #include "research/BenchmarkRunner.h"
 #include "research/LabCapture.h"
+#include "research/LabSnapshot.h"
 #include "rhi/Rhi.h"
 #include "scene/Camera.h"
 #include "scene/DynamicGiLab.h"
@@ -53,6 +54,7 @@ struct AppConfig {
     std::string inlineMlpWeightsPath;
     RenderSettings initialSettings;
     LabControls initialLabControls;
+    std::string labSnapshotPath;
     std::string labDumpDir;
     std::vector<uint32_t> labCaptureFrames;
     bool labFixedSingleFrame = false;
@@ -72,6 +74,7 @@ public:
 
     void OnWindowResized(uint32_t width, uint32_t height);
     void RenderFrame();
+    bool HasRenderError() const { return mRenderFailed; }
 
     // Research utilities callable from CLI or mobile triggers
     void StartBenchmark(uint32_t frames, const std::string& outputDir);
@@ -159,9 +162,11 @@ private:
     glm::vec2 mJoystickAxis{0.0f};
     std::string mStatusBanner;
     bool mInitialized = false;
+    bool mRenderFailed = false;
 
     // DynamicGI_Lab deterministic replay & capture state
     LabDefinition mLabDef;
+    std::unique_ptr<LabSnapshot> mLabSnapshot;
     LabControls mLabControls;
     LabState mLabCurrState;
     LabState mLabPrevState;

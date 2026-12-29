@@ -36,6 +36,7 @@ std::vector<PassTiming> ToPassTimings(const std::vector<rhi::ScopeTiming>& src) 
 } // namespace
 
 bool RendererApp::Initialize(const AppConfig& config) {
+    mRenderFailed = false;
     mSettings = config.initialSettings;
     mLabControls = config.initialLabControls;
     mLabDumpDir = config.labDumpDir;
@@ -49,6 +50,25 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mLabCaptureFailed = false;
     mHasLabPrevState = false;
     mHasLabFrozenMeta = false;
+    mLabSnapshot.reset();
+    if (!config.labSnapshotPath.empty()) {
+        if (mSettings.scenePreset != ScenePreset::DynamicGiLab || !config.gltfPath.empty()) return false;
+        mLabSnapshot = std::make_unique<LabSnapshot>();
+        std::string error;
+        if (!LoadLabSnapshot(config.labSnapshotPath, *mLabSnapshot, error)) {
+            MNR_LOG_ERROR("Lab snapshot rejected: %s", error.c_str());
+            return false;
+        }
+        const LabState& st = mLabSnapshot->state;
+        mLabControls.worldSeed = st.worldSeed;
+        mLabControls.caseName = st.caseName;
+        mLabControls.logicalFrame = st.logicalFrame;
+        mLabControls.playing = false;
+        mLabFixedSingleFrame = true;
+        MNR_LOG_INFO("MNR_LAB_SNAPSHOT world=%u frame=%u objects=%zu lights=%zu anchors=%zu queries=%zu",
+                     st.worldSeed, st.logicalFrame, st.objects.size(), st.lights.size(),
+                     mLabSnapshot->anchors.size(), st.probes.size());
+    }
     mIsMobileUi = config.isMobileUi;
     if (mIsMobileUi) {
         mSettings.cameraMode = CameraMode::UEFreeFly;
@@ -437,7 +457,10 @@ bool RendererApp::HandlePendingResizeOrScaleChange() {
 }
 
 void RendererApp::RenderFrame() {
-    if (!mInitialized) return;
+    if (!mInitialized || mRenderFailed || mLabCaptureFailed) return;
+    // Fail closed: no early return may leave the preceding frame eligible for publication.
+    mHasLabFrozenMeta = false;
+    if (!mLabDumpDir.empty()) mLabCaptureFailed = true;
 
     const auto needTexRawCompareRef = [&]() -> bool {
         return (mSettings.texCompressionMode == TextureCompressionMode::Uncompressed) ||
@@ -682,6 +705,7 @@ void RendererApp::RenderFrame() {
         } else {
             MNR_LOG_ERROR("RendererApp::RenderFrame: BeginFrame failed with fatal/device-lost status (%u)",
                           static_cast<unsigned>(beginStatus));
+            mRenderFailed = true;
         }
         return;
     }
@@ -723,13 +747,14 @@ void RendererApp::RenderFrame() {
             mSettings.giMode = GiMode::Off;
         }
 
-        LabState now = EvalLabState(mLabDef, mLabControls.caseName, mLabControls.logicalFrame, &mLabControls);
+        LabState now = mLabSnapshot ? mLabSnapshot->state :
+                       EvalLabState(mLabDef, mLabControls.caseName, mLabControls.logicalFrame, &mLabControls);
         const bool sequentialStep = mHasLabPrevState &&
                                     (mLabPrevState.caseName == now.caseName) &&
                                     (mLabPrevState.worldSeed == now.worldSeed) &&
                                     ((now.logicalFrame == mLabPrevState.logicalFrame + 1) ||
                                      (now.logicalFrame == mLabPrevState.logicalFrame));
-        const bool histReset = mLabFixedSingleFrame || mLabControls.forceColdHistory || !sequentialStep;
+        const bool histReset = mLabSnapshot || mLabFixedSingleFrame || mLabControls.forceColdHistory || !sequentialStep;
         AttachLabPrevState(now, mHasLabPrevState ? &mLabPrevState : nullptr, histReset);
         mScene.ApplyDynamicGiLabState(now);
         if (mLabControls.lockCamera && !mLabControls.hasCustomCamOverride) {
@@ -739,6 +764,8 @@ void RendererApp::RenderFrame() {
                 static_cast<float>(now.camera.fovYDeg),
                 static_cast<float>(now.camera.nearPlane),
                 static_cast<float>(now.camera.farPlane));
+        } else if (histReset) {
+            mCamera.ResetHistory();
         }
         mLabCurrState = std::move(now);
         if (mLabDirectPass) {
@@ -780,6 +807,18 @@ void RendererApp::RenderFrame() {
     mCamera.PrepareFrame(mFrameNumber, mTargets.renderExtent, useJitter);
 
     if (isDynamicGiLab) {
+        // The inverse view basis is authoritative even for a free camera, camera roll, or --cam.
+        auto& pose = mLabCurrState.camera;
+        if (!mLabControls.lockCamera || mLabControls.hasCustomCamOverride) pose.id = "custom";
+        const glm::mat4 basis = glm::transpose(mCamera.GetView());
+        pose.eye = mCamera.GetPosition();
+        pose.target = pose.eye - glm::dvec3(basis[2]);
+        const glm::dvec3 rawUp = glm::dvec3(basis[1]);
+        const double upLen = glm::length(rawUp);
+        pose.up = (upLen > 1e-12) ? (rawUp / upLen) : glm::dvec3(0.0, 1.0, 0.0);
+        pose.fovYDeg = mCamera.GetFovYDeg();
+        pose.nearPlane = mCamera.GetNearPlane();
+        pose.farPlane = mCamera.GetFarPlane();
         mLastLabFrozenMeta.state = mLabCurrState;
         mLastLabFrozenMeta.view = mCamera.GetView();
         mLastLabFrozenMeta.projUnjittered = mCamera.GetProjUnjittered();
@@ -795,7 +834,6 @@ void RendererApp::RenderFrame() {
         mLastLabFrozenMeta.appliedSettings = mSettings;
         mLastLabFrozenMeta.calibrateMode = mLabControls.calibrateMode;
         mLastLabFrozenMeta.useExactAlbedoById = true;
-        mHasLabFrozenMeta = true;
     }
 
     const auto passTimings = ToPassTimings(mDevice->GetProfiler().GetLastTimings());
@@ -984,7 +1022,7 @@ void RendererApp::RenderFrame() {
         tel.labState = isDynamicGiLab ? &mLabCurrState : nullptr;
 
         mUi.BeginFrame(*mDevice, mTargets.displayExtent, dt);
-        mUi.BuildResearchPanel(*mDevice, mSettings, mWeights, tel, &mLabControls);
+        mUi.BuildResearchPanel(*mDevice, mSettings, mWeights, tel, mLabSnapshot ? nullptr : &mLabControls);
     }
 
     FrameContext fc{};
@@ -1023,10 +1061,11 @@ void RendererApp::RenderFrame() {
 
     if (!mGraph.ExecuteAll(fc)) {
         MNR_LOG_ERROR("RendererApp::RenderFrame: RenderGraph aborted mid-frame; cleaning up frame state");
+        if (!mDevice->IsHeadless()) mUi.CancelFrame();
         mDevice->AbortFrame(fi);
-        if (mDevice->NeedsSwapchainRecreate()) {
-            mPendingResize = true;
-        }
+        // Resource layout bookkeeping was advanced while recording an unsubmitted list.
+        // Never retry against that state. A new renderer/device must start fresh.
+        mRenderFailed = true;
         return;
     }
 
@@ -1037,22 +1076,22 @@ void RendererApp::RenderFrame() {
     } else if (endStatus != rhi::FrameStatus::Ready) {
         MNR_LOG_ERROR("RendererApp::RenderFrame: EndFrameAndPresent failed with status (%u)",
                       static_cast<unsigned>(endStatus));
+        mRenderFailed = true;
     }
 
     mTargets.historyIndex = 1 - mTargets.historyIndex;
 
     // DynamicGI_Lab: capture frozen frame and advance logical clock ONLY when GPU submission succeeded
-    if (isDynamicGiLab && endStatus == rhi::FrameStatus::Ready && mLabDirectPass && mHasLabFrozenMeta) {
+    if (isDynamicGiLab && endStatus == rhi::FrameStatus::Ready && mLabDirectPass) {
+        mHasLabFrozenMeta = true;
         if (!mLabDumpDir.empty()) {
             const bool wantImages = (!mLabCaptureFrameSet.empty()) &&
                                     (mLabCaptureFrameSet.count(mLabCurrState.logicalFrame) > 0);
             LabCapturedFrameEntry entry{};
             if (!LabCapture::CaptureFrame(*mDevice, mTargets, *mLabDirectPass, mLastLabFrozenMeta,
-                                          mLabDumpDir, wantImages, &entry)) {
-                mLabCaptureFailed = true;
-            } else {
-                mLabCapturedEntries.push_back(std::move(entry));
-            }
+                                         mLabDumpDir, wantImages, &entry)) return;
+            mLabCapturedEntries.push_back(std::move(entry));
+            mLabCaptureFailed = false;
         }
         if (mLabControls.requestCaptureFrame) {
             mLabControls.requestCaptureFrame = false;
@@ -1063,7 +1102,8 @@ void RendererApp::RenderFrame() {
                 FileSystem::JoinPath(FileSystem::GetWritableDir(), "lab_captures"),
                 frameTag);
             LabCapturedFrameEntry entry{};
-            if (LabCapture::CaptureFrame(*mDevice, mTargets, *mLabDirectPass, mLastLabFrozenMeta,
+            if (LabCapture::BeginRun(capRoot) &&
+                LabCapture::CaptureFrame(*mDevice, mTargets, *mLabDirectPass, mLastLabFrozenMeta,
                                          capRoot, true, &entry) &&
                 LabCapture::WriteManifest(capRoot, mLastLabFrozenMeta, {entry}, "interactive_ui_capture")) {
                 mStatusBanner = "Captured GI Lab frame " + std::to_string(mLabCurrState.logicalFrame) + " -> " + capRoot;

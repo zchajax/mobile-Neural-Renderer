@@ -94,6 +94,7 @@ public:
                             const NeuralWeightBank& weights, const UiTelemetry& telemetry,
                             LabControls* labControls = nullptr);
     void EndFrameAndRender(rhi::IRhiDevice& device, rhi::ICommandList& cmd);
+    void CancelFrame();
 
     // Direct pointer forwarding for iOS (or custom touch platforms without built-in ImGui backend)
     void InjectTouchPointer(float x, float y, bool down);

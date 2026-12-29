@@ -27,6 +27,7 @@ namespace {
 struct AndroidAppState {
     std::unique_ptr<mnr::RendererApp> app;
     bool initialized = false;
+    bool finishing = false;
     uint32_t winWidth = 1920;
     uint32_t winHeight = 1080;
 
@@ -111,6 +112,7 @@ int32_t HandleInputEvent(android_app* androidApp, AInputEvent* event) {
 }
 
 struct AndroidLaunchOverrides {
+    bool valid = true;
     bool hasCustomCam = false;
     glm::vec3 camTarget{0.0f};
     float camDist = 6.0f;
@@ -198,6 +200,22 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
             const std::string labCal = readExtra(intent, midGetStr, "lab_calibrate");
             if (labCal == "0" || labCal == "false") cfg.initialLabControls.calibrateMode = false;
             else if (labCal == "1" || labCal == "true") cfg.initialLabControls.calibrateMode = true;
+
+            const std::string snapshot = readExtra(intent, midGetStr, "lab_snapshot");
+            if (!snapshot.empty()) {
+                // Intent values are untrusted. Accept only an app-local filename, never a path.
+                constexpr const char* allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+                if (scene != "gilab" || !labCase.empty() || !labSeed.empty() || !labFrame.empty() ||
+                    !androidApp->activity->externalDataPath || androidApp->activity->externalDataPath[0] == '\0' ||
+                    snapshot.size() > 96 || snapshot.front() == '.' ||
+                    snapshot.find_first_not_of(allowed) != std::string::npos ||
+                    snapshot.size() <= 6 || snapshot.compare(snapshot.size() - 6, 6, ".mnrgi") != 0) {
+                    MNR_LOG_ERROR("Invalid lab_snapshot launch. Use scene=gilab and a local *.mnrgi filename only.");
+                    outCam.valid = false;
+                } else {
+                    cfg.labSnapshotPath = mnr::FileSystem::JoinPath(androidApp->activity->externalDataPath, snapshot);
+                }
+            }
 
             const std::string texMode = readExtra(intent, midGetStr, "tex_mode");
             if (texMode == "raw" || texMode == "uncompressed") s.texCompressionMode = mnr::TextureCompressionMode::Uncompressed;
@@ -292,7 +310,7 @@ void ApplyIntentLaunchOverrides(android_app* androidApp, mnr::AppConfig& cfg, An
 }
 
 void InitWindowIfReady(android_app* androidApp, AndroidAppState* state) {
-    if (!androidApp->window) return;
+    if (!androidApp->window || state->finishing) return;
     if (state->app) {
         state->app->Shutdown();
         state->app.reset();
@@ -326,6 +344,11 @@ void InitWindowIfReady(android_app* androidApp, AndroidAppState* state) {
     mnr::ApplyMobileQualityPreset(cfg.initialSettings, mnr::MobileQualityPreset::High);
     AndroidLaunchOverrides launchCam{};
     ApplyIntentLaunchOverrides(androidApp, cfg, launchCam);
+    if (!launchCam.valid) {
+        state->finishing = true;
+        ANativeActivity_finish(androidApp->activity);
+        return;
+    }
     cfg.extraPlatformExtensions = {
         VK_KHR_SURFACE_EXTENSION_NAME,
         VK_KHR_ANDROID_SURFACE_EXTENSION_NAME
@@ -343,7 +366,13 @@ void InitWindowIfReady(android_app* androidApp, AndroidAppState* state) {
         return out;
     };
     state->initialized = state->app->Initialize(cfg);
+    if (!state->initialized && !cfg.labSnapshotPath.empty()) {
+        state->finishing = true;
+        ANativeActivity_finish(androidApp->activity);
+    }
     if (state->initialized && launchCam.hasCustomCam) {
+        state->app->GetLabControls().hasCustomCamOverride = true;
+        state->app->GetLabControls().lockCamera = false;
         state->app->GetCamera().SetTarget(launchCam.camTarget, launchCam.camDist,
                                           launchCam.camYaw, launchCam.camPitch);
     }
@@ -439,6 +468,12 @@ void android_main(android_app* androidApp) {
                 }
             }
             state.app->RenderFrame();
+            if (state.app->HasRenderError()) {
+                state.initialized = false;
+                state.finishing = true;
+                ANativeActivity_finish(androidApp->activity);
+                continue;
+            }
             const int postFpsCap = state.app->GetSettings().targetFpsCap;
             if (postFpsCap > 0) {
                 const auto period = std::chrono::nanoseconds(1000000000LL / postFpsCap);

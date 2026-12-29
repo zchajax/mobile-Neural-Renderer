@@ -21,6 +21,7 @@ struct LabCapturedFrameEntry {
     uint64_t worldKey = 0;
     uint64_t viewKey = 0;
     std::string relDir;
+    std::string cameraId;
 };
 
 struct LabFrozenFrameMeta {
@@ -43,7 +44,11 @@ struct LabFrozenFrameMeta {
 
 class LabCapture {
 public:
-    static constexpr uint32_t kSchemaVersion = 1;
+    static constexpr uint32_t kSchemaVersion = 2;
+
+    // Invalidate the old manifest before any fallible work. All three calls are made
+    // on the capture thread with the same runDir. Abort on false; retry via BeginRun.
+    static bool BeginRun(const std::string& runDir);
 
     // Captures state.json + probes.json (always) and optional full GPU image bundle
     // (depth.pfm, normal.pfm, albedo.pfm, motion.pfm, id.u32, direct.pfm, indirect_raw.pfm, lit_linear.pfm).
@@ -56,7 +61,8 @@ public:
                              bool captureImages,
                              LabCapturedFrameEntry* outEntry = nullptr);
 
-    // Atomically writes <runDir>/manifest.json with full frame index and completion marker.
+    // Publishes one entry per successful frame. A final images upgrade replaces the
+    // last probes-only entry in the caller's vector; duplicate entries are invalid.
     static bool WriteManifest(const std::string& runDir,
                               const LabFrozenFrameMeta& lastMeta,
                               const std::vector<LabCapturedFrameEntry>& entries,

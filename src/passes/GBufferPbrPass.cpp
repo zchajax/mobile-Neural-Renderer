@@ -25,6 +25,7 @@ bool GBufferPbrPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& ta
         // Descriptor array placed LAST (binding 11 -> Metal Argument Buffer [[id(11..19)]]) to avoid ID overlap
         d.entries.push_back({11, rhi::BindingType::SampledTexture, Scene::kMaxTextures, rhi::ShaderStage::Fragment});
         mLayout = device.CreateBindGroupLayout(d);
+        if (!mLayout.IsValid()) return false;
     }
 
     // Dedicated contiguous Set 0 layout for NTC-Inline (bindings 0..8, zero sparse Metal [[id(N)]] gaps)
@@ -57,17 +58,20 @@ bool GBufferPbrPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& ta
         mObjectSsbos[i] = device.CreateBuffer({
             sizeof(ObjectGpuData) * kMaxObjects, rhi::BufferUsage::Storage, rhi::MemoryUsage::CpuToGpu, true, "ObjectSSBO"
         });
+        if (!GetMappedPassBuffer<ObjectGpuData>(device, mObjectSsbos[i], kMaxObjects)) return false;
         using E = rhi::BindGroupEntry;
         for (uint32_t v = 0; v < kViewSlots; ++v) {
             mFrameUbos[i][v] = device.CreateBuffer({
                 sizeof(FrameUniformsGpu), rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true,
                 v == 0 ? "FrameUBO_Main" : "FrameUBO_Ref"
             });
+            if (!GetMappedPassBuffer<FrameUniformsGpu>(device, mFrameUbos[i][v])) return false;
             const std::vector<E> commonBufs = {
                 E::Uniform(0, mFrameUbos[i][v], sizeof(FrameUniformsGpu)),
                 E::StorageBuf(1, mObjectSsbos[i], sizeof(ObjectGpuData) * kMaxObjects),
             };
             mGroups[i][v] = device.CreateBindGroup({mLayout, commonBufs, "GBufferSet0Group"});
+            if (!mGroups[i][v].IsValid()) return false;
             mNtcInlineSet0Groups[i][v] = device.CreateBindGroup({mNtcInlineSet0Layout, commonBufs, "GBufferNtcInlineSet0Group"});
         }
     }
@@ -200,10 +204,26 @@ void GBufferPbrPass::OnResize(rhi::IRhiDevice& device, const RenderTargets& targ
 }
 
 void GBufferPbrPass::Execute(FrameContext& fc) {
+    const uint32_t fi = fc.frameIndex;
+    const uint32_t vi = static_cast<uint32_t>(fc.viewRole);
+    if (!fc.device || !fc.cmd || !fc.targets || !fc.scene || !fc.camera ||
+        fi >= kMaxFramesInFlight || vi >= kViewSlots) {
+        return fc.Fail("invalid G-buffer frame or view");
+    }
     const bool forceReference = (fc.viewRole == RenderViewRole::TexCompareRef);
-    const uint32_t vi = forceReference ? 1u : 0u;
     auto& targets = *fc.targets;
-    const uint32_t fi = fc.frameIndex % kMaxFramesInFlight;
+    if (!targets.renderExtent.width || !targets.renderExtent.height ||
+        !targets.displayExtent.width || !targets.displayExtent.height ||
+        !targets.sceneColor || !targets.albedo || !targets.normalRoughness || !targets.motionVectors || !targets.depth) {
+        return fc.Fail("invalid G-buffer targets or extent");
+    }
+    const auto& objs = fc.scene->GetObjects();
+    const auto& meshes = fc.scene->GetMeshes();
+    if (objs.size() > kMaxObjects) return fc.Fail("G-buffer object count exceeds SSBO capacity");
+    const uint32_t objCount = static_cast<uint32_t>(objs.size());
+    auto* frame = GetMappedPassBuffer<FrameUniformsGpu>(*fc.device, mFrameUbos[fi][vi]);
+    auto* dstObjs = GetMappedPassBuffer<ObjectGpuData>(*fc.device, mObjectSsbos[fi], kMaxObjects);
+    if (!frame || !dstObjs) return fc.Fail("G-buffer frame UBO or object SSBO unmapped or undersized");
 
     FrameUniformsGpu ubo{};
     ubo.viewProjJittered = fc.camera->GetViewProjJittered();
@@ -228,14 +248,14 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
     bool shadowsOn = fc.settings && fc.settings->enableShadows;
     ubo.mipAndSceneParams = glm::vec4(
         mipBias,
-        fc.scene ? fc.scene->GetLightingProfile() : 0.0f,
+        fc.scene->GetLightingProfile(),
         shadowsOn ? 1.0f : 0.0f,
         fc.settings ? fc.settings->shadowBias : 0.0025f);
     float ambientScale = 1.0f;
     if (fc.settings) {
         if (fc.settings->giMode == GiMode::Off) {
             ambientScale = 0.0f;
-        } else if (fc.settings->giMode == GiMode::NeuralGi && fc.scene) {
+        } else if (fc.settings->giMode == GiMode::NeuralGi) {
             const ScenePreset sp = fc.scene->GetPreset();
             if (sp == ScenePreset::CornellBox_GI || sp == ScenePreset::SponzaAtrium_MultiLight) {
                 ambientScale = 0.0f;
@@ -249,7 +269,7 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
     ubo.sunColorAndHour = glm::vec4(targets.sunRadiance, targets.effectiveTodHour);
     ubo.skyColorAndFactor = glm::vec4(targets.skyRadiance,
                                       (fc.settings && fc.settings->enableTod) ? 1.0f : 0.0f);
-    const bool inTexLab = fc.scene && fc.scene->HasPbrLabMaterials();
+    const bool inTexLab = fc.scene->HasPbrLabMaterials();
     const bool refPbrReady = inTexLab && fc.scene->IsReferencePbrResident();
     const bool texSplitActive = refPbrReady && fc.settings && fc.settings->texSplitCompare &&
                                 (fc.settings->debugView == DebugViewMode::SplitCompare);
@@ -260,14 +280,15 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
         fc.settings ? fc.settings->splitPosition : 0.5f,
         texErrActive ? 1.0f : 0.0f,
         fc.settings ? fc.settings->normalMapStrength : 1.0f);
-    fc.device->UpdateBuffer(mFrameUbos[fi][vi], &ubo, sizeof(ubo));
+    std::memcpy(frame, &ubo, sizeof(ubo));
+    fc.device->FlushMappedBuffer(mFrameUbos[fi][vi], 0, sizeof(ubo));
 
     // Upload per-object transform & material SSBO
-    const auto& objs = fc.scene->GetObjects();
-    uint32_t objCount = static_cast<uint32_t>(std::min<size_t>(objs.size(), kMaxObjects));
-    auto* dstObjs = static_cast<ObjectGpuData*>(fc.device->GetBufferMappedPtr(mObjectSsbos[fi]));
     const uint32_t ntcMatCount = static_cast<uint32_t>(std::max<size_t>(fc.scene->GetNtcDecoder().GetMaterialCount(), 1u));
     for (uint32_t i = 0; i < objCount; ++i) {
+        if (objs[i].meshIndex >= meshes.size()) return fc.Fail("G-buffer mesh index out of range");
+        const auto& mesh = meshes[objs[i].meshIndex];
+        if (!mesh.vertexBuffer || !mesh.indexBuffer) return fc.Fail("missing G-buffer mesh buffers");
         dstObjs[i].model = objs[i].model;
         dstObjs[i].prevModel = objs[i].prevModel;
         dstObjs[i].baseColor = objs[i].material.baseColor;
@@ -277,7 +298,7 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
                                   objs[i].material.normalStrength,
                                   static_cast<float>(ntcMatCount), 0.0f};
     }
-    fc.device->FlushMappedBuffer(mObjectSsbos[fi], 0, sizeof(ObjectGpuData) * objCount);
+    if (objCount) fc.device->FlushMappedBuffer(mObjectSsbos[fi], 0, sizeof(ObjectGpuData) * objCount);
 
     rhi::RenderPassBeginDesc rp{};
     rp.extent = targets.renderExtent;
@@ -299,16 +320,10 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
         0.0f, false, rhi::ResourceState::ShaderRead
     };
 
-    fc.cmd->BeginRenderPass(rp);
-    fc.cmd->SetViewport({0.0f, 0.0f,
-                         static_cast<float>(targets.renderExtent.width),
-                         static_cast<float>(targets.renderExtent.height), 0.0f, 1.0f});
-    fc.cmd->SetScissor({{0, 0}, targets.renderExtent});
-
     rhi::PipelineHandle activePipe = mPipeline;
     rhi::BindGroupHandle inlineGroup;
     const bool wantNtcInline =
-        !forceReference && fc.scene && fc.scene->HasPbrLabMaterials() &&
+        !forceReference && inTexLab &&
         fc.scene->GetActiveTexCompressionMode() == TextureCompressionMode::NtcInline &&
         mNtcInlineQualityBound;
     if (wantNtcInline) {
@@ -326,20 +341,26 @@ void GBufferPbrPass::Execute(FrameContext& fc) {
             activePipe = mNtcInlineFp32Pipeline;
             inlineGroup = mNtcInlineGroupQuality;
         }
+        if (activePipe != mPipeline && (!inlineGroup || !mNtcInlineSet0Groups[fi][vi])) {
+            return fc.Fail("missing NTC-inline G-buffer bindings");
+        }
     }
 
+    fc.cmd->BeginRenderPass(rp);
+    fc.cmd->SetViewport({0.0f, 0.0f,
+                         static_cast<float>(targets.renderExtent.width),
+                         static_cast<float>(targets.renderExtent.height), 0.0f, 1.0f});
+    fc.cmd->SetScissor({{0, 0}, targets.renderExtent});
     fc.cmd->BindGraphicsPipeline(activePipe);
     fc.cmd->BindGroup(0, inlineGroup.IsValid() ? mNtcInlineSet0Groups[fi][vi] : mGroups[fi][vi]);
     if (inlineGroup.IsValid()) {
         fc.cmd->BindGroup(1, inlineGroup);
     }
 
-    const auto& meshes = fc.scene->GetMeshes();
     for (uint32_t i = 0; i < objCount; ++i) {
         const auto& obj = objs[i];
         // Translucent meshes are rendered in Forward TranslucentPass after Opaque GBuffer
         if (obj.material.baseColor.a < 0.99f) continue;
-        if (obj.meshIndex >= meshes.size()) continue;
         const auto& mesh = meshes[obj.meshIndex];
 
         const uint32_t pushVals[2] = {i, forceReference ? 1u : 0u};

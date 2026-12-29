@@ -25,6 +25,7 @@ void RenderGraph::ResizeAll(rhi::IRhiDevice& device, const RenderTargets& target
 
 void RenderGraph::PreFrameAll(FrameContext& fc) {
     for (auto& p : mPasses) {
+        if (fc.Failed()) break;
         // Notify host-sync / async NPU passes (even when disabled) so enabled -> disabled transitions flush cleanly.
         if (IHostSyncPass* hs = p->GetHostSyncInterface()) {
             hs->OnPreFrame(fc);
@@ -33,43 +34,48 @@ void RenderGraph::PreFrameAll(FrameContext& fc) {
 }
 
 bool RenderGraph::ExecuteAll(FrameContext& fc) {
+    const char* passName = "frame setup";
+    if (!fc.device || !fc.cmd || fc.frameIndex >= kMaxFramesInFlight) {
+        fc.Fail("invalid device, command list or frame slot");
+    } else if (!fc.backbufferTexture.IsValid() || fc.backbufferIndex >= fc.device->GetSwapchainImageCount()) {
+        fc.Fail("invalid backbuffer");
+    }
+
     for (auto& p : mPasses) {
+        if (fc.Failed()) break;
         if (!p->IsEnabled(fc)) continue;
 
-        if (IHostSyncPass* hs = p->GetHostSyncInterface(); hs && hs->NeedsHostSync(fc) && fc.flushAndRestartCmdFn) {
-            std::string packLabel = std::string(p->GetName()) + " [Pack]";
-            fc.cmd->BeginDebugLabel(packLabel.c_str(), p->GetDebugColor());
-            uint32_t sPack = fc.cmd->BeginTimestampScope(fc.frameIndex, packLabel);
-            hs->RecordPreHostSync(fc);
-            fc.cmd->EndTimestampScope(fc.frameIndex, sPack);
+        passName = p->GetName();
+        const auto record = [&](const std::string& label, auto execute) {
+            fc.cmd->BeginDebugLabel(label.c_str(), p->GetDebugColor());
+            const uint32_t scope = fc.cmd->BeginTimestampScope(fc.frameIndex, label);
+            execute();
+            fc.cmd->EndTimestampScope(fc.frameIndex, scope);
             fc.cmd->EndDebugLabel();
+        };
 
-            // Submit GPU work up to Pack, wait fence, execute NPU/ONNX synchronously, then continue command list
-            bool preBatchCompleted = false;
-            if (!fc.flushAndRestartCmdFn(&preBatchCompleted)) {
-                MNR_LOG_ERROR("RenderGraph: mid-frame GPU flush failed before host sync in pass '%s' (preBatchCompleted=%d); aborting frame.",
-                              p->GetName(), preBatchCompleted ? 1 : 0);
-                hs->OnHostSyncFlushFailed(fc, preBatchCompleted);
-                return false;
-            }
-            hs->ExecuteHostSync(fc);
-
-            std::string applyLabel = std::string(p->GetName()) + " [Apply]";
-            fc.cmd->BeginDebugLabel(applyLabel.c_str(), p->GetDebugColor());
-            uint32_t sApply = fc.cmd->BeginTimestampScope(fc.frameIndex, applyLabel);
-            hs->RecordPostHostSync(fc);
-            fc.cmd->EndTimestampScope(fc.frameIndex, sApply);
-            fc.cmd->EndDebugLabel();
+        IHostSyncPass* hs = p->GetHostSyncInterface();
+        if (!hs || !hs->NeedsHostSync(fc) || !fc.flushAndRestartCmdFn) {
+            record(passName, [&] { p->Execute(fc); });
             continue;
         }
 
-        fc.cmd->BeginDebugLabel(p->GetName(), p->GetDebugColor());
-        uint32_t scope = fc.cmd->BeginTimestampScope(fc.frameIndex, p->GetName());
+        record(std::string(passName) + " [Pack]", [&] { hs->RecordPreHostSync(fc); });
+        // A failed Pack was never submitted; restore pre-batch ownership just as on a failed flush.
+        bool preBatchCompleted = false;
+        if (fc.Failed() || !fc.flushAndRestartCmdFn(&preBatchCompleted)) {
+            fc.Fail(preBatchCompleted ? "command list restart failed after GPU flush" : "pre-host GPU flush failed");
+            hs->OnHostSyncFlushFailed(fc, preBatchCompleted);
+            break;
+        }
+        hs->ExecuteHostSync(fc);
+        if (fc.Failed()) break;
+        record(std::string(passName) + " [Apply]", [&] { hs->RecordPostHostSync(fc); });
+    }
 
-        p->Execute(fc);
-
-        fc.cmd->EndTimestampScope(fc.frameIndex, scope);
-        fc.cmd->EndDebugLabel();
+    if (fc.Failed()) {
+        MNR_LOG_ERROR("RenderGraph: '%s' failed: %s", passName, fc.failureReason.c_str());
+        return false;
     }
     return true;
 }

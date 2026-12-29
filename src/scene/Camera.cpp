@@ -10,7 +10,7 @@ Camera::Camera() {
 }
 
 void Camera::SetAspect(float aspect) {
-    if (aspect > 0.01f) mAspect = aspect;
+    if (aspect > 0.0f && std::isfinite(aspect)) mAspect = aspect;
 }
 
 glm::vec3 Camera::GetForward() const {

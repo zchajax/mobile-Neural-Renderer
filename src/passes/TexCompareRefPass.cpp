@@ -33,20 +33,17 @@ void TexCompareRefPass::Execute(FrameContext& fc) {
     refFc.viewRole = RenderViewRole::TexCompareRef;
     refFc.allowHistoryWrite = false;
 
-    if (mGBufferPass) {
-        fc.cmd->BeginDebugLabel("TexCompareRef/GBuffer", {0.55f, 0.40f, 0.85f, 1.0f});
-        mGBufferPass->Execute(refFc);
+    const auto record = [&](IRenderPass* pass, const char* label) {
+        if (!pass || !pass->IsEnabled(refFc)) return true;
+        fc.cmd->BeginDebugLabel(label, {0.55f, 0.40f, 0.85f, 1.0f});
+        pass->Execute(refFc);
         fc.cmd->EndDebugLabel();
-    }
-    if (mGtaoPass && mGtaoPass->IsEnabled(refFc)) {
-        fc.cmd->BeginDebugLabel("TexCompareRef/GTAO", {0.55f, 0.40f, 0.85f, 1.0f});
-        mGtaoPass->Execute(refFc);
-        fc.cmd->EndDebugLabel();
-    }
-    if (mIblPass && mIblPass->IsEnabled(refFc)) {
-        fc.cmd->BeginDebugLabel("TexCompareRef/IBL", {0.55f, 0.40f, 0.85f, 1.0f});
-        mIblPass->Execute(refFc);
-        fc.cmd->EndDebugLabel();
+        return !refFc.Failed();
+    };
+    if (!record(mGBufferPass, "TexCompareRef/GBuffer") ||
+        !record(mGtaoPass, "TexCompareRef/GTAO") ||
+        !record(mIblPass, "TexCompareRef/IBL")) {
+        return fc.Fail(refFc.failureReason);
     }
 
     fc.cmd->CopyTexture(targets.sceneColor, targets.referenceColor, targets.renderExtent);

@@ -663,6 +663,10 @@ uint64_t ComputeLabWorldKey(const LabState& state) {
     uint32_t nLight = static_cast<uint32_t>(state.lights.size());
     HashBytes(h, &nLight, sizeof(nLight));
     for (const auto& l : state.lights) {
+        // A renamed light selects a different per-light random stream. Prefix the UTF-8 byte count.
+        const uint32_t idBytes = static_cast<uint32_t>(l.stableId.size());
+        HashBytes(h, &idBytes, sizeof(idBytes));
+        HashBytes(h, l.stableId.data(), idBytes);
         uint32_t lt = static_cast<uint32_t>(l.type);
         HashBytes(h, &lt, sizeof(lt));
         HashVec3(h, l.position);
@@ -675,14 +679,19 @@ uint64_t ComputeLabWorldKey(const LabState& state) {
     return h;
 }
 
-uint64_t ComputeLabViewKey(const LabCameraSpec& cam, uint32_t width, uint32_t height) {
+uint64_t ComputeLabViewKey(const glm::mat4& view, const glm::mat4& projJittered,
+                           uint32_t width, uint32_t height) {
     uint64_t h = 14695981039346656037ULL;
-    HashVec3(h, cam.eye);
-    HashVec3(h, cam.target);
-    HashVec3(h, cam.up);
-    HashQuantizedDouble(h, cam.fovYDeg);
-    HashQuantizedDouble(h, cam.nearPlane);
-    HashQuantizedDouble(h, cam.farPlane);
+    for (const auto* matrix : {&view, &projJittered}) {
+        for (int row = 0; row < 4; ++row) {
+            for (int col = 0; col < 4; ++col) {
+                // JSON readers may parse "-0" as integer zero. Hash in the exported row order.
+                const float v = (*matrix)[col][row];
+                const float canonical = v == 0.0f ? 0.0f : v;
+                HashBytes(h, &canonical, sizeof(canonical));
+            }
+        }
+    }
     HashBytes(h, &width, sizeof(width));
     HashBytes(h, &height, sizeof(height));
     return h;
@@ -801,6 +810,24 @@ bool RunDynamicGiLabCpuSelfTest(std::string* outReport) {
     check("pan worldKey constant & spot f60 analytic D",
           sPan0.worldKey == sPan90.worldKey && glm::length(sPan0.camera.eye - sPan90.camera.eye) > 1.0 && spotOk,
           "spot=(" + std::to_string(dSpot.directD.r) + "," + std::to_string(dSpot.directD.g) + "," + std::to_string(dSpot.directD.b) + ")");
+
+    // Schema 2 golden vectors, also checked by python/gi_lab/test_capture.py.
+    LabState renamed = s60;
+    if (!renamed.lights.empty()) renamed.lights.front().stableId = "L1";
+    check("worldKey includes stable light ID",
+          s60.worldKey == 0x7546a43c8cff347dULL && ComputeLabWorldKey(renamed) == 0xe1bfbd47273c6f7eULL,
+          "door f60 L0 vs L1");
+    glm::mat4 view(1.0f), proj(0.0f);
+    view[3][0] = -2.5f;
+    view[0][2] = -0.0f;
+    proj[0][0] = 1.25f;
+    proj[1][1] = -2.0f;
+    proj[2] = glm::vec4(0.125f, -0.25f, 0.125f, -1.0f);
+    proj[3][2] = 0.25f;
+    const uint64_t key = ComputeLabViewKey(view, proj, 321, 181);
+    check("viewKey row-major FP32 + render extent",
+          key == 0x32f6c09e06e4b6baULL && key != ComputeLabViewKey(view, proj, 320, 181),
+          "signed zero, translation, jitter, odd extent");
 
     if (outReport) *outReport = log.str();
     return allOk;

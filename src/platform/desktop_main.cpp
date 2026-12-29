@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -68,6 +69,7 @@ void PrintHelp() {
         "  --lab-case <name>       DynamicGI_Lab case (door, black, off-open, off-closed, pan, maze, maze-closed, power, door-step, ...)\n"
         "  --lab-seed <uint>       DynamicGI_Lab world seed (default 0 = room_v1)\n"
         "  --lab-frame <f>         DynamicGI_Lab fixed cold-start frame (requires --frames 1)\n"
+        "  --lab-snapshot <file>   Replay a frozen MNRGI world instead of --lab-case/seed/frame\n"
         "  --lab-solver <none>     DynamicGI_Lab GI solver (default none)\n"
         "  --lab-calibrate         Enforce calibrated DynamicGI_Lab pure-Lambert lighting switches\n"
         "  --lab-dump <dir>        Write DynamicGI_Lab run directory (manifest.json + frames/)\n"
@@ -131,6 +133,7 @@ int main(int argc, char** argv) {
     bool hasExplicitFrames = false;
     bool hasZeroDimRequest = false;
     bool runLabSelfTest = false;
+    bool hasLabScript = false;
     struct ScheduledTodJump { uint32_t frame; float hour; };
     std::vector<ScheduledTodJump> todJumps;
 
@@ -197,6 +200,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         } else if (a == "--lab-case") {
+            hasLabScript = true;
             std::string lc = nextArg();
             if (!mnr::IsValidLabCaseName(lc)) {
                 MNR_LOG_ERROR("Unknown --lab-case '%s'.", lc.c_str());
@@ -204,6 +208,7 @@ int main(int argc, char** argv) {
             }
             cfg.initialLabControls.caseName = lc;
         } else if (a == "--lab-seed") {
+            hasLabScript = true;
             std::string ls = nextArg();
             uint32_t v = 0;
             if (!parseStrictU32(ls, v)) {
@@ -212,6 +217,7 @@ int main(int argc, char** argv) {
             }
             cfg.initialLabControls.worldSeed = v;
         } else if (a == "--lab-frame") {
+            hasLabScript = true;
             std::string lf = nextArg();
             uint32_t v = 0;
             if (!parseStrictU32(lf, v)) {
@@ -222,6 +228,13 @@ int main(int argc, char** argv) {
             cfg.initialLabControls.logicalFrame = v;
             cfg.initialLabControls.forceColdHistory = true;
             cfg.initialLabControls.playing = false;
+        } else if (a == "--lab-snapshot") {
+            if (!cfg.labSnapshotPath.empty()) return 1;
+            cfg.labSnapshotPath = nextArg();
+            if (cfg.labSnapshotPath.empty() || cfg.labSnapshotPath.rfind("--", 0) == 0) {
+                MNR_LOG_ERROR("--lab-snapshot requires a file path.");
+                return 1;
+            }
         } else if (a == "--lab-solver") {
             std::string sl = nextArg();
             mnr::LabSolverMode sm = mnr::LabSolverMode::None;
@@ -233,8 +246,9 @@ int main(int argc, char** argv) {
         } else if (a == "--lab-calibrate") {
             cfg.initialLabControls.calibrateMode = true;
         } else if (a == "--lab-dump") {
+            if (!cfg.labDumpDir.empty()) return 1;
             cfg.labDumpDir = nextArg();
-            if (cfg.labDumpDir.empty()) {
+            if (cfg.labDumpDir.empty() || cfg.labDumpDir.rfind("--", 0) == 0) {
                 MNR_LOG_ERROR("--lab-dump requires a directory path");
                 return 1;
             }
@@ -382,14 +396,19 @@ int main(int argc, char** argv) {
             // Optional research viewpoint override: tx,ty,tz,dist,yawDeg,pitchDeg
             std::string s = nextArg();
             float vals[6] = {0, 0, 0, 6, 0, 0};
-            if (std::sscanf(s.c_str(), "%f,%f,%f,%f,%f,%f",
-                            &vals[0], &vals[1], &vals[2], &vals[3], &vals[4], &vals[5]) == 6) {
-                hasCustomCam = true;
-                camTarget = {vals[0], vals[1], vals[2]};
-                camDist = vals[3];
-                camYaw = vals[4];
-                camPitch = vals[5];
+            char trailing;
+            if (std::sscanf(s.c_str(), "%f,%f,%f,%f,%f,%f %c",
+                            &vals[0], &vals[1], &vals[2], &vals[3], &vals[4], &vals[5], &trailing) != 6 ||
+                vals[3] <= 0.05f) {
+                MNR_LOG_ERROR("Invalid --cam: expected tx,ty,tz,dist,yaw,pitch with dist > 0.05");
+                return 1;
             }
+            for (float v : vals) if (!std::isfinite(v)) return 1;
+            hasCustomCam = true;
+            camTarget = {vals[0], vals[1], vals[2]};
+            camDist = vals[3];
+            camYaw = vals[4];
+            camPitch = vals[5];
         }
         else if (a == "--mode") {
             std::string m = nextArg();
@@ -417,6 +436,28 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bool lab = cfg.initialSettings.scenePreset == mnr::ScenePreset::DynamicGiLab;
+    if (!cfg.labDumpDir.empty()) {
+        if (!lab || !mnr::LabCapture::BeginRun(cfg.labDumpDir)) {
+            MNR_LOG_ERROR("--lab-dump requires --scene gilab and a writable capture directory.");
+            return 1;
+        }
+        if (runLabSelfTest || !exportGiLayoutPath.empty() || !cfg.gltfPath.empty()) {
+            MNR_LOG_ERROR("--lab-dump is incompatible with self-test, --gltf or layout export.");
+            return 1;
+        }
+    } else if (!cfg.labCaptureFrames.empty()) {
+        MNR_LOG_ERROR("--lab-capture requires --lab-dump.");
+        return 1;
+    }
+    if (!cfg.labSnapshotPath.empty()) {
+        if (!lab || hasLabScript || runLabSelfTest || !exportGiLayoutPath.empty() || !cfg.gltfPath.empty()) {
+            MNR_LOG_ERROR("--lab-snapshot requires --scene gilab without a case/seed/frame, self-test, glTF or layout export.");
+            return 1;
+        }
+        // The same cold pose can be timed repeatedly but only published once.
+        cfg.labFixedSingleFrame = !cfg.labDumpDir.empty();
+    }
     if (runLabSelfTest) {
         std::string report;
         bool ok = mnr::RunDynamicGiLabCpuSelfTest(&report);
@@ -432,14 +473,10 @@ int main(int argc, char** argv) {
 
     if (cfg.labFixedSingleFrame) {
         if (hasExplicitFrames && maxFrames != 1) {
-            MNR_LOG_ERROR("--lab-frame requires --frames 1 (got --frames %u).", maxFrames);
+            MNR_LOG_ERROR("A fixed Lab capture requires --frames 1 (got --frames %u).", maxFrames);
             return 1;
         }
         maxFrames = 1;
-    }
-    if (!cfg.labDumpDir.empty() && cfg.initialSettings.scenePreset != mnr::ScenePreset::DynamicGiLab) {
-        MNR_LOG_ERROR("--lab-dump requires --scene gilab.");
-        return 1;
     }
 
     if (cfg.headless && maxFrames == 0) {
@@ -711,24 +748,26 @@ int main(int argc, char** argv) {
         }
 
         app.RenderFrame();
+        if (app.HasRenderError() || app.HasLabCaptureError()) break;
         ++renderedFrames;
 
         if (!benchmarkDir.empty() && app.IsBenchmarkFinished()) break;
         if (maxFrames > 0 && renderedFrames >= maxFrames) break;
     }
 
-    bool exitOk = true;
-    if (!cfg.labDumpDir.empty()) {
-        if (!app.FinalizeLabCapture()) {
+    bool exitOk = !app.HasRenderError() && !app.HasLabCaptureError();
+    if (exitOk && !cfg.labDumpDir.empty()) {
+        if (maxFrames && renderedFrames != maxFrames) exitOk = false;
+        else if (!app.FinalizeLabCapture()) {
             exitOk = false;
         }
     }
-    if (!dumpDatasetDir.empty()) {
+    if (exitOk && !dumpDatasetDir.empty()) {
         if (!app.DumpDataset(dumpDatasetDir)) {
             exitOk = false;
         }
     }
-    if (!screenshotPath.empty()) {
+    if (exitOk && !screenshotPath.empty()) {
         if (!app.SaveScreenshot(screenshotPath)) {
             exitOk = false;
         }

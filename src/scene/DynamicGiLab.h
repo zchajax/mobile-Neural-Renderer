@@ -180,9 +180,11 @@ LabProbeDirectResult EvalLabDirectAtPoint(const LabState& state, const glm::dvec
 // Checks whether a world point is inside any enabled solid box (used to reject invalid manual edits).
 bool IsPointInsideAnyLabObject(const LabState& state, const glm::dvec3& pos, double margin = 1e-3);
 
-// Computes FNV-1a 64-bit hashes for worldKey / viewKey / sampleKey.
+// Capture schema 2: FNV-1a 64 over little-endian fields. World includes stable light IDs.
 uint64_t ComputeLabWorldKey(const LabState& state);
-uint64_t ComputeLabViewKey(const LabCameraSpec& cam, uint32_t width, uint32_t height);
+// Actual rendered matrices (row-major FP32, signed zero canonicalized), then render extent.
+uint64_t ComputeLabViewKey(const glm::mat4& view, const glm::mat4& projJittered,
+                           uint32_t width, uint32_t height);
 
 // Runs all Section 4.2 & 5.1 CPU unit assertions (11 boxes, exact door z, switch frames, D values, black, maze, spot).
 bool RunDynamicGiLabCpuSelfTest(std::string* outReport = nullptr);

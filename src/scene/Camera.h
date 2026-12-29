@@ -38,6 +38,7 @@ public:
     void UpdateAutoOrbit(float dt, float speedDegPerSec = 18.0f);
     void SetDeterministicFrame(uint32_t frameIdx, uint32_t totalFrames);
 
+    void ResetHistory() { mFirstFrame = true; }
     // Must be called once per rendered frame before building UBO
     void PrepareFrame(uint64_t frameNumber, rhi::Extent2D renderExtent, bool enableJitter);
 

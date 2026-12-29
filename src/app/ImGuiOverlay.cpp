@@ -1080,6 +1080,12 @@ void ImGuiOverlay::EndFrameAndRender(rhi::IRhiDevice& device, rhi::ICommandList&
 #endif
 }
 
+void ImGuiOverlay::CancelFrame() {
+#if defined(MNR_ENABLE_IMGUI)
+    if (mInitialized) ImGui::EndFrame();
+#endif
+}
+
 bool ImGuiOverlay::WantCaptureMouse() const {
 #if defined(MNR_ENABLE_IMGUI)
     return mInitialized && ImGui::GetIO().WantCaptureMouse;
