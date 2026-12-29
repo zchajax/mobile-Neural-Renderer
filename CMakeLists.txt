@@ -20,9 +20,13 @@ else()
     set(MNR_MOBILE OFF)
 endif()
 
+if(MNR_PLATFORM_IOS)
+    enable_language(OBJCXX)
+endif()
+
 option(MNR_ENABLE_VALIDATION "Enable Vulkan validation layers in Debug builds when available" ON)
 option(MNR_ENABLE_IMGUI "Enable ImGui research control overlay" ON)
-option(MNR_COMPILE_SHADERS "Compile GLSL shaders to SPIR-V at build time" ON)
+option(MNR_COMPILE_SHADERS "Compile HLSL shaders to SPIR-V 1.1 & MSL 2.4 at build time" ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
@@ -33,11 +37,7 @@ include(Shaders)
 set(MNR_CORE_SOURCES
     src/core/Log.cpp
     src/core/FileSystem.cpp
-    src/rhi/VulkanContext.cpp
-    src/rhi/VulkanSwapchain.cpp
-    src/rhi/VulkanResources.cpp
-    src/rhi/VulkanPipeline.cpp
-    src/rhi/GpuProfiler.cpp
+    src/rhi/RhiTypes.cpp
     src/render_graph/RenderGraph.cpp
     src/scene/Camera.cpp
     src/scene/Scene.cpp
@@ -70,14 +70,22 @@ if(MNR_ENABLE_IMGUI)
 endif()
 
 if(MNR_PLATFORM_IOS)
-    enable_language(OBJCXX)
     option(MNR_ENABLE_COREML "Enable Apple CoreML ANE zero-copy runtime on iOS" ON)
-    list(APPEND MNR_CORE_SOURCES src/rhi/IosSharedSurface.mm)
-    set_source_files_properties(src/rhi/IosSharedSurface.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    list(APPEND MNR_CORE_SOURCES src/rhi/MetalRhi.mm)
+    set_source_files_properties(src/rhi/MetalRhi.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     if(MNR_ENABLE_COREML)
         list(APPEND MNR_CORE_SOURCES src/neural/AppleCoreMlRuntime.mm)
         set_source_files_properties(src/neural/AppleCoreMlRuntime.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     endif()
+else()
+    list(APPEND MNR_CORE_SOURCES
+        src/rhi/VulkanContext.cpp
+        src/rhi/VulkanSwapchain.cpp
+        src/rhi/VulkanResources.cpp
+        src/rhi/VulkanPipeline.cpp
+        src/rhi/VulkanRhi.cpp
+        src/rhi/GpuProfiler.cpp
+    )
 endif()
 
 add_library(mnr_core STATIC ${MNR_CORE_SOURCES})
@@ -90,6 +98,7 @@ target_compile_definitions(mnr_core PUBLIC
     GLM_FORCE_RADIANS
     GLM_FORCE_DEPTH_ZERO_TO_ONE
     GLM_ENABLE_EXPERIMENTAL
+    $<$<NOT:$<BOOL:${MNR_PLATFORM_IOS}>>:MNR_ENABLE_VULKAN=1>
     $<$<NOT:$<BOOL:${MNR_PLATFORM_IOS}>>:VK_NO_PROTOTYPES>
     $<$<BOOL:${MNR_PLATFORM_DESKTOP}>:MNR_PLATFORM_DESKTOP=1>
     $<$<BOOL:${MNR_PLATFORM_ANDROID}>:MNR_PLATFORM_ANDROID=1>
@@ -106,13 +115,18 @@ else()
 endif()
 
 target_link_libraries(mnr_core PUBLIC
-    Vulkan::Headers
-    volk_headers
-    vma_lib
     glm::glm
     cgltf_lib
     stb_lib
 )
+
+if(NOT MNR_PLATFORM_IOS)
+    target_link_libraries(mnr_core PUBLIC
+        Vulkan::Headers
+        volk_headers
+        vma_lib
+    )
+endif()
 
 if(MNR_ENABLE_IMGUI)
     target_link_libraries(mnr_core PUBLIC imgui_lib)
@@ -147,20 +161,27 @@ elseif(MNR_PLATFORM_ANDROID)
         target_compile_definitions(mnr_core PUBLIC MNR_ENABLE_QNN=1)
     endif()
 elseif(MNR_PLATFORM_IOS)
-    # MoltenVK is linked at the iOS app target level (ios/CMakeLists.txt)
+    # Native Apple Metal 2.4+ RHI (zero Vulkan / MoltenVK dependency!)
     target_compile_definitions(mnr_core PUBLIC
-        VK_USE_PLATFORM_IOS_MVK=1
-        VK_USE_PLATFORM_METAL_EXT=1
+        MNR_ENABLE_METAL=1
         $<$<BOOL:${MNR_ENABLE_COREML}>:MNR_ENABLE_COREML=1>
     )
 endif()
 
-# Shader compilation target
+# Shader compilation target (Single-Source HLSL -> DXC -> SPIR-V 1.1 -> SPIRV-Cross -> MSL 2.4)
 if(MNR_COMPILE_SHADERS)
-    mnr_add_shader_target(mnr_shaders
-        SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-        OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders_spv"
-    )
+    if(MNR_PLATFORM_ANDROID)
+        mnr_add_shader_target(mnr_shaders
+            HLSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders_hlsl"
+            OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders_spv"
+        )
+    else()
+        mnr_add_shader_target(mnr_shaders
+            HLSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders_hlsl"
+            OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders_spv"
+            MSL_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders_msl"
+        )
+    endif()
     add_dependencies(mnr_core mnr_shaders)
 endif()
 

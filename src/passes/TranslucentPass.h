@@ -18,10 +18,10 @@ public:
                fc.settings->debugView != DebugViewMode::SpecularIbl;
     }
 
-    void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
-    void OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
+    bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void Execute(FrameContext& fc) override;
-    void Destroy(VulkanContext& ctx) override;
+    void Destroy(rhi::IRhiDevice& device) override;
 
 private:
     struct FrameUniformsGpu {
@@ -48,18 +48,11 @@ private:
         glm::vec4 pbrParams;
     };
 
-    void CreateRenderPass(VulkanContext& ctx, const RenderTargets& targets);
-    void CreateFramebuffer(VulkanContext& ctx, const RenderTargets& targets);
-
-    VkRenderPass mRenderPass = VK_NULL_HANDLE;
-    VkFramebuffer mFramebuffer = VK_NULL_HANDLE;
-    VkDescriptorSetLayout mDescLayout = VK_NULL_HANDLE;
-    VkDescriptorPool mDescPool = VK_NULL_HANDLE;
-    VkDescriptorSet mDescSets[kMaxFramesInFlight]{};
-    VkPipelineLayout mPipelineLayout = VK_NULL_HANDLE;
-    VkPipeline mPipeline = VK_NULL_HANDLE;
-    GpuBuffer mFrameUbos[kMaxFramesInFlight]{};
-    GpuBuffer mObjSsbos[kMaxFramesInFlight]{};
+    rhi::BindGroupLayoutHandle mBindLayout;
+    rhi::BindGroupHandle mBindGroups[kMaxFramesInFlight]{};
+    rhi::PipelineHandle mPipeline;
+    rhi::BufferHandle mFrameUbos[kMaxFramesInFlight]{};
+    rhi::BufferHandle mObjSsbos[kMaxFramesInFlight]{};
 };
 
 } // namespace mnr

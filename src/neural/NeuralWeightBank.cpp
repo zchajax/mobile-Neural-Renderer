@@ -7,36 +7,42 @@
 
 namespace mnr {
 
-void NeuralWeightBank::Initialize(VulkanContext& ctx) {
+void NeuralWeightBank::Initialize(rhi::IRhiDevice& device) {
     auto upW = BuildDefaultUpscalerWeights();
     auto mlpW = BuildDefaultInlineMlpWeights();
 
-    mUpscalerBuffer = rhi::CreateBuffer(
-        ctx, upW.size() * sizeof(float),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VMA_MEMORY_USAGE_CPU_TO_GPU, true, "NeuralUpscalerWeights");
-    rhi::UpdateBuffer(ctx, mUpscalerBuffer, upW.data(), upW.size() * sizeof(float));
+    rhi::BufferDesc upDesc{};
+    upDesc.size = upW.size() * sizeof(float);
+    upDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst;
+    upDesc.memory = rhi::MemoryUsage::CpuToGpu;
+    upDesc.persistentlyMapped = true;
+    upDesc.debugName = "NeuralUpscalerWeights";
+    mUpscalerBuffer = device.CreateBuffer(upDesc);
+    device.UpdateBuffer(mUpscalerBuffer, upW.data(), upW.size() * sizeof(float));
 
-    mInlineMlpBuffer = rhi::CreateBuffer(
-        ctx, mlpW.size() * sizeof(float),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VMA_MEMORY_USAGE_CPU_TO_GPU, true, "NeuralInlineMlpWeights");
-    rhi::UpdateBuffer(ctx, mInlineMlpBuffer, mlpW.data(), mlpW.size() * sizeof(float));
+    rhi::BufferDesc mlpDesc{};
+    mlpDesc.size = mlpW.size() * sizeof(float);
+    mlpDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst;
+    mlpDesc.memory = rhi::MemoryUsage::CpuToGpu;
+    mlpDesc.persistentlyMapped = true;
+    mlpDesc.debugName = "NeuralInlineMlpWeights";
+    mInlineMlpBuffer = device.CreateBuffer(mlpDesc);
+    device.UpdateBuffer(mInlineMlpBuffer, mlpW.data(), mlpW.size() * sizeof(float));
 
     // Automatically pick up default trained weights if present in assets/weights/
-    if (LoadUpscalerWeights(ctx, "assets/weights/upscaler.mnrw")) {
+    if (LoadUpscalerWeights(device, "assets/weights/upscaler.mnrw")) {
         MNR_LOG_INFO("Loaded custom upscaler weights from assets/weights/upscaler.mnrw");
-    } else if (LoadUpscalerWeights(ctx, "assets/weights/default_upscaler.mnrw")) {
+    } else if (LoadUpscalerWeights(device, "assets/weights/default_upscaler.mnrw")) {
         MNR_LOG_INFO("Loaded default upscaler weights from assets/weights/default_upscaler.mnrw");
     }
-    if (LoadInlineMlpWeights(ctx, "assets/weights/inline_mlp.mnrw")) {
+    if (LoadInlineMlpWeights(device, "assets/weights/inline_mlp.mnrw")) {
         MNR_LOG_INFO("Loaded custom inline MLP weights from assets/weights/inline_mlp.mnrw");
     }
 }
 
-void NeuralWeightBank::Destroy(VulkanContext& ctx) {
-    rhi::DestroyBuffer(ctx, mUpscalerBuffer);
-    rhi::DestroyBuffer(ctx, mInlineMlpBuffer);
+void NeuralWeightBank::Destroy(rhi::IRhiDevice& device) {
+    device.DestroyBuffer(mUpscalerBuffer);
+    device.DestroyBuffer(mInlineMlpBuffer);
 }
 
 bool NeuralWeightBank::LoadRawMnrwFloats(const std::string& path, uint32_t expectedFloats, std::vector<float>& outFloats) {
@@ -167,43 +173,43 @@ bool NeuralWeightBank::LoadMnrwFloats(const std::string& path, uint32_t expected
     return LoadRawMnrwFloats(path, expectedFloats, outFloats);
 }
 
-bool NeuralWeightBank::LoadUpscalerWeights(VulkanContext& ctx, const std::string& path) {
+bool NeuralWeightBank::LoadUpscalerWeights(rhi::IRhiDevice& device, const std::string& path) {
     std::vector<float> floats;
     if (!LoadMnrwFloats(path, kUpscalerWeightFloats, floats)) return false;
 
     mUpscalerPath = path;
     mUpscalerSource = path;
-    rhi::UpdateBuffer(ctx, mUpscalerBuffer, floats.data(), floats.size() * sizeof(float));
+    device.UpdateBuffer(mUpscalerBuffer, floats.data(), floats.size() * sizeof(float));
     MNR_LOG_INFO("Uploaded %u floats to NeuralUpscalerWeights from %s", kUpscalerWeightFloats, path.c_str());
     return true;
 }
 
-bool NeuralWeightBank::LoadInlineMlpWeights(VulkanContext& ctx, const std::string& path) {
+bool NeuralWeightBank::LoadInlineMlpWeights(rhi::IRhiDevice& device, const std::string& path) {
     std::vector<float> floats;
     if (!LoadMnrwFloats(path, kInlineMlpWeightFloats, floats)) return false;
 
     mInlineMlpPath = path;
     mInlineMlpSource = path;
-    rhi::UpdateBuffer(ctx, mInlineMlpBuffer, floats.data(), floats.size() * sizeof(float));
+    device.UpdateBuffer(mInlineMlpBuffer, floats.data(), floats.size() * sizeof(float));
     MNR_LOG_INFO("Uploaded %u floats to NeuralInlineMlpWeights from %s", kInlineMlpWeightFloats, path.c_str());
     return true;
 }
 
-void NeuralWeightBank::Reload(VulkanContext& ctx) {
+void NeuralWeightBank::Reload(rhi::IRhiDevice& device) {
     if (!mUpscalerPath.empty()) {
-        LoadUpscalerWeights(ctx, mUpscalerPath);
-    } else if (!LoadUpscalerWeights(ctx, "assets/weights/upscaler.mnrw") &&
-               !LoadUpscalerWeights(ctx, "assets/weights/default_upscaler.mnrw")) {
+        LoadUpscalerWeights(device, mUpscalerPath);
+    } else if (!LoadUpscalerWeights(device, "assets/weights/upscaler.mnrw") &&
+               !LoadUpscalerWeights(device, "assets/weights/default_upscaler.mnrw")) {
         auto w = BuildDefaultUpscalerWeights();
-        rhi::UpdateBuffer(ctx, mUpscalerBuffer, w.data(), w.size() * sizeof(float));
+        device.UpdateBuffer(mUpscalerBuffer, w.data(), w.size() * sizeof(float));
         mUpscalerSource = "Built-in Analytic Bootstrap";
     }
 
     if (!mInlineMlpPath.empty()) {
-        LoadInlineMlpWeights(ctx, mInlineMlpPath);
-    } else if (!LoadInlineMlpWeights(ctx, "assets/weights/inline_mlp.mnrw")) {
+        LoadInlineMlpWeights(device, mInlineMlpPath);
+    } else if (!LoadInlineMlpWeights(device, "assets/weights/inline_mlp.mnrw")) {
         auto w = BuildDefaultInlineMlpWeights();
-        rhi::UpdateBuffer(ctx, mInlineMlpBuffer, w.data(), w.size() * sizeof(float));
+        device.UpdateBuffer(mInlineMlpBuffer, w.data(), w.size() * sizeof(float));
         mInlineMlpSource = "Built-in Analytic Bootstrap";
     }
 }

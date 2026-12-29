@@ -2,7 +2,6 @@
 #include "core/FileSystem.h"
 #include "core/Log.h"
 #include "neural/NeuralWeightBank.h"
-#include "rhi/VulkanPipeline.h"
 
 #include <algorithm>
 #include <chrono>
@@ -50,8 +49,6 @@ const char* ResolveTierSubdir(NtcBitrateTier tier, uint32_t matIdx) {
         case NtcBitrateTier::High: return "ntc_high";
         case NtcBitrateTier::Low:  return "ntc_low";
         case NtcBitrateTier::Mixed: {
-            // MOBA Mixed-Tier layout: 4 hero armor/fabric mats @ High (9.50 bpp INT8),
-            // 4 environment/prop mats @ Low (2.38 bpp INT8), 4 balanced mats @ Medium (4.75 bpp INT4)
             if (matIdx <= 2u || matIdx == 9u) return "ntc_high";
             if (matIdx == 6u || matIdx == 7u || matIdx == 8u || matIdx == 10u) return "ntc_low";
             return "ntc";
@@ -66,7 +63,7 @@ uint32_t SpecToShaderFmt(const NeuralTensorDesc& desc) {
     if (desc.dtype == NeuralDType::Float16) {
         return (desc.layout == NeuralTensorLayout::NCHW) ? 2u : 1u;
     }
-    return 0u; // FP32 NCHW
+    return 0u;
 }
 
 std::string DescribeNtcTensorPath(const NeuralTensorDesc& desc, bool zeroCopy) {
@@ -84,111 +81,13 @@ std::string DescribeNtcTensorPath(const NeuralTensorDesc& desc, bool zeroCopy) {
     return std::string("Host Staging (") + dt + " " + ly + ")";
 }
 
-void FlushIfHostBuffer(VulkanContext& ctx, const GpuBuffer& buf) {
-    if (!buf.IsExternalMemory() && buf.allocation != VK_NULL_HANDLE) {
-        vmaFlushAllocation(ctx.GetAllocator(), buf.allocation, 0, buf.size);
+bool HasShaderAsset(const rhi::IRhiDevice& device, const char* stem) {
+    std::vector<uint8_t> probe;
+    if (device.GetBackend() == rhi::BackendType::Metal) {
+        return FileSystem::ReadBinary(std::string("shaders_msl/") + stem + ".metal", probe) ||
+               FileSystem::ReadBinary(std::string("shaders/") + stem + ".metal", probe);
     }
-}
-
-void InvalidateIfHostBuffer(VulkanContext& ctx, const GpuBuffer& buf) {
-    if (!buf.IsExternalMemory() && buf.allocation != VK_NULL_HANDLE) {
-        vmaInvalidateAllocation(ctx.GetAllocator(), buf.allocation, 0, buf.size);
-    }
-}
-
-void BlitArrayMipchain(VkCommandBuffer cmd, GpuImage& img) {
-    if (!img.IsValid()) return;
-    const uint32_t mips = img.mipLevels;
-    const uint32_t layers = img.arrayLayers;
-
-    VkImageMemoryBarrier b{};
-    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    b.image = img.handle;
-    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-    if (mips <= 1u) {
-        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
-        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &b);
-        img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        return;
-    }
-
-    // Mip 0: GENERAL (written by compute) -> TRANSFER_SRC_OPTIMAL
-    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
-    b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &b);
-
-    // Mips 1..mips-1: UNDEFINED -> TRANSFER_DST_OPTIMAL (order after prior compute/transfer reads on reused scratch)
-    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, mips - 1u, 0, layers};
-    b.srcAccessMask = 0;
-    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &b);
-
-    int32_t mipW = static_cast<int32_t>(img.extent.width);
-    int32_t mipH = static_cast<int32_t>(img.extent.height);
-    for (uint32_t m = 1; m < mips; ++m) {
-        const int32_t nextW = std::max(1, mipW / 2);
-        const int32_t nextH = std::max(1, mipH / 2);
-
-        VkImageBlit blit{};
-        blit.srcOffsets[0] = {0, 0, 0};
-        blit.srcOffsets[1] = {mipW, mipH, 1};
-        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 0, layers};
-        blit.dstOffsets[0] = {0, 0, 0};
-        blit.dstOffsets[1] = {nextW, nextH, 1};
-        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
-        vkCmdBlitImage(cmd, img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-
-        // Transition mip (m-1) -> SHADER_READ_ONLY_OPTIMAL
-        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1u, 1, 0, layers};
-        b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &b);
-
-        if (m + 1u < mips) {
-            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, layers};
-            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &b);
-        }
-
-        mipW = nextW;
-        mipH = nextH;
-    }
-
-    // Final mip -> SHADER_READ_ONLY_OPTIMAL
-    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mips - 1u, 1, 0, layers};
-    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &b);
-    img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return FileSystem::ReadBinary(std::string("shaders/") + stem + ".spv", probe);
 }
 
 bool LoadFlatWeights(const std::string& path,
@@ -224,35 +123,42 @@ bool LoadFlatWeights(const std::string& path,
     return outFlat.size() == expectedTotal;
 }
 
+size_t CalcTextureArrayVramBytes(const rhi::IRhiDevice& device, rhi::TextureHandle tex, size_t bpp) {
+    if (!tex.IsValid()) return 0u;
+    const auto td = device.GetTextureDesc(tex);
+    size_t total = 0u;
+    uint32_t w = td.width;
+    uint32_t h = td.height;
+    for (uint32_t m = 0; m < td.mipLevels; ++m) {
+        total += static_cast<size_t>(w) * h * bpp * td.arrayLayers;
+        w = std::max(1u, w >> 1u);
+        h = std::max(1u, h >> 1u);
+    }
+    return total;
+}
+
 } // namespace
 
-bool NtcDecoder::Initialize(VulkanContext& ctx,
+bool NtcDecoder::Initialize(rhi::IRhiDevice& device,
                             const std::vector<std::string>& materialSlots,
                             NtcBitrateTier tier) {
-    Destroy(ctx);
+    Destroy(device);
     if (materialSlots.empty()) return false;
     const auto tInit0 = std::chrono::steady_clock::now();
     mBitrateTier = tier;
 
-    // Check RG8 storage support (required for NTC-Streaming / NTC-Transcode compute tile decode,
-    // NOT required for Zero-Cache NTC-Inline fragment shader!).
-    VkFormatProperties rgProps{};
-    vkGetPhysicalDeviceFormatProperties(ctx.GetPhysicalDevice(), VK_FORMAT_R8G8_UNORM, &rgProps);
-    mHasRg8Storage = ctx.GetCaps().supportsStorageImageExtendedFormats &&
-                     ((rgProps.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0);
+    const auto rgSupport = device.QueryFormatSupport(rhi::Format::R8G8_Unorm);
+    mHasRg8Storage = device.GetCaps().supportsStorageImageExtendedFormats && rgSupport.storageImage;
     if (!mHasRg8Storage) {
-        MNR_LOG_WARN("NtcDecoder: device lacks StorageImageExtendedFormats or R8G8_UNORM STORAGE_IMAGE_BIT; "
+        MNR_LOG_WARN("NtcDecoder: device lacks StorageImageExtendedFormats or R8G8_Unorm storage; "
                      "only NTC-Inline zero-cache shader mode will be available");
     }
 
-    mSupportsForeignQueue = ctx.GetCaps().supportsExternalMemoryForeign;
-    mGraphicsQueueFamily = ctx.GetGraphicsQueueFamily();
+    mSupportsForeignQueue = device.GetCaps().supportsExternalMemoryForeign;
 
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(ctx.GetPhysicalDevice(), &props);
-    const VkDeviceSize align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 64u);
-    auto alignUp = [align](VkDeviceSize sz) { return ((sz + align - 1u) / align) * align; };
-    mUboStride = alignUp(std::max<VkDeviceSize>(sizeof(DecodeTileUbo), 128u));
+    const uint64_t align = std::max<uint64_t>(device.GetCaps().minUniformBufferOffsetAlignment, 64u);
+    auto alignUp = [align](uint64_t sz) { return ((sz + align - 1u) / align) * align; };
+    mUboStride = alignUp(std::max<uint64_t>(sizeof(DecodeTileUbo), 128u));
 
     // 1. Load primary shared 4-layer 64-wide Residual MLP weights (.mnrw)
     const std::string mnrwPath = "assets/ntc_lab/ntc/ntc_shared_decoder.mnrw";
@@ -264,7 +170,7 @@ bool NtcDecoder::Initialize(VulkanContext& ctx,
         return false;
     }
 
-    // 1b. Optionally load distilled Fast 32-wide Mobile Inline weights (2,304 vs 10,752 = 4.67x fewer MACs/px on exact same .mntc)
+    // 1b. Optionally load distilled Fast 32-wide Mobile Inline weights
     const std::string fastPath = "assets/ntc_lab/ntc/ntc_shared_decoder_fast32.mnrw";
     static constexpr const char* kFastNames[6] = {"W1", "b1", "W2", "b2", "W3", "b3"};
     static constexpr size_t kFastSizes[6] = {1024, 32, 1024, 32, 256, 8};
@@ -272,7 +178,7 @@ bool NtcDecoder::Initialize(VulkanContext& ctx,
     const bool hasFastWeights = LoadFlatWeights(fastPath, kFastNames, kFastSizes, 6,
                                                 kFast32WeightFloats, fastWeights, mFastWeightsFileBytes);
 
-    // 2. Load & validate all .mntc material latent pyramids into one contiguous GPU SSBO (supports INT4/INT8 & mixed tiers!)
+    // 2. Load & validate all .mntc material latent pyramids into one contiguous GPU SSBO
     std::vector<uint8_t> combinedLatents;
     combinedLatents.reserve(materialSlots.size() * 622592u);
     std::vector<MaterialMetaGpu> matMetaGpu;
@@ -281,7 +187,7 @@ bool NtcDecoder::Initialize(VulkanContext& ctx,
     mMaterials.reserve(materialSlots.size());
     mTotalDiskBytes = mSharedWeightsFileBytes;
     const uint64_t maxSsboRange = std::min<uint64_t>(
-        static_cast<uint64_t>(props.limits.maxStorageBufferRange),
+        device.GetCaps().maxStorageBufferRange,
         static_cast<uint64_t>(UINT32_MAX));
 
     for (uint32_t matIdx = 0; matIdx < static_cast<uint32_t>(materialSlots.size()); ++matIdx) {
@@ -291,12 +197,12 @@ bool NtcDecoder::Initialize(VulkanContext& ctx,
         std::vector<uint8_t> blob;
         if (!FileSystem::ReadBinary(path, blob)) {
             MNR_LOG_WARN("NtcDecoder: missing .mntc asset %s", path.c_str());
-            Destroy(ctx);
+            Destroy(device);
             return false;
         }
         if (blob.size() < sizeof(MntcHeader)) {
             MNR_LOG_ERROR("NtcDecoder: truncated .mntc header %s (%zu bytes)", path.c_str(), blob.size());
-            Destroy(ctx);
+            Destroy(device);
             return false;
         }
         MntcHeader hdr{};
@@ -316,7 +222,7 @@ bool NtcDecoder::Initialize(VulkanContext& ctx,
         if (!validDims) {
             MNR_LOG_ERROR("NtcDecoder: invalid .mntc header in %s (g0=%ux%u g1=%ux%u g2=%ux%u q=%u)",
                           path.c_str(), hdr.g0W, hdr.g0H, hdr.g1W, hdr.g1H, hdr.g2W, hdr.g2H, hdr.quantBits);
-            Destroy(ctx);
+            Destroy(device);
             return false;
         }
         const uint64_t g0Bytes = (static_cast<uint64_t>(hdr.g0W) * hdr.g0H * hdr.g0Ch * hdr.quantBits) / 8u;
@@ -327,7 +233,7 @@ bool NtcDecoder::Initialize(VulkanContext& ctx,
             blob.size() < sizeof(MntcHeader) + payloadBytes) {
             MNR_LOG_ERROR("NtcDecoder: truncated or unaligned .mntc payload in %s (%zu < %llu)",
                           path.c_str(), blob.size(), static_cast<unsigned long long>(sizeof(MntcHeader) + payloadBytes));
-            Destroy(ctx);
+            Destroy(device);
             return false;
         }
 
@@ -341,7 +247,7 @@ bool NtcDecoder::Initialize(VulkanContext& ctx,
         for (int c = 0; c < 8; ++c) {
             if (!std::isfinite(hdr.outScale[c]) || !std::isfinite(hdr.outBias[c])) {
                 MNR_LOG_ERROR("NtcDecoder: non-finite affine header in %s", path.c_str());
-                Destroy(ctx);
+                Destroy(device);
                 return false;
             }
             entry.outScale[c] = hdr.outScale[c];
@@ -352,7 +258,7 @@ bool NtcDecoder::Initialize(VulkanContext& ctx,
             MNR_LOG_ERROR("NtcDecoder: combined latent SSBO size (%llu) exceeds device limit (%llu)",
                           static_cast<unsigned long long>(nextEnd),
                           static_cast<unsigned long long>(maxSsboRange));
-            Destroy(ctx);
+            Destroy(device);
             return false;
         }
         const uint32_t baseOff = static_cast<uint32_t>(combinedLatents.size());
@@ -379,35 +285,45 @@ bool NtcDecoder::Initialize(VulkanContext& ctx,
         mMaterials.push_back(std::move(entry));
     }
 
-    mAllLatentsBuf = rhi::CreateDeviceBufferWithData(
-        ctx, combinedLatents.data(), combinedLatents.size(),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "NTC_AllLatentsINT4");
-    mSharedWeightsBuf = rhi::CreateDeviceBufferWithData(
-        ctx, flatWeights.data(), flatWeights.size() * sizeof(float),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "NTC_SharedDecoderWeights");
+    mAllLatentsBytes = combinedLatents.size();
+    mAllLatentsBuf = device.CreateBufferWithData(
+        combinedLatents.data(), mAllLatentsBytes, rhi::BufferUsage::Storage, "NTC_AllLatentsINT4");
+    mSharedWeightsBytes = flatWeights.size() * sizeof(float);
+    mSharedWeightsBuf = device.CreateBufferWithData(
+        flatWeights.data(), mSharedWeightsBytes, rhi::BufferUsage::Storage, "NTC_SharedDecoderWeights");
     if (hasFastWeights) {
-        mFastWeightsBuf = rhi::CreateDeviceBufferWithData(
-            ctx, fastWeights.data(), fastWeights.size() * sizeof(float),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "NTC_Fast32DecoderWeights");
+        mFastWeightsBytes = fastWeights.size() * sizeof(float);
+        mFastWeightsBuf = device.CreateBufferWithData(
+            fastWeights.data(), mFastWeightsBytes, rhi::BufferUsage::Storage, "NTC_Fast32DecoderWeights");
+        if (!mFastWeightsBuf.IsValid()) {
+            MNR_LOG_WARN("NtcDecoder: failed to allocate Fast32 weights buffer; fast32 mode disabled");
+            mFastWeightsBytes = 0;
+        }
     }
-    mMatMetaBuf = rhi::CreateDeviceBufferWithData(
-        ctx, matMetaGpu.data(), matMetaGpu.size() * sizeof(MaterialMetaGpu),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "NTC_MaterialMetaGpu");
+    mMatMetaBytes = matMetaGpu.size() * sizeof(MaterialMetaGpu);
+    mMatMetaBuf = device.CreateBufferWithData(
+        matMetaGpu.data(), mMatMetaBytes, rhi::BufferUsage::Storage, "NTC_MaterialMetaGpu");
 
-    // Dynamic UBO rings
-    const VkDeviceSize decodeUboBytes = mUboStride * std::max<size_t>(mMaterials.size(), 1u);
-    mDecodeUboBuf = rhi::CreateBuffer(ctx, decodeUboBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                      VMA_MEMORY_USAGE_CPU_TO_GPU, true, "NTC_DecodeTileUbo");
-    mPackUboBuf = rhi::CreateBuffer(ctx, mUboStride * 2u, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                    VMA_MEMORY_USAGE_CPU_TO_GPU, true, "NTC_PackTileUbo");
-    mUnpackUboBuf = rhi::CreateBuffer(ctx, mUboStride * 2u, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                      VMA_MEMORY_USAGE_CPU_TO_GPU, true, "NTC_UnpackTileUbo");
-    mTranscodeUboBuf = rhi::CreateBuffer(ctx, mUboStride * 12u, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                         VMA_MEMORY_USAGE_CPU_TO_GPU, true, "NTC_TranscodeMipUbo");
-    mNearestClampSampler = rhi::CreateSampler(ctx, VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    const uint64_t decodeUboBytes = mUboStride * std::max<size_t>(mMaterials.size(), 1u);
+    mDecodeUboBuf = device.CreateBuffer({decodeUboBytes, rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true, "NTC_DecodeTileUbo"});
+    mPackUboBuf = device.CreateBuffer({mUboStride * 2u, rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true, "NTC_PackTileUbo"});
+    mUnpackUboBuf = device.CreateBuffer({mUboStride * 2u, rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true, "NTC_UnpackTileUbo"});
+    mTranscodeUboBuf = device.CreateBuffer({mUboStride * 12u, rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true, "NTC_TranscodeMipUbo"});
 
-    if (!CreateComputePipelines(ctx)) {
-        Destroy(ctx);
+    const bool coreBuffersOk =
+        mAllLatentsBuf.IsValid() && mSharedWeightsBuf.IsValid() && mMatMetaBuf.IsValid() &&
+        mDecodeUboBuf.IsValid() && device.GetBufferMappedPtr(mDecodeUboBuf) != nullptr &&
+        mPackUboBuf.IsValid() && device.GetBufferMappedPtr(mPackUboBuf) != nullptr &&
+        mUnpackUboBuf.IsValid() && device.GetBufferMappedPtr(mUnpackUboBuf) != nullptr &&
+        mTranscodeUboBuf.IsValid() && device.GetBufferMappedPtr(mTranscodeUboBuf) != nullptr;
+    if (!coreBuffersOk) {
+        MNR_LOG_ERROR("NtcDecoder::Initialize: core GPU buffer or host-mapped UBO allocation failed");
+        Destroy(device);
+        return false;
+    }
+
+    if (!CreateComputePipelines(device)) {
+        Destroy(device);
         return false;
     }
 
@@ -421,217 +337,192 @@ bool NtcDecoder::Initialize(VulkanContext& ctx,
                  static_cast<double>(mTotalDiskBytes) / (1024.0 * 1024.0),
                  static_cast<double>(mSharedWeightsFileBytes) / 1024.0,
                  hasFastWeights ? "OK" : "none",
-                 ctx.GetCaps().supportsEtc2 ? 1 : 0,
-                 ctx.GetCaps().supportsBc ? 1 : 0);
+                 device.GetCaps().supportsEtc2 ? 1 : 0,
+                 device.GetCaps().supportsBc ? 1 : 0);
     return true;
 }
 
-bool NtcDecoder::CreateComputePipelines(VulkanContext& ctx) {
-    VkDevice dev = ctx.GetDevice();
+bool NtcDecoder::CreateComputePipelines(rhi::IRhiDevice& device) {
+    // 1. Direct GPU Compute Tile Decoder layout (binding 0 = dynamic UBO)
+    mDecodeLayout = device.CreateBindGroupLayout({
+        {
+            {0, rhi::BindingType::UniformBufferDynamic, 1, rhi::ShaderStage::Compute},
+            {1, rhi::BindingType::StorageBuffer,        1, rhi::ShaderStage::Compute},
+            {2, rhi::BindingType::StorageBuffer,        1, rhi::ShaderStage::Compute},
+            {3, rhi::BindingType::StorageTexture,       1, rhi::ShaderStage::Compute, rhi::TextureType::Tex2DArray},
+            {4, rhi::BindingType::StorageTexture,       1, rhi::ShaderStage::Compute, rhi::TextureType::Tex2DArray},
+            {5, rhi::BindingType::StorageTexture,       1, rhi::ShaderStage::Compute, rhi::TextureType::Tex2DArray},
+        },
+        "NtcDecodeLayout"
+    });
+    mCanDecodeFp16 = mHasRg8Storage && device.GetCaps().supportsFloat16 &&
+                     HasShaderAsset(device, "ntc_decode_tile_fp16.comp");
 
-    // 1. Direct GPU Compute Tile Decoder descriptor layout (binding 0 = dynamic UBO)
-    VkDescriptorSetLayoutBinding decB[6]{};
-    decB[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    decB[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    decB[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    decB[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    decB[4] = {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    decB[5] = {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 6, decB};
-    MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &mDecodeDescLayout));
-    mDecodePipeLayout = rhi::CreatePipelineLayout(ctx, {mDecodeDescLayout}, {});
-    std::vector<uint8_t> spvProbe;
-    mCanDecodeFp16 = mHasRg8Storage && ctx.GetCaps().supportsFloat16 &&
-                     FileSystem::ReadBinary("shaders/ntc_decode_tile_fp16.comp.spv", spvProbe);
+    // 2. NPU Tile Pack layout
+    mPackLayout = device.CreateBindGroupLayout({
+        {
+            {0, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStage::Compute},
+            {1, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStage::Compute},
+            {2, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStage::Compute},
+        },
+        "NtcPackLayout"
+    });
 
-    // 2. NPU Tile Pack layout (pipeline lazily compiled on first NPU decode)
-    VkDescriptorSetLayoutBinding packB[3]{};
-    packB[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    packB[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    packB[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo pdsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, packB};
-    MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &pdsl, nullptr, &mPackDescLayout));
-    mPackPipeLayout = rhi::CreatePipelineLayout(ctx, {mPackDescLayout}, {});
+    // 3. NPU Tile Unpack layout
+    mUnpackLayout = device.CreateBindGroupLayout({
+        {
+            {0, rhi::BindingType::UniformBuffer,  1, rhi::ShaderStage::Compute},
+            {1, rhi::BindingType::StorageBuffer,  1, rhi::ShaderStage::Compute},
+            {2, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute, rhi::TextureType::Tex2DArray},
+            {3, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute, rhi::TextureType::Tex2DArray},
+            {4, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute, rhi::TextureType::Tex2DArray},
+        },
+        "NtcUnpackLayout"
+    });
 
-    // 3. NPU Tile Unpack layout (pipeline lazily compiled on first NPU decode)
-    VkDescriptorSetLayoutBinding unpB[5]{};
-    unpB[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    unpB[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    unpB[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    unpB[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    unpB[4] = {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo udsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, unpB};
-    MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &udsl, nullptr, &mUnpackDescLayout));
-    mUnpackPipeLayout = rhi::CreatePipelineLayout(ctx, {mUnpackDescLayout}, {});
+    // 4. Online Block Transcoder layout
+    mTranscodeLayout = device.CreateBindGroupLayout({
+        {
+            {0, rhi::BindingType::UniformBufferDynamic, 1, rhi::ShaderStage::Compute},
+            {1, rhi::BindingType::SampledTexture,       1, rhi::ShaderStage::Compute, rhi::TextureType::Tex2DArray},
+            {2, rhi::BindingType::SampledTexture,       1, rhi::ShaderStage::Compute, rhi::TextureType::Tex2DArray},
+            {3, rhi::BindingType::SampledTexture,       1, rhi::ShaderStage::Compute, rhi::TextureType::Tex2DArray},
+            {4, rhi::BindingType::StorageBuffer,        1, rhi::ShaderStage::Compute},
+            {5, rhi::BindingType::StorageBuffer,        1, rhi::ShaderStage::Compute},
+            {6, rhi::BindingType::StorageBuffer,        1, rhi::ShaderStage::Compute},
+        },
+        "NtcTranscodeLayout"
+    });
+    mCanTranscodeEtc2 = device.GetCaps().supportsEtc2 && HasShaderAsset(device, "ntc_transcode_etc2.comp");
+    mCanTranscodeBc = device.GetCaps().supportsBc && HasShaderAsset(device, "ntc_transcode_bc.comp");
 
-    // 4. Real-Time GPU Online Block Transcoder layout (pipeline lazily compiled on first Transcode)
-    VkDescriptorSetLayoutBinding trB[7]{};
-    trB[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    trB[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    trB[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    trB[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    trB[4] = {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    trB[5] = {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    trB[6] = {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo tdsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 7, trB};
-    MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &tdsl, nullptr, &mTranscodeDescLayout));
-    VkPushConstantRange trPc{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t) * 2u};
-    mTranscodePipeLayout = rhi::CreatePipelineLayout(ctx, {mTranscodeDescLayout}, {trPc});
-    mCanTranscodeEtc2 = ctx.GetCaps().supportsEtc2 &&
-                        FileSystem::ReadBinary("shaders/ntc_transcode_etc2.comp.spv", spvProbe);
-    mCanTranscodeBc = ctx.GetCaps().supportsBc &&
-                      FileSystem::ReadBinary("shaders/ntc_transcode_bc.comp.spv", spvProbe);
+    using E = rhi::BindGroupEntry;
+    mDecodeGroup = device.CreateBindGroup({
+        mDecodeLayout,
+        {
+            E::UniformDynamic(0, mDecodeUboBuf, sizeof(DecodeTileUbo)),
+            E::StorageBuf(1, mAllLatentsBuf),
+            E::StorageBuf(2, mSharedWeightsBuf),
+        },
+        "NtcDecodeGroup"
+    });
 
-    // Shared descriptor pool for 1 decode + 2 pack + 4 unpack (2 scratch x 2 NPU slots) + 2 transcode sets
-    VkDescriptorPoolSize poolSizes[5] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 6},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 20},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 18},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
-    };
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 12;
-    dpci.poolSizeCount = 5;
-    dpci.pPoolSizes = poolSizes;
-    MNR_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &mDescPool));
+    bool allGroupsOk = mDecodeGroup.IsValid();
+    for (int s = 0; s < 2; ++s) {
+        mPackGroups[s] = device.CreateBindGroup({mPackLayout, {}, "NtcPackGroup"});
+        mTranscodeGroups[s] = device.CreateBindGroup({
+            mTranscodeLayout,
+            {E::UniformDynamic(0, mTranscodeUboBuf, sizeof(TranscodeUbo))},
+            "NtcTranscodeGroup"
+        });
+        allGroupsOk = allGroupsOk && mPackGroups[s].IsValid() && mTranscodeGroups[s].IsValid();
+        for (int sc = 0; sc < 2; ++sc) {
+            mUnpackGroups[sc][s] = device.CreateBindGroup({mUnpackLayout, {}, "NtcUnpackGroup"});
+            allGroupsOk = allGroupsOk && mUnpackGroups[sc][s].IsValid();
+        }
+    }
 
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, mDescPool, 1, &mDecodeDescLayout};
-    MNR_VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &mDecodeDescSet));
-
-    VkDescriptorSetLayout packLayouts[2] = {mPackDescLayout, mPackDescLayout};
-    VkDescriptorSetAllocateInfo pai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, mDescPool, 2, packLayouts};
-    MNR_VK_CHECK(vkAllocateDescriptorSets(dev, &pai, mPackDescSets));
-
-    VkDescriptorSetLayout unpackLayouts[4] = {mUnpackDescLayout, mUnpackDescLayout, mUnpackDescLayout, mUnpackDescLayout};
-    VkDescriptorSet unpackFlat[4]{};
-    VkDescriptorSetAllocateInfo uai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, mDescPool, 4, unpackLayouts};
-    MNR_VK_CHECK(vkAllocateDescriptorSets(dev, &uai, unpackFlat));
-    mUnpackDescSets[0][0] = unpackFlat[0];
-    mUnpackDescSets[0][1] = unpackFlat[1];
-    mUnpackDescSets[1][0] = unpackFlat[2];
-    mUnpackDescSets[1][1] = unpackFlat[3];
-
-    VkDescriptorSetLayout trLayouts[2] = {mTranscodeDescLayout, mTranscodeDescLayout};
-    VkDescriptorSetAllocateInfo tai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, mDescPool, 2, trLayouts};
-    MNR_VK_CHECK(vkAllocateDescriptorSets(dev, &tai, mTranscodeDescSets));
-
-    // Bind static buffers into decode & transcode sets (images are bound dynamically to cache or ping-pong scratches)
-    VkDescriptorBufferInfo decUboInfo{mDecodeUboBuf.handle, 0, sizeof(DecodeTileUbo)};
-    VkDescriptorBufferInfo latInfo{mAllLatentsBuf.handle, 0, VK_WHOLE_SIZE};
-    VkDescriptorBufferInfo wInfo{mSharedWeightsBuf.handle, 0, VK_WHOLE_SIZE};
-    VkDescriptorBufferInfo trUboInfo{mTranscodeUboBuf.handle, 0, sizeof(TranscodeUbo)};
-    VkWriteDescriptorSet writes[5]{};
-    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDecodeDescSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &decUboInfo, nullptr};
-    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDecodeDescSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &latInfo, nullptr};
-    writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDecodeDescSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &wInfo, nullptr};
-    writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mTranscodeDescSets[0], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &trUboInfo, nullptr};
-    writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mTranscodeDescSets[1], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &trUboInfo, nullptr};
-    vkUpdateDescriptorSets(dev, 5, writes, 0, nullptr);
-
-    return (mDecodePipeLayout != VK_NULL_HANDLE && mPackPipeLayout != VK_NULL_HANDLE &&
-            mUnpackPipeLayout != VK_NULL_HANDLE && mTranscodePipeLayout != VK_NULL_HANDLE);
+    return mDecodeLayout.IsValid() && mPackLayout.IsValid() &&
+           mUnpackLayout.IsValid() && mTranscodeLayout.IsValid() && allGroupsOk;
 }
 
-VkPipeline NtcDecoder::EnsureGpuDecodePipeline(VulkanContext& ctx, bool wantFp16, bool& outActualFp16) {
+rhi::PipelineHandle NtcDecoder::EnsureGpuDecodePipeline(rhi::IRhiDevice& device, bool wantFp16, bool& outActualFp16) {
     outActualFp16 = false;
-    if (!mHasRg8Storage || mDecodePipeLayout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (!mHasRg8Storage || !mDecodeLayout.IsValid()) return {};
     if (wantFp16 && mCanDecodeFp16) {
-        if (mDecodeFp16Pipe == VK_NULL_HANDLE) {
+        if (!mDecodeFp16Pipe.IsValid()) {
             const auto t0 = std::chrono::steady_clock::now();
-            mDecodeFp16Pipe = rhi::CreateComputePipeline(ctx, "shaders/ntc_decode_tile_fp16.comp.spv", mDecodePipeLayout);
+            mDecodeFp16Pipe = device.CreateComputePipeline({"ntc_decode_tile_fp16.comp", {mDecodeLayout}, 0, "NtcDecodeFp16Pipe"});
             mGpuDecFp16CompileMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (mDecodeFp16Pipe == VK_NULL_HANDLE) {
-                mCanDecodeFp16 = false;
-            }
+            if (!mDecodeFp16Pipe.IsValid()) mCanDecodeFp16 = false;
         }
-        if (mDecodeFp16Pipe != VK_NULL_HANDLE) {
+        if (mDecodeFp16Pipe.IsValid()) {
             outActualFp16 = true;
             return mDecodeFp16Pipe;
         }
     }
-    if (mDecodeFp32Pipe == VK_NULL_HANDLE) {
+    if (!mDecodeFp32Pipe.IsValid()) {
         const auto t0 = std::chrono::steady_clock::now();
-        mDecodeFp32Pipe = rhi::CreateComputePipeline(ctx, "shaders/ntc_decode_tile.comp.spv", mDecodePipeLayout);
+        mDecodeFp32Pipe = device.CreateComputePipeline({"ntc_decode_tile.comp", {mDecodeLayout}, 0, "NtcDecodeFp32Pipe"});
         mGpuDecFp32CompileMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     return mDecodeFp32Pipe;
 }
 
-bool NtcDecoder::EnsurePackUnpackPipelines(VulkanContext& ctx) {
-    if (!mHasRg8Storage || mPackPipeLayout == VK_NULL_HANDLE || mUnpackPipeLayout == VK_NULL_HANDLE) return false;
+bool NtcDecoder::EnsurePackUnpackPipelines(rhi::IRhiDevice& device) {
+    if (!mHasRg8Storage || !mPackLayout.IsValid() || !mUnpackLayout.IsValid()) return false;
     const auto t0 = std::chrono::steady_clock::now();
     bool compiled = false;
-    if (mPackPipe == VK_NULL_HANDLE) {
-        mPackPipe = rhi::CreateComputePipeline(ctx, "shaders/ntc_pack_tile.comp.spv", mPackPipeLayout);
+    if (!mPackPipe.IsValid()) {
+        mPackPipe = device.CreateComputePipeline({"ntc_pack_tile.comp", {mPackLayout}, 0, "NtcPackPipe"});
         compiled = true;
     }
-    if (mUnpackPipe == VK_NULL_HANDLE) {
-        mUnpackPipe = rhi::CreateComputePipeline(ctx, "shaders/ntc_unpack_tile.comp.spv", mUnpackPipeLayout);
+    if (!mUnpackPipe.IsValid()) {
+        mUnpackPipe = device.CreateComputePipeline({"ntc_unpack_tile.comp", {mUnpackLayout}, 0, "NtcUnpackPipe"});
         compiled = true;
     }
     if (compiled) {
         mPackUnpackCompileMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
-    return (mPackPipe != VK_NULL_HANDLE && mUnpackPipe != VK_NULL_HANDLE);
+    return mPackPipe.IsValid() && mUnpackPipe.IsValid();
 }
 
-VkPipeline NtcDecoder::EnsureTranscodePipeline(VulkanContext& ctx, bool& outUseEtc2) {
+rhi::PipelineHandle NtcDecoder::EnsureTranscodePipeline(rhi::IRhiDevice& device, bool& outUseEtc2) {
     outUseEtc2 = false;
-    if (mTranscodePipeLayout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (!mTranscodeLayout.IsValid()) return {};
     if (mCanTranscodeEtc2) {
-        if (mTranscodeEtc2Pipe == VK_NULL_HANDLE) {
+        if (!mTranscodeEtc2Pipe.IsValid()) {
             const auto t0 = std::chrono::steady_clock::now();
-            mTranscodeEtc2Pipe = rhi::CreateComputePipeline(ctx, "shaders/ntc_transcode_etc2.comp.spv", mTranscodePipeLayout);
+            mTranscodeEtc2Pipe = device.CreateComputePipeline({
+                "ntc_transcode_etc2.comp", {mTranscodeLayout}, sizeof(uint32_t) * 2u, "NtcTranscodeEtc2Pipe"
+            });
             mTranscodeEtc2CompileMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (mTranscodeEtc2Pipe == VK_NULL_HANDLE) {
-                mCanTranscodeEtc2 = false;
-            }
+            if (!mTranscodeEtc2Pipe.IsValid()) mCanTranscodeEtc2 = false;
         }
-        if (mTranscodeEtc2Pipe != VK_NULL_HANDLE) {
+        if (mTranscodeEtc2Pipe.IsValid()) {
             outUseEtc2 = true;
             return mTranscodeEtc2Pipe;
         }
     }
     if (mCanTranscodeBc) {
-        if (mTranscodeBcPipe == VK_NULL_HANDLE) {
+        if (!mTranscodeBcPipe.IsValid()) {
             const auto t0 = std::chrono::steady_clock::now();
-            mTranscodeBcPipe = rhi::CreateComputePipeline(ctx, "shaders/ntc_transcode_bc.comp.spv", mTranscodePipeLayout);
+            mTranscodeBcPipe = device.CreateComputePipeline({
+                "ntc_transcode_bc.comp", {mTranscodeLayout}, sizeof(uint32_t) * 2u, "NtcTranscodeBcPipe"
+            });
             mTranscodeBcCompileMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (mTranscodeBcPipe == VK_NULL_HANDLE) {
-                mCanTranscodeBc = false;
-            }
+            if (!mTranscodeBcPipe.IsValid()) mCanTranscodeBc = false;
         }
-        if (mTranscodeBcPipe != VK_NULL_HANDLE) {
+        if (mTranscodeBcPipe.IsValid()) {
             outUseEtc2 = false;
             return mTranscodeBcPipe;
         }
     }
-    return VK_NULL_HANDLE;
+    return {};
 }
 
-void NtcDecoder::DestroyComputePipelines(VulkanContext& ctx) {
-    VkDevice dev = ctx.GetDevice();
-    if (mDecodeFp32Pipe) { vkDestroyPipeline(dev, mDecodeFp32Pipe, nullptr); mDecodeFp32Pipe = VK_NULL_HANDLE; }
-    if (mDecodeFp16Pipe) { vkDestroyPipeline(dev, mDecodeFp16Pipe, nullptr); mDecodeFp16Pipe = VK_NULL_HANDLE; }
-    if (mDecodePipeLayout) { vkDestroyPipelineLayout(dev, mDecodePipeLayout, nullptr); mDecodePipeLayout = VK_NULL_HANDLE; }
-    if (mDecodeDescLayout) { vkDestroyDescriptorSetLayout(dev, mDecodeDescLayout, nullptr); mDecodeDescLayout = VK_NULL_HANDLE; }
+void NtcDecoder::DestroyComputePipelines(rhi::IRhiDevice& device) {
+    device.DestroyPipeline(mDecodeFp32Pipe);
+    device.DestroyPipeline(mDecodeFp16Pipe);
+    device.DestroyPipeline(mPackPipe);
+    device.DestroyPipeline(mUnpackPipe);
+    device.DestroyPipeline(mTranscodeEtc2Pipe);
+    device.DestroyPipeline(mTranscodeBcPipe);
 
-    if (mPackPipe) { vkDestroyPipeline(dev, mPackPipe, nullptr); mPackPipe = VK_NULL_HANDLE; }
-    if (mPackPipeLayout) { vkDestroyPipelineLayout(dev, mPackPipeLayout, nullptr); mPackPipeLayout = VK_NULL_HANDLE; }
-    if (mPackDescLayout) { vkDestroyDescriptorSetLayout(dev, mPackDescLayout, nullptr); mPackDescLayout = VK_NULL_HANDLE; }
+    device.DestroyBindGroup(mDecodeGroup);
+    for (int s = 0; s < 2; ++s) {
+        device.DestroyBindGroup(mPackGroups[s]);
+        device.DestroyBindGroup(mTranscodeGroups[s]);
+        for (int sc = 0; sc < 2; ++sc) {
+            device.DestroyBindGroup(mUnpackGroups[sc][s]);
+        }
+    }
 
-    if (mUnpackPipe) { vkDestroyPipeline(dev, mUnpackPipe, nullptr); mUnpackPipe = VK_NULL_HANDLE; }
-    if (mUnpackPipeLayout) { vkDestroyPipelineLayout(dev, mUnpackPipeLayout, nullptr); mUnpackPipeLayout = VK_NULL_HANDLE; }
-    if (mUnpackDescLayout) { vkDestroyDescriptorSetLayout(dev, mUnpackDescLayout, nullptr); mUnpackDescLayout = VK_NULL_HANDLE; }
+    device.DestroyBindGroupLayout(mDecodeLayout);
+    device.DestroyBindGroupLayout(mPackLayout);
+    device.DestroyBindGroupLayout(mUnpackLayout);
+    device.DestroyBindGroupLayout(mTranscodeLayout);
 
-    if (mTranscodeEtc2Pipe) { vkDestroyPipeline(dev, mTranscodeEtc2Pipe, nullptr); mTranscodeEtc2Pipe = VK_NULL_HANDLE; }
-    if (mTranscodeBcPipe) { vkDestroyPipeline(dev, mTranscodeBcPipe, nullptr); mTranscodeBcPipe = VK_NULL_HANDLE; }
-    if (mTranscodePipeLayout) { vkDestroyPipelineLayout(dev, mTranscodePipeLayout, nullptr); mTranscodePipeLayout = VK_NULL_HANDLE; }
-    if (mTranscodeDescLayout) { vkDestroyDescriptorSetLayout(dev, mTranscodeDescLayout, nullptr); mTranscodeDescLayout = VK_NULL_HANDLE; }
-
-    if (mDescPool) { vkDestroyDescriptorPool(dev, mDescPool, nullptr); mDescPool = VK_NULL_HANDLE; }
     mCanDecodeFp16 = false;
     mCanTranscodeEtc2 = false;
     mCanTranscodeBc = false;
@@ -640,283 +531,215 @@ void NtcDecoder::DestroyComputePipelines(VulkanContext& ctx) {
     mPackUnpackCompileMs = 0.0f;
     mTranscodeEtc2CompileMs = 0.0f;
     mTranscodeBcCompileMs = 0.0f;
-    mDecodeDescSet = VK_NULL_HANDLE;
-    mPackDescSets[0] = mPackDescSets[1] = VK_NULL_HANDLE;
-    for (int sc = 0; sc < 2; ++sc) {
-        mUnpackDescSets[sc][0] = mUnpackDescSets[sc][1] = VK_NULL_HANDLE;
-        mTranscodeDescSets[sc] = VK_NULL_HANDLE;
-    }
 }
 
-bool NtcDecoder::AllocateCacheArrays(VulkanContext& ctx, uint32_t outRes, uint32_t layerCount) {
+bool NtcDecoder::AllocateCacheArrays(rhi::IRhiDevice& device, uint32_t outRes, uint32_t layerCount) {
     if (mCacheValid && mCacheRes == outRes && mCacheLayers == layerCount) {
-        UpdateDecodeOutputViews(ctx, mStorageAlbedoView, mStorageNormalView, mStorageOrmView);
+        UpdateDecodeOutputViews(device, mStorageAlbedoView, mStorageNormalView, mStorageOrmView);
         return true;
     }
-    DestroyCacheArrays(ctx);
+    DestroyCacheArrays(device);
     if (!mHasRg8Storage) {
-        MNR_LOG_ERROR("NtcDecoder: device lacks StorageImageExtendedFormats / R8G8_UNORM STORAGE_IMAGE_BIT");
+        MNR_LOG_ERROR("NtcDecoder: device lacks StorageImageExtendedFormats / R8G8_Unorm storage");
         return false;
     }
 
-    VkDevice dev = ctx.GetDevice();
-    VkPhysicalDevice phys = ctx.GetPhysicalDevice();
-
-    auto makeArray = [&](VkFormat createFmt, VkFormat sampleViewFmt, VkFormat storageViewFmt,
-                         VkImageCreateFlags createFlags, const char* name,
-                         GpuImage& outImg, VkImageView& outStorageView) -> bool {
-        VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(phys, createFmt, &fp);
-        VkFormatProperties stFp{};
-        vkGetPhysicalDeviceFormatProperties(phys, storageViewFmt, &stFp);
-        if ((stFp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0) {
-            return false;
-        }
-        const bool canBlit = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
-                             (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
-                             (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
-        const uint32_t mipLevels = (canBlit && outRes > 1u)
+    auto makeArray = [&](rhi::Format createFmt, rhi::Format storageViewFmt,
+                         bool mutableFmt, const char* name,
+                         rhi::TextureHandle& outTex, rhi::TextureViewHandle& outStorageView) -> bool {
+        const auto createSup = device.QueryFormatSupport(createFmt);
+        const auto storageSup = device.QueryFormatSupport(storageViewFmt);
+        if (!storageSup.storageImage) return false;
+        const uint32_t mipLevels = (createSup.linearBlit && outRes > 1u)
                                        ? (static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(outRes)))) + 1u)
                                        : 1u;
 
-        outImg.format = sampleViewFmt;
-        outImg.extent = {outRes, outRes};
-        outImg.mipLevels = mipLevels;
-        outImg.arrayLayers = layerCount;
-        outImg.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-        outImg.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        rhi::TextureUsage usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage |
+                                  rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
+        if (mutableFmt) usage = usage | rhi::TextureUsage::MutableFormat;
 
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.flags = createFlags;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = createFmt;
-        ici.extent = {outRes, outRes, 1};
-        ici.mipLevels = mipLevels;
-        ici.arrayLayers = layerCount;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
-                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        outTex = device.CreateTexture({
+            outRes, outRes, mipLevels, layerCount, rhi::TextureType::Tex2DArray, createFmt, usage, name
+        });
+        if (!outTex.IsValid()) return false;
 
-        VmaAllocationCreateInfo aci{};
-        aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-        MNR_VK_CHECK(vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &outImg.handle, &outImg.allocation, nullptr));
-
-        VkImageViewUsageCreateInfo sampleUsage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr,
-                                               VK_IMAGE_USAGE_SAMPLED_BIT};
-        VkImageViewCreateInfo siv{};
-        siv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        siv.pNext = &sampleUsage;
-        siv.image = outImg.handle;
-        siv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        siv.format = sampleViewFmt;
-        siv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, layerCount};
-        MNR_VK_CHECK(vkCreateImageView(dev, &siv, nullptr, &outImg.view));
-
-        VkImageViewUsageCreateInfo storageUsage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr,
-                                                VK_IMAGE_USAGE_STORAGE_BIT};
-        VkImageViewCreateInfo stv{};
-        stv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        stv.pNext = &storageUsage;
-        stv.image = outImg.handle;
-        stv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        stv.format = storageViewFmt;
-        stv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layerCount};
-        MNR_VK_CHECK(vkCreateImageView(dev, &stv, nullptr, &outStorageView));
-
-        if (name) {
-            ctx.SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(outImg.handle), name);
-        }
-        return true;
+        outStorageView = device.CreateTextureView({
+            outTex, rhi::TextureType::Tex2DArray, storageViewFmt, rhi::TextureUsage::Storage,
+            0, 1, 0, layerCount, name
+        });
+        return outStorageView.IsValid();
     };
 
-    if (!makeArray(VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM,
-                   VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+    if (!makeArray(rhi::Format::R8G8B8A8_Srgb, rhi::Format::R8G8B8A8_Unorm, true,
                    "NTC_CacheAlbedoSRGB", mCacheAlbedo, mStorageAlbedoView) ||
-        !makeArray(VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM,
-                   0, "NTC_CacheNormalRG8", mCacheNormal, mStorageNormalView) ||
-        !makeArray(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
-                   0, "NTC_CacheOrmRGBA8", mCacheOrm, mStorageOrmView)) {
-        DestroyCacheArrays(ctx);
+        !makeArray(rhi::Format::R8G8_Unorm, rhi::Format::R8G8_Unorm, false,
+                   "NTC_CacheNormalRG8", mCacheNormal, mStorageNormalView) ||
+        !makeArray(rhi::Format::R8G8B8A8_Unorm, rhi::Format::R8G8B8A8_Unorm, false,
+                   "NTC_CacheOrmRGBA8", mCacheOrm, mStorageOrmView)) {
+        DestroyCacheArrays(device);
         return false;
     }
 
     mCacheRes = outRes;
     mCacheLayers = layerCount;
     mCacheValid = true;
-    UpdateDecodeOutputViews(ctx, mStorageAlbedoView, mStorageNormalView, mStorageOrmView);
+    UpdateDecodeOutputViews(device, mStorageAlbedoView, mStorageNormalView, mStorageOrmView);
     return true;
 }
 
-void NtcDecoder::DestroyCacheArrays(VulkanContext& ctx) {
-    VkDevice dev = ctx.GetDevice();
-    if (mStorageAlbedoView) { vkDestroyImageView(dev, mStorageAlbedoView, nullptr); mStorageAlbedoView = VK_NULL_HANDLE; }
-    if (mStorageNormalView) { vkDestroyImageView(dev, mStorageNormalView, nullptr); mStorageNormalView = VK_NULL_HANDLE; }
-    if (mStorageOrmView) { vkDestroyImageView(dev, mStorageOrmView, nullptr); mStorageOrmView = VK_NULL_HANDLE; }
-    rhi::DestroyImage(ctx, mCacheAlbedo);
-    rhi::DestroyImage(ctx, mCacheNormal);
-    rhi::DestroyImage(ctx, mCacheOrm);
+void NtcDecoder::DestroyCacheArrays(rhi::IRhiDevice& device) {
+    device.DestroyTextureView(mStorageAlbedoView);
+    device.DestroyTextureView(mStorageNormalView);
+    device.DestroyTextureView(mStorageOrmView);
+    device.DestroyTexture(mCacheAlbedo);
+    device.DestroyTexture(mCacheNormal);
+    device.DestroyTexture(mCacheOrm);
     mCacheValid = false;
     mCacheRes = 0;
     mCacheLayers = 0;
+    ResetBindGroups(device);
 }
 
-void NtcDecoder::DestroyTranscodeArrays(VulkanContext& ctx) {
-    rhi::DestroyImage(ctx, mTranscodeAlbedo);
-    rhi::DestroyImage(ctx, mTranscodeNormal);
-    rhi::DestroyImage(ctx, mTranscodeOrm);
+void NtcDecoder::DestroyTranscodeArrays(rhi::IRhiDevice& device) {
+    device.DestroyTexture(mTranscodeAlbedo);
+    device.DestroyTexture(mTranscodeNormal);
+    device.DestroyTexture(mTranscodeOrm);
     mTranscodeValid = false;
     mTranscodeRes = 0;
     mTranscodeLayers = 0;
 }
 
-void NtcDecoder::UpdateUnpackScratchViews(VulkanContext& ctx, int scratchIdx,
-                                          VkImageView albView, VkImageView norView, VkImageView ormView) {
-    if (scratchIdx < 0 || scratchIdx > 1 || !albView || !norView || !ormView) return;
-    VkDevice dev = ctx.GetDevice();
-    VkDescriptorImageInfo imgs[3] = {
-        {VK_NULL_HANDLE, albView, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, norView, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, ormView, VK_IMAGE_LAYOUT_GENERAL},
-    };
+void NtcDecoder::ResetBindGroups(rhi::IRhiDevice& device) {
+    device.DestroyBindGroup(mDecodeGroup);
     for (int s = 0; s < 2; ++s) {
-        if (mUnpackDescSets[scratchIdx][s] == VK_NULL_HANDLE) continue;
-        VkWriteDescriptorSet uw[3]{};
-        for (uint32_t i = 0; i < 3u; ++i) {
-            uw[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUnpackDescSets[scratchIdx][s], 2u + i, 0, 1,
-                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &imgs[i], nullptr, nullptr};
+        device.DestroyBindGroup(mPackGroups[s]);
+        device.DestroyBindGroup(mTranscodeGroups[s]);
+        for (int sc = 0; sc < 2; ++sc) {
+            device.DestroyBindGroup(mUnpackGroups[sc][s]);
         }
-        vkUpdateDescriptorSets(dev, 3, uw, 0, nullptr);
+    }
+    if (!mDecodeLayout.IsValid() || !mPackLayout.IsValid() ||
+        !mUnpackLayout.IsValid() || !mTranscodeLayout.IsValid()) {
+        return;
+    }
+
+    using E = rhi::BindGroupEntry;
+    std::vector<rhi::BindGroupEntry> decodeEntries;
+    if (mDecodeUboBuf.IsValid()) {
+        decodeEntries.push_back(E::UniformDynamic(0, mDecodeUboBuf, sizeof(DecodeTileUbo)));
+    }
+    if (mAllLatentsBuf.IsValid()) {
+        decodeEntries.push_back(E::StorageBuf(1, mAllLatentsBuf));
+    }
+    if (mSharedWeightsBuf.IsValid()) {
+        decodeEntries.push_back(E::StorageBuf(2, mSharedWeightsBuf));
+    }
+    mDecodeGroup = device.CreateBindGroup({mDecodeLayout, std::move(decodeEntries), "NtcDecodeGroup"});
+
+    for (int s = 0; s < 2; ++s) {
+        mPackGroups[s] = device.CreateBindGroup({mPackLayout, {}, "NtcPackGroup"});
+        std::vector<rhi::BindGroupEntry> transEntries;
+        if (mTranscodeUboBuf.IsValid()) {
+            transEntries.push_back(E::UniformDynamic(0, mTranscodeUboBuf, sizeof(TranscodeUbo)));
+        }
+        mTranscodeGroups[s] = device.CreateBindGroup({mTranscodeLayout, std::move(transEntries), "NtcTranscodeGroup"});
+        for (int sc = 0; sc < 2; ++sc) {
+            mUnpackGroups[sc][s] = device.CreateBindGroup({mUnpackLayout, {}, "NtcUnpackGroup"});
+        }
+    }
+    if (mNpuSlots[0].inBuf.IsValid() && mNpuSlots[0].outBuf.IsValid()) {
+        UpdateNpuSlotDescriptors(device);
     }
 }
 
-void NtcDecoder::UpdateDecodeOutputViews(VulkanContext& ctx,
-                                         VkImageView albView,
-                                         VkImageView norView,
-                                         VkImageView ormView) {
-    if (mDecodeDescSet == VK_NULL_HANDLE || !albView || !norView || !ormView) return;
-    VkDevice dev = ctx.GetDevice();
-    VkDescriptorImageInfo imgs[3] = {
-        {VK_NULL_HANDLE, albView, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, norView, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, ormView, VK_IMAGE_LAYOUT_GENERAL},
-    };
-    VkWriteDescriptorSet w[3]{};
-    for (uint32_t i = 0; i < 3u; ++i) {
-        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDecodeDescSet, 3u + i, 0, 1,
-                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &imgs[i], nullptr, nullptr};
+void NtcDecoder::UpdateUnpackScratchViews(rhi::IRhiDevice& device, int scratchIdx,
+                                          rhi::TextureViewHandle albView,
+                                          rhi::TextureViewHandle norView,
+                                          rhi::TextureViewHandle ormView) {
+    if (scratchIdx < 0 || scratchIdx > 1 || !albView.IsValid() || !norView.IsValid() || !ormView.IsValid()) return;
+    using E = rhi::BindGroupEntry;
+    for (int s = 0; s < 2; ++s) {
+        if (!mUnpackGroups[scratchIdx][s].IsValid()) continue;
+        device.UpdateBindGroup(mUnpackGroups[scratchIdx][s], {
+            E::StorageTexView(2, albView),
+            E::StorageTexView(3, norView),
+            E::StorageTexView(4, ormView),
+        });
     }
-    vkUpdateDescriptorSets(dev, 3, w, 0, nullptr);
-    UpdateUnpackScratchViews(ctx, 0, albView, norView, ormView);
 }
 
-bool NtcDecoder::CreateScratchTarget(VulkanContext& ctx, uint32_t outRes, ScratchMaterialTarget& out) {
-    DestroyScratchTarget(ctx, out);
-    VkDevice dev = ctx.GetDevice();
-    VkPhysicalDevice phys = ctx.GetPhysicalDevice();
+void NtcDecoder::UpdateDecodeOutputViews(rhi::IRhiDevice& device,
+                                         rhi::TextureViewHandle albView,
+                                         rhi::TextureViewHandle norView,
+                                         rhi::TextureViewHandle ormView) {
+    if (!mDecodeGroup.IsValid() || !albView.IsValid() || !norView.IsValid() || !ormView.IsValid()) return;
+    using E = rhi::BindGroupEntry;
+    device.UpdateBindGroup(mDecodeGroup, {
+        E::StorageTexView(3, albView),
+        E::StorageTexView(4, norView),
+        E::StorageTexView(5, ormView),
+    });
+    UpdateUnpackScratchViews(device, 0, albView, norView, ormView);
+}
 
-    auto makeLayer1 = [&](VkFormat createFmt, VkFormat sampleViewFmt, VkFormat storageViewFmt,
-                          VkImageCreateFlags flags, const char* name,
-                          GpuImage& img, VkImageView& outStorageView, VkImageView* outExtraUnormSample) -> bool {
-        VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(phys, createFmt, &fp);
-        const bool canBlit = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
-                             (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
-                             (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
-        const uint32_t mipLevels = (canBlit && outRes > 1u)
+bool NtcDecoder::CreateScratchTarget(rhi::IRhiDevice& device, uint32_t outRes, ScratchMaterialTarget& out) {
+    DestroyScratchTarget(device, out);
+
+    auto makeLayer1 = [&](rhi::Format createFmt, rhi::Format storageViewFmt,
+                          bool mutableFmt, const char* name,
+                          rhi::TextureHandle& tex, rhi::TextureViewHandle& outStorageView,
+                          rhi::TextureViewHandle* outExtraUnormSample) -> bool {
+        const auto createSup = device.QueryFormatSupport(createFmt);
+        const uint32_t mipLevels = (createSup.linearBlit && outRes > 1u)
                                        ? (static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(outRes)))) + 1u)
                                        : 1u;
-        img.format = sampleViewFmt;
-        img.extent = {outRes, outRes};
-        img.mipLevels = mipLevels;
-        img.arrayLayers = 1;
-        img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-        img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        rhi::TextureUsage usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage |
+                                  rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
+        if (mutableFmt) usage = usage | rhi::TextureUsage::MutableFormat;
 
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.flags = flags;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = createFmt;
-        ici.extent = {outRes, outRes, 1};
-        ici.mipLevels = mipLevels;
-        ici.arrayLayers = 1;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
-                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-        VmaAllocationCreateInfo aci{};
-        aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-        MNR_VK_CHECK(vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &img.handle, &img.allocation, nullptr));
-
-        VkImageViewUsageCreateInfo sampleUsage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr,
-                                               VK_IMAGE_USAGE_SAMPLED_BIT};
-        VkImageViewCreateInfo siv{};
-        siv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        siv.pNext = &sampleUsage;
-        siv.image = img.handle;
-        siv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        siv.format = sampleViewFmt;
-        siv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, 1};
-        MNR_VK_CHECK(vkCreateImageView(dev, &siv, nullptr, &img.view));
+        tex = device.CreateTexture({
+            outRes, outRes, mipLevels, 1, rhi::TextureType::Tex2DArray, createFmt, usage, name
+        });
+        if (!tex.IsValid()) return false;
 
         if (outExtraUnormSample) {
-            VkImageViewCreateInfo uiv = siv;
-            uiv.format = VK_FORMAT_R8G8B8A8_UNORM;
-            MNR_VK_CHECK(vkCreateImageView(dev, &uiv, nullptr, outExtraUnormSample));
+            *outExtraUnormSample = device.CreateTextureView({
+                tex, rhi::TextureType::Tex2DArray, rhi::Format::R8G8B8A8_Unorm, rhi::TextureUsage::Sampled,
+                0, mipLevels, 0, 1, name
+            });
+            if (!outExtraUnormSample->IsValid()) return false;
         }
-
-        VkImageViewUsageCreateInfo storageUsage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr,
-                                                VK_IMAGE_USAGE_STORAGE_BIT};
-        VkImageViewCreateInfo stv{};
-        stv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        stv.pNext = &storageUsage;
-        stv.image = img.handle;
-        stv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        stv.format = storageViewFmt;
-        stv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        MNR_VK_CHECK(vkCreateImageView(dev, &stv, nullptr, &outStorageView));
-
-        if (name) {
-            ctx.SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(img.handle), name);
-        }
-        return true;
+        outStorageView = device.CreateTextureView({
+            tex, rhi::TextureType::Tex2DArray, storageViewFmt, rhi::TextureUsage::Storage,
+            0, 1, 0, 1, name
+        });
+        return outStorageView.IsValid();
     };
 
-    // Scratch albedo is SRGB mutable so mipmap blits filter in true linear light, while albUnormSampleView
-    // lets the GPU ETC2/BC1 compressor read exact sRGB [0..1] bytes directly with zero round-trip loss!
-    if (!makeLayer1(VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM,
-                    VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+    if (!makeLayer1(rhi::Format::R8G8B8A8_Srgb, rhi::Format::R8G8B8A8_Unorm, true,
                     "NTC_ScratchAlbedo", out.albedo, out.albStorageView, &out.albUnormSampleView) ||
-        !makeLayer1(VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM,
-                    0, "NTC_ScratchNormal", out.normal, out.norStorageView, nullptr) ||
-        !makeLayer1(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
-                    0, "NTC_ScratchOrm", out.orm, out.ormStorageView, nullptr)) {
-        DestroyScratchTarget(ctx, out);
+        !makeLayer1(rhi::Format::R8G8_Unorm, rhi::Format::R8G8_Unorm, false,
+                    "NTC_ScratchNormal", out.normal, out.norStorageView, nullptr) ||
+        !makeLayer1(rhi::Format::R8G8B8A8_Unorm, rhi::Format::R8G8B8A8_Unorm, false,
+                    "NTC_ScratchOrm", out.orm, out.ormStorageView, nullptr)) {
+        DestroyScratchTarget(device, out);
         return false;
     }
     return true;
 }
 
-void NtcDecoder::DestroyScratchTarget(VulkanContext& ctx, ScratchMaterialTarget& s) {
-    VkDevice dev = ctx.GetDevice();
-    if (s.albUnormSampleView) { vkDestroyImageView(dev, s.albUnormSampleView, nullptr); s.albUnormSampleView = VK_NULL_HANDLE; }
-    if (s.albStorageView) { vkDestroyImageView(dev, s.albStorageView, nullptr); s.albStorageView = VK_NULL_HANDLE; }
-    if (s.norStorageView) { vkDestroyImageView(dev, s.norStorageView, nullptr); s.norStorageView = VK_NULL_HANDLE; }
-    if (s.ormStorageView) { vkDestroyImageView(dev, s.ormStorageView, nullptr); s.ormStorageView = VK_NULL_HANDLE; }
-    rhi::DestroyImage(ctx, s.albedo);
-    rhi::DestroyImage(ctx, s.normal);
-    rhi::DestroyImage(ctx, s.orm);
+void NtcDecoder::DestroyScratchTarget(rhi::IRhiDevice& device, ScratchMaterialTarget& s) {
+    device.DestroyTextureView(s.albUnormSampleView);
+    device.DestroyTextureView(s.albStorageView);
+    device.DestroyTextureView(s.norStorageView);
+    device.DestroyTextureView(s.ormStorageView);
+    device.DestroyTexture(s.albedo);
+    device.DestroyTexture(s.normal);
+    device.DestroyTexture(s.orm);
 }
 
-bool NtcDecoder::AllocateNpuTileSlots(VulkanContext& ctx, const NeuralTensorSpec& inSpec, const NeuralTensorSpec& outSpec) {
-    DestroyNpuTileSlots(ctx);
+bool NtcDecoder::AllocateNpuTileSlots(rhi::IRhiDevice& device, const NeuralTensorSpec& inSpec, const NeuralTensorSpec& outSpec) {
+    DestroyNpuTileSlots(device);
 
     NeuralTensorDesc inDesc{};
     inDesc.name = "input";
@@ -935,45 +758,51 @@ bool NtcDecoder::AllocateNpuTileSlots(VulkanContext& ctx, const NeuralTensorSpec
     bool allocatedZeroCopy = false;
 
     if (wantsZeroCopy) {
-        const VkDeviceSize inBytes = inDesc.ByteSize();
-        const VkDeviceSize outBytes = outDesc.ByteSize();
+        const uint64_t inBytes = inDesc.ByteSize();
+        const uint64_t outBytes = outDesc.ByteSize();
         bool okAll = true;
         for (int s = 0; s < 2; ++s) {
             mNpuSlots[s].inDesc = inDesc;
             mNpuSlots[s].outDesc = outDesc;
-#if defined(MNR_PLATFORM_ANDROID)
-            bool okIn = rhi::CreateExternalAhbBuffer(
-                ctx, inBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                mNpuSlots[s].inBuf, &mNpuSlots[s].inNativeHandle, "NTC_TileInAHB");
-            bool okOut = okIn && rhi::CreateExternalAhbBuffer(
-                ctx, outBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                mNpuSlots[s].outBuf, &mNpuSlots[s].outNativeHandle, "NTC_TileOutAHB");
-#elif defined(MNR_PLATFORM_IOS)
-            bool okIn = rhi::CreateExternalIosSurfaceBuffer(
-                ctx, inBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                mNpuSlots[s].inBuf, &mNpuSlots[s].inNativeHandle, "NTC_TileInIOSurface");
-            bool okOut = okIn && rhi::CreateExternalIosSurfaceBuffer(
-                ctx, outBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                mNpuSlots[s].outBuf, &mNpuSlots[s].outNativeHandle, "NTC_TileOutIOSurface");
-#else
-            bool okIn = false, okOut = false;
-#endif
+            rhi::ExternalSharedBufferInfo inExt{}, outExt{};
+            bool okIn = device.CreateExternalSharedBuffer(
+                inBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst, inExt, "NTC_TileInShared");
+            bool okOut = okIn && device.CreateExternalSharedBuffer(
+                outBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferSrc | rhi::BufferUsage::TransferDst,
+                outExt, "NTC_TileOutShared");
             if (!okIn || !okOut) {
+                if (okIn) device.DestroyExternalSharedBuffer(inExt);
                 okAll = false;
                 break;
             }
+            mNpuSlots[s].inBuf = inExt.buffer;
+            mNpuSlots[s].inMapped = inExt.mappedPtr;
+            mNpuSlots[s].inBytes = inExt.size;
+            mNpuSlots[s].inNativeHandle = inExt.nativeHandle;
+            mNpuSlots[s].inUsesForeignQueue = inExt.usesForeignQueue;
+
+            mNpuSlots[s].outBuf = outExt.buffer;
+            mNpuSlots[s].outMapped = outExt.mappedPtr;
+            mNpuSlots[s].outBytes = outExt.size;
+            mNpuSlots[s].outNativeHandle = outExt.nativeHandle;
+            mNpuSlots[s].outUsesForeignQueue = outExt.usesForeignQueue;
             mNpuSlots[s].isZeroCopy = true;
         }
         if (okAll) {
-            allocatedZeroCopy = true;
-            ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+            const bool clearedOk = device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
                 for (int s = 0; s < 2; ++s) {
-                    vkCmdFillBuffer(cmd, mNpuSlots[s].inBuf.handle, 0, VK_WHOLE_SIZE, 0u);
-                    vkCmdFillBuffer(cmd, mNpuSlots[s].outBuf.handle, 0, VK_WHOLE_SIZE, 0u);
+                    cmd.FillBuffer(mNpuSlots[s].inBuf, 0, 0, 0u);
+                    cmd.FillBuffer(mNpuSlots[s].outBuf, 0, 0, 0u);
                 }
             });
+            if (clearedOk) {
+                allocatedZeroCopy = true;
+            } else {
+                MNR_LOG_WARN("NtcDecoder::AllocateNpuTileSlots: GPU zero-fill submit failed on zero-copy slots -> falling back to staging");
+                DestroyNpuTileSlots(device);
+            }
         } else {
-            DestroyNpuTileSlots(ctx);
+            DestroyNpuTileSlots(device);
         }
     }
 
@@ -987,86 +816,101 @@ bool NtcDecoder::AllocateNpuTileSlots(VulkanContext& ctx, const NeuralTensorSpec
             outDesc.dtype = NeuralDType::Float32;
             outDesc.layout = NeuralTensorLayout::NCHW;
         }
-        const VkDeviceSize inBytes = inDesc.ByteSize();
-        const VkDeviceSize outBytes = outDesc.ByteSize();
+        const uint64_t inBytes = inDesc.ByteSize();
+        const uint64_t outBytes = outDesc.ByteSize();
         for (int s = 0; s < 2; ++s) {
             mNpuSlots[s].inDesc = inDesc;
             mNpuSlots[s].outDesc = outDesc;
             mNpuSlots[s].isZeroCopy = false;
-            mNpuSlots[s].inBuf = rhi::CreateBuffer(
-                ctx, inBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VMA_MEMORY_USAGE_GPU_TO_CPU, true, "NTC_TileInStaging");
-            mNpuSlots[s].outBuf = rhi::CreateBuffer(
-                ctx, outBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                VMA_MEMORY_USAGE_CPU_TO_GPU, true, "NTC_TileOutStaging");
-            if (mNpuSlots[s].outBuf.mapped) {
-                std::memset(mNpuSlots[s].outBuf.mapped, 0, static_cast<size_t>(outBytes));
-                FlushIfHostBuffer(ctx, mNpuSlots[s].outBuf);
+            mNpuSlots[s].inBuf = device.CreateBuffer({
+                inBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst,
+                rhi::MemoryUsage::GpuToCpu, true, "NTC_TileInStaging"
+            });
+            mNpuSlots[s].inMapped = device.GetBufferMappedPtr(mNpuSlots[s].inBuf);
+            mNpuSlots[s].inBytes = device.GetBufferSize(mNpuSlots[s].inBuf);
+
+            mNpuSlots[s].outBuf = device.CreateBuffer({
+                outBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferSrc,
+                rhi::MemoryUsage::CpuToGpu, true, "NTC_TileOutStaging"
+            });
+            mNpuSlots[s].outMapped = device.GetBufferMappedPtr(mNpuSlots[s].outBuf);
+            mNpuSlots[s].outBytes = device.GetBufferSize(mNpuSlots[s].outBuf);
+
+            if (!mNpuSlots[s].inBuf.IsValid() || !mNpuSlots[s].inMapped ||
+                !mNpuSlots[s].outBuf.IsValid() || !mNpuSlots[s].outMapped) {
+                MNR_LOG_ERROR("NtcDecoder::AllocateNpuTileSlots: staging buffer or host mapping failed for slot %d", s);
+                DestroyNpuTileSlots(device);
+                return false;
             }
+
+            std::memset(mNpuSlots[s].outMapped, 0, static_cast<size_t>(outBytes));
+            device.FlushMappedBuffer(mNpuSlots[s].outBuf, 0, outBytes);
         }
     }
 
-    UpdateNpuSlotDescriptors(ctx);
+    UpdateNpuSlotDescriptors(device);
     return true;
 }
 
-void NtcDecoder::DestroyNpuTileSlots(VulkanContext& ctx) {
+void NtcDecoder::DestroyNpuTileSlots(rhi::IRhiDevice& device) {
     if (mNpuRuntime && mNpuZeroCopyBound) {
         mNpuRuntime->UnbindZeroCopySlots();
         mNpuZeroCopyBound = false;
     }
     for (int s = 0; s < 2; ++s) {
-        rhi::DestroyBuffer(ctx, mNpuSlots[s].inBuf);
-        rhi::DestroyBuffer(ctx, mNpuSlots[s].outBuf);
-        if (mNpuSlots[s].inNativeHandle) {
-#if defined(MNR_PLATFORM_ANDROID)
-            rhi::ReleaseExternalAhbHandle(mNpuSlots[s].inNativeHandle);
-#elif defined(MNR_PLATFORM_IOS)
-            rhi::ReleaseExternalIosSurfaceHandle(mNpuSlots[s].inNativeHandle);
-#endif
-            mNpuSlots[s].inNativeHandle = nullptr;
+        if (mNpuSlots[s].isZeroCopy) {
+            rhi::ExternalSharedBufferInfo inInfo{mNpuSlots[s].inBuf, mNpuSlots[s].inNativeHandle,
+                                                 mNpuSlots[s].inMapped, mNpuSlots[s].inBytes,
+                                                 mNpuSlots[s].inUsesForeignQueue};
+            rhi::ExternalSharedBufferInfo outInfo{mNpuSlots[s].outBuf, mNpuSlots[s].outNativeHandle,
+                                                  mNpuSlots[s].outMapped, mNpuSlots[s].outBytes,
+                                                  mNpuSlots[s].outUsesForeignQueue};
+            device.DestroyExternalSharedBuffer(inInfo);
+            device.DestroyExternalSharedBuffer(outInfo);
+        } else {
+            device.DestroyBuffer(mNpuSlots[s].inBuf);
+            device.DestroyBuffer(mNpuSlots[s].outBuf);
         }
-        if (mNpuSlots[s].outNativeHandle) {
-#if defined(MNR_PLATFORM_ANDROID)
-            rhi::ReleaseExternalAhbHandle(mNpuSlots[s].outNativeHandle);
-#elif defined(MNR_PLATFORM_IOS)
-            rhi::ReleaseExternalIosSurfaceHandle(mNpuSlots[s].outNativeHandle);
-#endif
-            mNpuSlots[s].outNativeHandle = nullptr;
+        mNpuSlots[s] = NpuTileSlot{};
+    }
+    // Purge stale NPU input/output buffer bindings from pack/unpack groups without disturbing decode/transcode groups
+    for (int s = 0; s < 2; ++s) {
+        device.DestroyBindGroup(mPackGroups[s]);
+        if (mPackLayout.IsValid()) {
+            mPackGroups[s] = device.CreateBindGroup({mPackLayout, {}, "NtcPackGroup"});
         }
-        mNpuSlots[s].isZeroCopy = false;
-        mNpuSlots[s].inReleasedToForeign = false;
-        mNpuSlots[s].outReleasedToForeign = false;
+        for (int sc = 0; sc < 2; ++sc) {
+            device.DestroyBindGroup(mUnpackGroups[sc][s]);
+            if (mUnpackLayout.IsValid()) {
+                mUnpackGroups[sc][s] = device.CreateBindGroup({mUnpackLayout, {}, "NtcUnpackGroup"});
+            }
+        }
     }
 }
 
-void NtcDecoder::UpdateNpuSlotDescriptors(VulkanContext& ctx) {
-    VkDevice dev = ctx.GetDevice();
+void NtcDecoder::UpdateNpuSlotDescriptors(rhi::IRhiDevice& device) {
+    using E = rhi::BindGroupEntry;
     for (int s = 0; s < 2; ++s) {
         if (!mNpuSlots[s].inBuf.IsValid() || !mNpuSlots[s].outBuf.IsValid()) continue;
-        VkDescriptorBufferInfo packUbo{mPackUboBuf.handle, mUboStride * static_cast<VkDeviceSize>(s), sizeof(PackTileUbo)};
-        VkDescriptorBufferInfo latInfo{mAllLatentsBuf.handle, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo inTen{mNpuSlots[s].inBuf.handle, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet pw[3] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackDescSets[s], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &packUbo, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackDescSets[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &latInfo, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mPackDescSets[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &inTen, nullptr},
-        };
-        vkUpdateDescriptorSets(dev, 3, pw, 0, nullptr);
-
-        VkDescriptorBufferInfo unpUbo{mUnpackUboBuf.handle, mUboStride * static_cast<VkDeviceSize>(s), sizeof(UnpackTileUbo)};
-        VkDescriptorBufferInfo outTen{mNpuSlots[s].outBuf.handle, 0, VK_WHOLE_SIZE};
+        const uint64_t uboOff = mUboStride * static_cast<uint64_t>(s);
+        device.UpdateBindGroup(mPackGroups[s], {
+            E::Uniform(0, mPackUboBuf, sizeof(PackTileUbo), uboOff),
+            E::StorageBuf(1, mAllLatentsBuf),
+            E::StorageBuf(2, mNpuSlots[s].inBuf),
+        });
         for (int sc = 0; sc < 2; ++sc) {
-            VkWriteDescriptorSet uw[2] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUnpackDescSets[sc][s], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &unpUbo, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mUnpackDescSets[sc][s], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outTen, nullptr},
-            };
-            vkUpdateDescriptorSets(dev, 2, uw, 0, nullptr);
+            device.UpdateBindGroup(mUnpackGroups[sc][s], {
+                E::Uniform(0, mUnpackUboBuf, sizeof(UnpackTileUbo), uboOff),
+                E::StorageBuf(1, mNpuSlots[s].outBuf),
+            });
         }
+    }
+    if (mCacheValid && mStorageAlbedoView.IsValid() && mStorageNormalView.IsValid() && mStorageOrmView.IsValid()) {
+        UpdateUnpackScratchViews(device, 0, mStorageAlbedoView, mStorageNormalView, mStorageOrmView);
     }
 }
 
-bool NtcDecoder::EnsureNpuRuntime(VulkanContext& ctx, const NeuralRuntimeManager* runtimeMgr,
+bool NtcDecoder::EnsureNpuRuntime(rhi::IRhiDevice& device, const NeuralRuntimeManager* runtimeMgr,
                                   int backendPref, std::string& outReason) {
     outReason.clear();
     if (!runtimeMgr) {
@@ -1075,25 +919,25 @@ bool NtcDecoder::EnsureNpuRuntime(VulkanContext& ctx, const NeuralRuntimeManager
     }
     if (mNpuRuntime && mNpuRuntime->IsModelLoaded()) {
         if (backendPref == mLoadedNpuBackendPref ||
-            (backendPref == 0 && IsDedicatedHardwareNpuKind(mNpuRuntime->GetKind())) ||
+            (backendPref == 0 && IsMobileNeuralRuntimeKind(mNpuRuntime->GetKind())) ||
             (backendPref == 2)) {
             mLoadedNpuBackendPref = backendPref;
             return true;
         }
     }
-    DestroyNpuRuntime(ctx);
+    DestroyNpuRuntime(device);
     const auto tNpuInit0 = std::chrono::steady_clock::now();
 
     if (backendPref == 0) {
         bool hasMobileNpu = false;
         for (const auto& p : runtimeMgr->GetProbeReport()) {
-            if (p.available && IsDedicatedHardwareNpuKind(p.kind)) {
+            if (p.available && IsMobileNeuralRuntimeKind(p.kind)) {
                 hasMobileNpu = true;
                 break;
             }
         }
         if (!hasMobileNpu) {
-            outReason = "Auto selected zero-copy Vulkan Compute FP16 (select 'NPU Single-Graph' for DirectML preview)";
+            outReason = "Auto selected zero-copy GPU Compute FP16 (select 'NPU Single-Graph' for DirectML preview)";
             return false;
         }
     }
@@ -1115,13 +959,11 @@ bool NtcDecoder::EnsureNpuRuntime(VulkanContext& ctx, const NeuralRuntimeManager
         outReason = fbReason.empty() ? "No NPU runtime available -> GPU Compute FP16 fallback" : fbReason;
         return false;
     }
-
-    if (backendPref == 0 && !IsDedicatedHardwareNpuKind(rt->GetKind())) {
+    if (backendPref == 0 && !IsMobileNeuralRuntimeKind(rt->GetKind())) {
         rt->Unload();
-        outReason = "Auto selected zero-copy Vulkan Compute FP16 (select 'NPU Single-Graph' for DirectML preview)";
+        outReason = "Auto selected zero-copy GPU Compute FP16 (select 'NPU Single-Graph' for DirectML preview)";
         return false;
     }
-
     if (backendPref == 2 && rt->GetKind() == NeuralBackendKind::OnnxRuntimeCpu) {
         outReason = "Requested NPU/DirectML unavailable -> downgraded to ONNX Runtime CPU";
     }
@@ -1131,60 +973,51 @@ bool NtcDecoder::EnsureNpuRuntime(VulkanContext& ctx, const NeuralRuntimeManager
 
     NeuralTensorSpec inSpec = mNpuRuntime->GetPreferredInputSpec();
     NeuralTensorSpec outSpec = mNpuRuntime->GetPreferredOutputSpec();
-    AllocateNpuTileSlots(ctx, inSpec, outSpec);
+    if (!AllocateNpuTileSlots(device, inSpec, outSpec)) {
+        outReason = "NPU tile slot allocation failed -> GPU Compute fallback";
+        DestroyNpuRuntime(device);
+        return false;
+    }
 
     if (mNpuRuntime->SupportsZeroCopyHandles() && mNpuSlots[0].isZeroCopy && mNpuSlots[1].isZeroCopy) {
+        bool foreignReleaseOk = true;
         if (mSupportsForeignQueue &&
-            (mNpuSlots[0].inBuf.usesForeignQueue || mNpuSlots[0].outBuf.usesForeignQueue)) {
-            ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-                std::vector<VkBufferMemoryBarrier> rels;
-                rels.reserve(4);
+            (mNpuSlots[0].inUsesForeignQueue || mNpuSlots[0].outUsesForeignQueue)) {
+            foreignReleaseOk = device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
                 for (int s = 0; s < 2; ++s) {
-                    if (mNpuSlots[s].inBuf.usesForeignQueue && !mNpuSlots[s].inReleasedToForeign) {
-                        VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-                        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                        b.dstAccessMask = 0;
-                        b.srcQueueFamilyIndex = mGraphicsQueueFamily;
-                        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-                        b.buffer = mNpuSlots[s].inBuf.handle;
-                        b.offset = 0;
-                        b.size = VK_WHOLE_SIZE;
-                        rels.push_back(b);
-                        mNpuSlots[s].inReleasedToForeign = true;
+                    if (mNpuSlots[s].inUsesForeignQueue) {
+                        cmd.ReleaseBufferToForeignQueue(mNpuSlots[s].inBuf, mNpuSlots[s].inReleasedToForeign, true);
                     }
-                    if (mNpuSlots[s].outBuf.usesForeignQueue && !mNpuSlots[s].outReleasedToForeign) {
-                        VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-                        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                        b.dstAccessMask = 0;
-                        b.srcQueueFamilyIndex = mGraphicsQueueFamily;
-                        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-                        b.buffer = mNpuSlots[s].outBuf.handle;
-                        b.offset = 0;
-                        b.size = VK_WHOLE_SIZE;
-                        rels.push_back(b);
-                        mNpuSlots[s].outReleasedToForeign = true;
+                    if (mNpuSlots[s].outUsesForeignQueue) {
+                        cmd.ReleaseBufferToForeignQueue(mNpuSlots[s].outBuf, mNpuSlots[s].outReleasedToForeign, true);
                     }
-                }
-                if (!rels.empty()) {
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                         0, 0, nullptr, static_cast<uint32_t>(rels.size()), rels.data(), 0, nullptr);
                 }
             });
         }
 
-        std::vector<NeuralBufferView> inViews(2), outViews(2);
-        for (int s = 0; s < 2; ++s) {
-            inViews[s] = {mNpuSlots[s].inBuf.mapped, mNpuSlots[s].inNativeHandle,
-                          mNpuSlots[s].inDesc.ByteSize(), static_cast<uint32_t>(s), mNpuSlots[s].inDesc};
-            outViews[s] = {mNpuSlots[s].outBuf.mapped, mNpuSlots[s].outNativeHandle,
-                           mNpuSlots[s].outDesc.ByteSize(), static_cast<uint32_t>(s), mNpuSlots[s].outDesc};
-        }
         std::string bindErr;
-        if (mNpuRuntime->BindZeroCopySlots(inViews, outViews, bindErr)) {
+        bool boundOk = false;
+        if (foreignReleaseOk) {
+            std::vector<NeuralBufferView> inViews(2), outViews(2);
+            for (int s = 0; s < 2; ++s) {
+                inViews[s] = {mNpuSlots[s].inMapped, mNpuSlots[s].inNativeHandle,
+                              mNpuSlots[s].inDesc.ByteSize(), static_cast<uint32_t>(s), mNpuSlots[s].inDesc};
+                outViews[s] = {mNpuSlots[s].outMapped, mNpuSlots[s].outNativeHandle,
+                               mNpuSlots[s].outDesc.ByteSize(), static_cast<uint32_t>(s), mNpuSlots[s].outDesc};
+            }
+            boundOk = mNpuRuntime->BindZeroCopySlots(inViews, outViews, bindErr);
+        } else {
+            bindErr = "Foreign queue release GPU submit failed";
+        }
+        if (boundOk) {
             mNpuZeroCopyBound = true;
         } else {
-            MNR_LOG_WARN("NtcDecoder: zero-copy AHB bind failed (%s); falling back to FP32 NCHW staging", bindErr.c_str());
-            AllocateNpuTileSlots(ctx, NeuralTensorSpec{}, NeuralTensorSpec{});
+            MNR_LOG_WARN("NtcDecoder: zero-copy bind failed (%s); falling back to FP32 NCHW staging", bindErr.c_str());
+            if (!AllocateNpuTileSlots(device, NeuralTensorSpec{}, NeuralTensorSpec{})) {
+                outReason = "NPU staging fallback allocation failed";
+                DestroyNpuRuntime(device);
+                return false;
+            }
         }
     }
     mNpuRuntimeInitMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tNpuInit0).count();
@@ -1193,8 +1026,8 @@ bool NtcDecoder::EnsureNpuRuntime(VulkanContext& ctx, const NeuralRuntimeManager
     return true;
 }
 
-void NtcDecoder::DestroyNpuRuntime(VulkanContext& ctx) {
-    DestroyNpuTileSlots(ctx);
+void NtcDecoder::DestroyNpuRuntime(rhi::IRhiDevice& device) {
+    DestroyNpuTileSlots(device);
     if (mNpuRuntime) {
         mNpuRuntime->Unload();
         mNpuRuntime.reset();
@@ -1203,111 +1036,81 @@ void NtcDecoder::DestroyNpuRuntime(VulkanContext& ctx) {
     mNpuRuntimeInitMs = 0.0f;
 }
 
-void NtcDecoder::GenerateCacheMipmaps(VulkanContext& ctx, VkCommandBuffer cmd) {
-    (void)ctx;
-    BlitArrayMipchain(cmd, mCacheAlbedo);
-    BlitArrayMipchain(cmd, mCacheNormal);
-    BlitArrayMipchain(cmd, mCacheOrm);
+void NtcDecoder::GenerateCacheMipmaps(rhi::ICommandList& cmd) {
+    cmd.GenerateMipmaps(mCacheAlbedo);
+    cmd.GenerateMipmaps(mCacheNormal);
+    cmd.GenerateMipmaps(mCacheOrm);
 }
 
-bool NtcDecoder::DecodeViaGpuCompute(VulkanContext& ctx, uint32_t outRes, uint32_t mipLevel, bool useFp16) {
+bool NtcDecoder::DecodeViaGpuCompute(rhi::IRhiDevice& device, uint32_t outRes, uint32_t mipLevel, bool useFp16) {
     bool actualFp16 = false;
-    VkPipeline pipe = EnsureGpuDecodePipeline(ctx, useFp16, actualFp16);
-    if (pipe == VK_NULL_HANDLE) return false;
+    rhi::PipelineHandle pipe = EnsureGpuDecodePipeline(device, useFp16, actualFp16);
+    if (!pipe.IsValid()) return false;
     const uint32_t matCount = static_cast<uint32_t>(mMaterials.size());
 
-    auto* uboBase = static_cast<uint8_t*>(mDecodeUboBuf.mapped);
+    auto* uboBase = static_cast<uint8_t*>(device.GetBufferMappedPtr(mDecodeUboBuf));
+    if (!uboBase || !mDecodeGroup.IsValid()) {
+        MNR_LOG_ERROR("NtcDecoder::DecodeViaGpuCompute: invalid UBO mapping or bind group");
+        return false;
+    }
     for (uint32_t i = 0; i < matCount; ++i) {
         const auto& m = mMaterials[i];
         DecodeTileUbo u{};
-        u.tileRect[0] = 0;
-        u.tileRect[1] = 0;
-        u.tileRect[2] = outRes;
-        u.tileRect[3] = outRes;
-        u.mipAndLayer[0] = outRes;
-        u.mipAndLayer[1] = mipLevel;
-        u.mipAndLayer[2] = i;
-        u.mipAndLayer[3] = m.g0ByteOffset;
-        u.gridOffsets[0] = m.g1ByteOffset;
-        u.gridOffsets[1] = m.g2ByteOffset;
-        u.gridOffsets[2] = m.gridConfig;
+        u.tileRect[0] = 0; u.tileRect[1] = 0; u.tileRect[2] = outRes; u.tileRect[3] = outRes;
+        u.mipAndLayer[0] = outRes; u.mipAndLayer[1] = mipLevel; u.mipAndLayer[2] = i; u.mipAndLayer[3] = m.g0ByteOffset;
+        u.gridOffsets[0] = m.g1ByteOffset; u.gridOffsets[1] = m.g2ByteOffset; u.gridOffsets[2] = m.gridConfig;
         for (int c = 0; c < 4; ++c) {
-            u.outScale0[c] = m.outScale[c];
-            u.outScale1[c] = m.outScale[c + 4];
-            u.outBias0[c] = m.outBias[c];
-            u.outBias1[c] = m.outBias[c + 4];
+            u.outScale0[c] = m.outScale[c]; u.outScale1[c] = m.outScale[c + 4];
+            u.outBias0[c] = m.outBias[c];   u.outBias1[c] = m.outBias[c + 4];
         }
-        std::memcpy(uboBase + mUboStride * static_cast<VkDeviceSize>(i), &u, sizeof(u));
+        std::memcpy(uboBase + mUboStride * static_cast<uint64_t>(i), &u, sizeof(u));
     }
-    FlushIfHostBuffer(ctx, mDecodeUboBuf);
+    device.FlushMappedBuffer(mDecodeUboBuf, 0, mUboStride * matCount);
 
     const uint32_t gx = (outRes + 7u) / 8u;
     const uint32_t gy = (outRes + 7u) / 8u;
 
-    VkQueryPool tsPool = VK_NULL_HANDLE;
-    const bool useTs = ctx.GetCaps().supportsTimestampQueries;
-    if (useTs) {
-        VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 3u, 0};
-        if (vkCreateQueryPool(ctx.GetDevice(), &qci, nullptr, &tsPool) != VK_SUCCESS) {
-            tsPool = VK_NULL_HANDLE;
-        }
-    }
-
+    std::vector<double> tsMs;
     const auto t0 = std::chrono::steady_clock::now();
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        if (tsPool) vkCmdResetQueryPool(cmd, tsPool, 0, 3u);
-        GpuImage* arrs[3] = {&mCacheAlbedo, &mCacheNormal, &mCacheOrm};
-        VkImageMemoryBarrier bars[3]{};
-        for (int i = 0; i < 3; ++i) {
-            bars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            bars[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            bars[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            bars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].image = arrs[i]->handle;
-            bars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, matCount};
-            bars[i].srcAccessMask = 0;
-            bars[i].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        }
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 3, bars);
+    const rhi::ImmediateSubmitResult submitRes = device.ImmediateSubmitWithTimestamps(
+        3u,
+        [&](rhi::ICommandList& cmd, const std::function<void(uint32_t)>& mark) {
+            cmd.TransitionTexture(mCacheAlbedo, rhi::ResourceState::StorageReadWrite);
+            cmd.TransitionTexture(mCacheNormal, rhi::ResourceState::StorageReadWrite);
+            cmd.TransitionTexture(mCacheOrm, rhi::ResourceState::StorageReadWrite);
 
-        if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 0u);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-        for (uint32_t i = 0; i < matCount; ++i) {
-            uint32_t dynOff = static_cast<uint32_t>(mUboStride * static_cast<VkDeviceSize>(i));
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mDecodePipeLayout,
-                                    0, 1, &mDecodeDescSet, 1, &dynOff);
-            vkCmdDispatch(cmd, gx, gy, 1);
-        }
-        if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 1u);
+            mark(0u);
+            cmd.BindComputePipeline(pipe);
+            for (uint32_t i = 0; i < matCount; ++i) {
+                uint32_t dynOff = static_cast<uint32_t>(mUboStride * static_cast<uint64_t>(i));
+                cmd.BindGroup(0, mDecodeGroup, &dynOff, 1);
+                cmd.Dispatch(gx, gy, 1);
+            }
+            mark(1u);
 
-        GenerateCacheMipmaps(ctx, cmd);
-        if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 2u);
-    });
+            GenerateCacheMipmaps(cmd);
+            mark(2u);
+        },
+        tsMs);
     const float totalMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
-
-    bool gotStageTs = false;
-    float gpuDecMs = -1.0f;
-    float gpuMipMs = -1.0f;
-    if (tsPool) {
-        uint64_t ts[3]{};
-        if (vkGetQueryPoolResults(ctx.GetDevice(), tsPool, 0, 3u, sizeof(ts), ts, sizeof(uint64_t),
-                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
-            ts[1] >= ts[0] && ts[2] >= ts[1]) {
-            const double nsToMs = static_cast<double>(ctx.GetCaps().timestampPeriodNs) * 1e-6;
-            gpuDecMs = static_cast<float>(static_cast<double>(ts[1] - ts[0]) * nsToMs);
-            gpuMipMs = static_cast<float>(static_cast<double>(ts[2] - ts[1]) * nsToMs);
-            gotStageTs = true;
-        }
-        vkDestroyQueryPool(ctx.GetDevice(), tsPool, nullptr);
+    if (!submitRes.executedOk) {
+        MNR_LOG_ERROR("NtcDecoder::DecodeViaGpuCompute: GPU compute decode submission failed");
+        mStats.valid = false;
+        return false;
     }
+    const bool gotStageTs = submitRes.timestampsValid;
+
+    float gpuDecMs = (gotStageTs && tsMs.size() >= 3u) ? static_cast<float>(tsMs[1] - tsMs[0]) : -1.0f;
+    float gpuMipMs = (gotStageTs && tsMs.size() >= 3u) ? static_cast<float>(tsMs[2] - tsMs[1]) : -1.0f;
 
     const uint32_t tilesPerAxis = std::max(1u, (outRes + kTileSize - 1u) / kTileSize);
     const uint32_t totalTiles = matCount * tilesPerAxis * tilesPerAxis;
     const double totalPix = static_cast<double>(matCount) * outRes * outRes;
 
     mStats.valid = true;
+    mStats.graphicsBackend = device.GetBackend();
+    mStats.executor = NeuralExecutorKind::GpuCompute;
+    mStats.actualHardware = NeuralActualHardware::Gpu;
     mStats.bitrateTier = mBitrateTier;
     mStats.usingNpu = false;
     mStats.usingHardwareNpu = false;
@@ -1322,32 +1125,26 @@ bool NtcDecoder::DecodeViaGpuCompute(VulkanContext& ctx, uint32_t outRes, uint32
     mStats.targetMip = mipLevel;
     mStats.totalTiles = totalTiles;
     mStats.totalDecodeMs = totalMs;
-    mStats.decodeOnlyMs = gotStageTs ? gpuDecMs : -1.0f;
-    mStats.mipGenOnlyMs = gotStageTs ? gpuMipMs : -1.0f;
+    mStats.decodeOnlyMs = gpuDecMs;
+    mStats.mipGenOnlyMs = gpuMipMs;
     mStats.transcodeOnlyMs = 0.0f;
     mStats.avgPerMaterialMs = totalMs / static_cast<float>(std::max(1u, matCount));
     mStats.avgPerTileMs = totalMs / static_cast<float>(std::max(1u, totalTiles));
     mStats.npuInferMs = 0.0f;
-    mStats.throughputMPixPerSec = (totalMs > 0.001f)
-                                      ? static_cast<float>((totalPix / 1e6) / (totalMs * 1e-3))
-                                      : 0.0f;
-    mStats.activeBackendName = actualFp16 ? "Vulkan Compute FP16 (No-NPU)" : "Vulkan Compute FP32";
-    mStats.activeDeviceDetail = ctx.GetCaps().deviceName + (actualFp16 ? " (f16vec4)" : " (fp32)");
-    mStats.tensorMemoryPath = "GPU Direct SSBO -> image2DArray (Zero Host Copy)";
+    mStats.throughputMPixPerSec = (totalMs > 0.001f) ? static_cast<float>((totalPix / 1e6) / (totalMs * 1e-3)) : 0.0f;
+    mStats.activeBackendName = actualFp16 ? "GPU Compute FP16 (No-NPU)" : "GPU Compute FP32";
+    mStats.activeDeviceDetail = device.GetCaps().deviceName + (actualFp16 ? " (fp16)" : " (fp32)");
+    mStats.tensorMemoryPath = "GPU Direct SSBO -> 2D_ARRAY (Zero Host Copy)";
     return true;
 }
 
-bool NtcDecoder::DecodeViaNpuTiles(VulkanContext& ctx, NeuralJobScheduler* scheduler, uint32_t outRes, uint32_t mipLevel) {
-    if (!mNpuRuntime || !mNpuRuntime->IsModelLoaded() || !EnsurePackUnpackPipelines(ctx)) return false;
+bool NtcDecoder::DecodeViaNpuTiles(rhi::IRhiDevice& device, NeuralJobScheduler* scheduler, uint32_t outRes, uint32_t mipLevel) {
+    if (!mNpuRuntime || !mNpuRuntime->IsModelLoaded() || !EnsurePackUnpackPipelines(device)) return false;
 
     const uint32_t matCount = static_cast<uint32_t>(mMaterials.size());
     const uint32_t tilesPerAxis = std::max(1u, (outRes + kTileSize - 1u) / kTileSize);
 
-    struct TileWork {
-        uint32_t matIdx;
-        uint32_t ox;
-        uint32_t oy;
-    };
+    struct TileWork { uint32_t matIdx, ox, oy; };
     std::vector<TileWork> tiles;
     tiles.reserve(static_cast<size_t>(matCount) * tilesPerAxis * tilesPerAxis);
     for (uint32_t m = 0; m < matCount; ++m) {
@@ -1365,143 +1162,55 @@ bool NtcDecoder::DecodeViaNpuTiles(VulkanContext& ctx, NeuralJobScheduler* sched
 
     const auto tStart = std::chrono::steady_clock::now();
 
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        GpuImage* arrs[3] = {&mCacheAlbedo, &mCacheNormal, &mCacheOrm};
-        VkImageMemoryBarrier bars[3]{};
-        for (int i = 0; i < 3; ++i) {
-            bars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            bars[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            bars[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            bars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].image = arrs[i]->handle;
-            bars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, matCount};
-            bars[i].srcAccessMask = 0;
-            bars[i].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        }
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 3, bars);
-    });
+    if (!device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
+            cmd.TransitionTexture(mCacheAlbedo, rhi::ResourceState::StorageReadWrite);
+            cmd.TransitionTexture(mCacheNormal, rhi::ResourceState::StorageReadWrite);
+            cmd.TransitionTexture(mCacheOrm, rhi::ResourceState::StorageReadWrite);
+        })) {
+        MNR_LOG_ERROR("NtcDecoder::DecodeViaNpuTiles: cache transition GPU submit failed");
+        return false;
+    }
 
     auto writePackUbo = [&](int slot, const TileWork& tw) {
         const auto& mat = mMaterials[tw.matIdx];
         PackTileUbo u{};
-        u.tileRect[0] = tw.ox;
-        u.tileRect[1] = tw.oy;
-        u.tileRect[2] = kTileSize;
-        u.tileRect[3] = kTileSize;
-        u.mipAndFormat[0] = outRes;
-        u.mipAndFormat[1] = mipLevel;
-        u.mipAndFormat[2] = inShaderFmt;
-        u.mipAndFormat[3] = mat.g0ByteOffset;
-        u.gridOffsets[0] = mat.g1ByteOffset;
-        u.gridOffsets[1] = mat.g2ByteOffset;
-        u.gridOffsets[2] = mat.gridConfig;
-        std::memcpy(static_cast<uint8_t*>(mPackUboBuf.mapped) + mUboStride * static_cast<VkDeviceSize>(slot),
-                    &u, sizeof(u));
-        FlushIfHostBuffer(ctx, mPackUboBuf);
+        u.tileRect[0] = tw.ox; u.tileRect[1] = tw.oy; u.tileRect[2] = kTileSize; u.tileRect[3] = kTileSize;
+        u.mipAndFormat[0] = outRes; u.mipAndFormat[1] = mipLevel; u.mipAndFormat[2] = inShaderFmt; u.mipAndFormat[3] = mat.g0ByteOffset;
+        u.gridOffsets[0] = mat.g1ByteOffset; u.gridOffsets[1] = mat.g2ByteOffset; u.gridOffsets[2] = mat.gridConfig;
+        device.UpdateBuffer(mPackUboBuf, &u, sizeof(u), mUboStride * static_cast<uint64_t>(slot));
     };
 
     auto writeUnpackUbo = [&](int slot, const TileWork& tw) {
         const auto& mat = mMaterials[tw.matIdx];
         UnpackTileUbo u{};
-        u.tileRect[0] = tw.ox;
-        u.tileRect[1] = tw.oy;
-        u.tileRect[2] = kTileSize;
-        u.tileRect[3] = kTileSize;
-        u.mipAndLayer[0] = outRes;
-        u.mipAndLayer[1] = outShaderFmt;
-        u.mipAndLayer[2] = tw.matIdx;
+        u.tileRect[0] = tw.ox; u.tileRect[1] = tw.oy; u.tileRect[2] = kTileSize; u.tileRect[3] = kTileSize;
+        u.mipAndLayer[0] = outRes; u.mipAndLayer[1] = outShaderFmt; u.mipAndLayer[2] = tw.matIdx;
         for (int c = 0; c < 4; ++c) {
-            u.outScale0[c] = mat.outScale[c];
-            u.outScale1[c] = mat.outScale[c + 4];
-            u.outBias0[c] = mat.outBias[c];
-            u.outBias1[c] = mat.outBias[c + 4];
+            u.outScale0[c] = mat.outScale[c]; u.outScale1[c] = mat.outScale[c + 4];
+            u.outBias0[c] = mat.outBias[c];   u.outBias1[c] = mat.outBias[c + 4];
         }
-        std::memcpy(static_cast<uint8_t*>(mUnpackUboBuf.mapped) + mUboStride * static_cast<VkDeviceSize>(slot),
-                    &u, sizeof(u));
-        FlushIfHostBuffer(ctx, mUnpackUboBuf);
+        device.UpdateBuffer(mUnpackUboBuf, &u, sizeof(u), mUboStride * static_cast<uint64_t>(slot));
     };
 
-    auto recordPack = [&](VkCommandBuffer cmd, int slot) {
+    auto recordPack = [&](rhi::ICommandList& cmd, int slot) {
         auto& sl = mNpuSlots[slot];
-        if (sl.inBuf.usesForeignQueue && mSupportsForeignQueue && sl.inReleasedToForeign) {
-            VkBufferMemoryBarrier acq{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-            acq.srcAccessMask = 0;
-            acq.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-            acq.dstQueueFamilyIndex = mGraphicsQueueFamily;
-            acq.buffer = sl.inBuf.handle;
-            acq.offset = 0;
-            acq.size = VK_WHOLE_SIZE;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 0, 0, nullptr, 1, &acq, 0, nullptr);
-            sl.inReleasedToForeign = false;
+        if (sl.inUsesForeignQueue && mSupportsForeignQueue && sl.inReleasedToForeign) {
+            cmd.AcquireBufferFromForeignQueue(sl.inBuf, sl.inReleasedToForeign);
         }
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPackPipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPackPipeLayout, 0, 1, &mPackDescSets[slot], 0, nullptr);
-        vkCmdDispatch(cmd, gx, gy, 1);
-
-        VkBufferMemoryBarrier rel{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        rel.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        rel.buffer = sl.inBuf.handle;
-        rel.offset = 0;
-        rel.size = VK_WHOLE_SIZE;
-        if (sl.inBuf.usesForeignQueue && mSupportsForeignQueue) {
-            rel.dstAccessMask = 0;
-            rel.srcQueueFamilyIndex = mGraphicsQueueFamily;
-            rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                 0, 0, nullptr, 1, &rel, 0, nullptr);
-            sl.inReleasedToForeign = true;
-        } else {
-            rel.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-            rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                                 0, 0, nullptr, 1, &rel, 0, nullptr);
-        }
+        cmd.BindComputePipeline(mPackPipe);
+        cmd.BindGroup(0, mPackGroups[slot]);
+        cmd.Dispatch(gx, gy, 1);
+        cmd.ReleaseBufferToForeignQueue(sl.inBuf, sl.inReleasedToForeign, true);
     };
 
-    auto recordUnpack = [&](VkCommandBuffer cmd, int slot) {
+    auto recordUnpack = [&](rhi::ICommandList& cmd, int slot) {
         auto& sl = mNpuSlots[slot];
-        VkBufferMemoryBarrier acq{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        acq.buffer = sl.outBuf.handle;
-        acq.offset = 0;
-        acq.size = VK_WHOLE_SIZE;
-        if (sl.outBuf.usesForeignQueue && mSupportsForeignQueue) {
-            acq.srcAccessMask = 0;
-            acq.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-            acq.dstQueueFamilyIndex = mGraphicsQueueFamily;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 0, 0, nullptr, 1, &acq, 0, nullptr);
-            sl.outReleasedToForeign = false;
-        } else {
-            acq.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-            acq.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            acq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 0, 0, nullptr, 1, &acq, 0, nullptr);
-        }
-
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mUnpackPipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mUnpackPipeLayout, 0, 1, &mUnpackDescSets[0][slot], 0, nullptr);
-        vkCmdDispatch(cmd, gx, gy, 1);
-
-        if (sl.outBuf.usesForeignQueue && mSupportsForeignQueue) {
-            VkBufferMemoryBarrier rel{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-            rel.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            rel.dstAccessMask = 0;
-            rel.srcQueueFamilyIndex = mGraphicsQueueFamily;
-            rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-            rel.buffer = sl.outBuf.handle;
-            rel.offset = 0;
-            rel.size = VK_WHOLE_SIZE;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                 0, 0, nullptr, 1, &rel, 0, nullptr);
-            sl.outReleasedToForeign = true;
+        cmd.AcquireBufferFromForeignQueue(sl.outBuf, sl.outReleasedToForeign);
+        cmd.BindComputePipeline(mUnpackPipe);
+        cmd.BindGroup(0, mUnpackGroups[0][slot]);
+        cmd.Dispatch(gx, gy, 1);
+        if (sl.outUsesForeignQueue && mSupportsForeignQueue) {
+            cmd.ReleaseBufferToForeignQueue(sl.outBuf, sl.outReleasedToForeign, false);
         }
     };
 
@@ -1511,25 +1220,18 @@ bool NtcDecoder::DecodeViaNpuTiles(VulkanContext& ctx, NeuralJobScheduler* sched
 
     if (totalTiles > 0) {
         writePackUbo(0, tiles[0]);
-        ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-            for (int s = 0; s < 2; ++s) {
-                if (mNpuSlots[s].outBuf.usesForeignQueue && mSupportsForeignQueue && !mNpuSlots[s].outReleasedToForeign) {
-                    VkBufferMemoryBarrier rel{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-                    rel.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                    rel.dstAccessMask = 0;
-                    rel.srcQueueFamilyIndex = mGraphicsQueueFamily;
-                    rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-                    rel.buffer = mNpuSlots[s].outBuf.handle;
-                    rel.offset = 0;
-                    rel.size = VK_WHOLE_SIZE;
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                         0, 0, nullptr, 1, &rel, 0, nullptr);
-                    mNpuSlots[s].outReleasedToForeign = true;
+        if (!device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
+                for (int s = 0; s < 2; ++s) {
+                    if (mNpuSlots[s].outUsesForeignQueue && mSupportsForeignQueue && !mNpuSlots[s].outReleasedToForeign) {
+                        cmd.ReleaseBufferToForeignQueue(mNpuSlots[s].outBuf, mNpuSlots[s].outReleasedToForeign, true);
+                    }
                 }
-            }
-            recordPack(cmd, 0);
-        });
-        InvalidateIfHostBuffer(ctx, mNpuSlots[0].inBuf);
+                recordPack(cmd, 0);
+            })) {
+            MNR_LOG_ERROR("NtcDecoder::DecodeViaNpuTiles: initial tile pack GPU submit failed");
+            return false;
+        }
+        if (!mNpuSlots[0].isZeroCopy) device.InvalidateMappedBuffer(mNpuSlots[0].inBuf, 0, mNpuSlots[0].inBytes);
     }
 
     for (uint32_t k = 0; k < totalTiles && inferOk; ++k) {
@@ -1540,50 +1242,50 @@ bool NtcDecoder::DecodeViaNpuTiles(VulkanContext& ctx, NeuralJobScheduler* sched
 
         float curNpuMs = -1.0f;
         std::string curErr;
+        bool gpuStepOk = true;
         auto runCurNpu = [&]() {
-            NeuralBufferView inV{mNpuSlots[curSlot].inBuf.mapped, mNpuSlots[curSlot].inNativeHandle,
+            NeuralBufferView inV{mNpuSlots[curSlot].inMapped, mNpuSlots[curSlot].inNativeHandle,
                                  mNpuSlots[curSlot].inDesc.ByteSize(), static_cast<uint32_t>(curSlot),
                                  mNpuSlots[curSlot].inDesc};
-            NeuralBufferView outV{mNpuSlots[curSlot].outBuf.mapped, mNpuSlots[curSlot].outNativeHandle,
+            NeuralBufferView outV{mNpuSlots[curSlot].outMapped, mNpuSlots[curSlot].outNativeHandle,
                                   mNpuSlots[curSlot].outDesc.ByteSize(), static_cast<uint32_t>(curSlot),
                                   mNpuSlots[curSlot].outDesc};
             curNpuMs = mNpuRuntime->InferBuffersSync(inV, outV, curErr);
         };
 
-        uint64_t tok = 0;
-        if (scheduler && scheduler->IsRunning() && (hasNext || hasPrev)) {
-            tok = scheduler->Submit(runCurNpu, NeuralJobPriority::Low);
+        auto runGpuStep = [&]() {
             if (hasPrev) {
-                FlushIfHostBuffer(ctx, mNpuSlots[nextSlot].outBuf);
-                writeUnpackUbo(nextSlot, tiles[k - 1u]);
-            }
-            if (hasNext) {
-                writePackUbo(nextSlot, tiles[k + 1u]);
-            }
-            ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-                if (hasPrev) recordUnpack(cmd, nextSlot);
-                if (hasNext) recordPack(cmd, nextSlot);
-            });
-            if (hasNext) InvalidateIfHostBuffer(ctx, mNpuSlots[nextSlot].inBuf);
-            scheduler->WaitJob(tok);
-        } else {
-            runCurNpu();
-            if (hasPrev) {
-                FlushIfHostBuffer(ctx, mNpuSlots[nextSlot].outBuf);
+                if (!mNpuSlots[nextSlot].isZeroCopy) device.FlushMappedBuffer(mNpuSlots[nextSlot].outBuf, 0, mNpuSlots[nextSlot].outBytes);
                 writeUnpackUbo(nextSlot, tiles[k - 1u]);
             }
             if (hasNext) {
                 writePackUbo(nextSlot, tiles[k + 1u]);
             }
             if (hasPrev || hasNext) {
-                ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+                gpuStepOk = device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
                     if (hasPrev) recordUnpack(cmd, nextSlot);
                     if (hasNext) recordPack(cmd, nextSlot);
                 });
-                if (hasNext) InvalidateIfHostBuffer(ctx, mNpuSlots[nextSlot].inBuf);
+                if (gpuStepOk && hasNext && !mNpuSlots[nextSlot].isZeroCopy) {
+                    device.InvalidateMappedBuffer(mNpuSlots[nextSlot].inBuf, 0, mNpuSlots[nextSlot].inBytes);
+                }
             }
+        };
+
+        if (scheduler && scheduler->IsRunning() && (hasNext || hasPrev)) {
+            uint64_t tok = scheduler->Submit(runCurNpu, NeuralJobPriority::Low);
+            runGpuStep();
+            scheduler->WaitJob(tok);
+        } else {
+            runCurNpu();
+            runGpuStep();
         }
 
+        if (!gpuStepOk) {
+            inferOk = false;
+            inferErr = "GPU pack/unpack command submission failed";
+            break;
+        }
         if (curNpuMs < 0.0f) {
             inferOk = false;
             inferErr = curErr;
@@ -1599,21 +1301,27 @@ bool NtcDecoder::DecodeViaNpuTiles(VulkanContext& ctx, NeuralJobScheduler* sched
 
     if (totalTiles > 0) {
         const int lastSlot = static_cast<int>((totalTiles - 1u) & 1u);
-        FlushIfHostBuffer(ctx, mNpuSlots[lastSlot].outBuf);
+        if (!mNpuSlots[lastSlot].isZeroCopy) device.FlushMappedBuffer(mNpuSlots[lastSlot].outBuf, 0, mNpuSlots[lastSlot].outBytes);
         writeUnpackUbo(lastSlot, tiles[totalTiles - 1u]);
-        ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-            recordUnpack(cmd, lastSlot);
-            GenerateCacheMipmaps(ctx, cmd);
-        });
+        if (!device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
+                recordUnpack(cmd, lastSlot);
+                GenerateCacheMipmaps(cmd);
+            })) {
+            MNR_LOG_ERROR("NtcDecoder::DecodeViaNpuTiles: final unpack/mipmap GPU submit failed");
+            return false;
+        }
     }
 
     const float totalMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tStart).count();
     const double totalPix = static_cast<double>(matCount) * outRes * outRes;
 
     mStats.valid = true;
+    mStats.graphicsBackend = device.GetBackend();
+    mStats.executor = BackendKindToExecutor(mNpuRuntime->GetKind());
+    mStats.actualHardware = mNpuRuntime->GetActualHardware();
     mStats.bitrateTier = mBitrateTier;
     mStats.usingNpu = true;
-    mStats.usingHardwareNpu = IsDedicatedHardwareNpuKind(mNpuRuntime->GetKind());
+    mStats.usingHardwareNpu = (mStats.actualHardware == NeuralActualHardware::Npu);
     mStats.usingZeroCopy = mNpuZeroCopyBound;
     mStats.usingFp16Compute = false;
     mStats.isHardwareCompressedCache = false;
@@ -1631,32 +1339,27 @@ bool NtcDecoder::DecodeViaNpuTiles(VulkanContext& ctx, NeuralJobScheduler* sched
     mStats.avgPerMaterialMs = totalMs / static_cast<float>(std::max(1u, matCount));
     mStats.avgPerTileMs = totalMs / static_cast<float>(std::max(1u, totalTiles));
     mStats.npuInferMs = static_cast<float>(accumNpuMs);
-    mStats.throughputMPixPerSec = (totalMs > 0.001f)
-                                      ? static_cast<float>((totalPix / 1e6) / (totalMs * 1e-3))
-                                      : 0.0f;
+    mStats.throughputMPixPerSec = (totalMs > 0.001f) ? static_cast<float>((totalPix / 1e6) / (totalMs * 1e-3)) : 0.0f;
     mStats.activeBackendName = mNpuRuntime->GetName();
     mStats.activeDeviceDetail = mNpuRuntime->GetActiveDeviceDetail();
     mStats.tensorMemoryPath = DescribeNtcTensorPath(mNpuSlots[0].inDesc, mNpuZeroCopyBound);
     return true;
 }
 
-bool NtcDecoder::DecodeAllMaterials(VulkanContext& ctx,
+bool NtcDecoder::DecodeAllMaterials(rhi::IRhiDevice& device,
                                     const NeuralRuntimeManager* runtimeMgr,
                                     NeuralJobScheduler* scheduler,
                                     int backendPref,
                                     int targetMip,
                                     bool allowFp16Compute) {
     if (!mInitialized || !mLatentsResident || mMaterials.empty() || !mHasRg8Storage) return false;
-    // Free hardware-compressed transcode cache before allocating uncompressed streaming cache
-    DestroyTranscodeArrays(ctx);
+    DestroyTranscodeArrays(device);
 
     const uint32_t mip = static_cast<uint32_t>(std::clamp(targetMip, 0, 2));
     const uint32_t outRes = 1024u >> mip;
     const uint32_t matCount = static_cast<uint32_t>(mMaterials.size());
 
-    if (!AllocateCacheArrays(ctx, outRes, matCount)) {
-        return false;
-    }
+    if (!AllocateCacheArrays(device, outRes, matCount)) return false;
 
     mStats = NtcDecodeStats{};
     mStats.requestedBackendPref = backendPref;
@@ -1664,20 +1367,9 @@ bool NtcDecoder::DecodeAllMaterials(VulkanContext& ctx,
     mStats.sharedWeightsBytes = mSharedWeightsFileBytes;
     mStats.activeLatentWeightsBytes = GetActiveLatentWeightsBytes();
     mStats.assetInitMs = mAssetInitMs;
-    auto arrayVramBytes = [](const GpuImage& img, size_t bpp) -> size_t {
-        size_t total = 0;
-        uint32_t w = img.extent.width;
-        uint32_t h = img.extent.height;
-        for (uint32_t m = 0; m < img.mipLevels; ++m) {
-            total += static_cast<size_t>(w) * h * bpp * img.arrayLayers;
-            w = std::max(1u, w >> 1u);
-            h = std::max(1u, h >> 1u);
-        }
-        return total;
-    };
-    mStats.cacheVramBytes = arrayVramBytes(mCacheAlbedo, 4u) +
-                            arrayVramBytes(mCacheNormal, 2u) +
-                            arrayVramBytes(mCacheOrm, 4u);
+    mStats.cacheVramBytes = CalcTextureArrayVramBytes(device, mCacheAlbedo, 4u) +
+                            CalcTextureArrayVramBytes(device, mCacheNormal, 2u) +
+                            CalcTextureArrayVramBytes(device, mCacheOrm, 4u);
 
     bool decoded = false;
     bool npuFailed = false;
@@ -1685,13 +1377,13 @@ bool NtcDecoder::DecodeAllMaterials(VulkanContext& ctx,
 
     const bool wantsNpu = (backendPref == 0 || backendPref == 2);
     if (!wantsNpu) {
-        DestroyNpuRuntime(ctx);
-    } else if (EnsureNpuRuntime(ctx, runtimeMgr, backendPref, fbReason)) {
-        decoded = DecodeViaNpuTiles(ctx, scheduler, outRes, mip);
+        DestroyNpuRuntime(device);
+    } else if (EnsureNpuRuntime(device, runtimeMgr, backendPref, fbReason)) {
+        decoded = DecodeViaNpuTiles(device, scheduler, outRes, mip);
         if (!decoded) {
             npuFailed = true;
-            fbReason = "NPU tile execution failed -> auto-fallback to Vulkan Compute";
-            DestroyNpuRuntime(ctx);
+            fbReason = "NPU tile execution failed -> auto-fallback to GPU Compute";
+            DestroyNpuRuntime(device);
         }
     } else if (backendPref == 2) {
         npuFailed = true;
@@ -1699,7 +1391,7 @@ bool NtcDecoder::DecodeAllMaterials(VulkanContext& ctx,
 
     if (!decoded) {
         const bool useFp16 = (backendPref != 3) && allowFp16Compute && mCanDecodeFp16;
-        decoded = DecodeViaGpuCompute(ctx, outRes, mip, useFp16);
+        decoded = DecodeViaGpuCompute(device, outRes, mip, useFp16);
         mStats.fallbackReason = fbReason;
     }
 
@@ -1740,11 +1432,14 @@ bool NtcDecoder::DecodeAllMaterials(VulkanContext& ctx,
                      static_cast<double>(mStats.diskBytes) / (1024.0 * 1024.0),
                      static_cast<double>(mStats.activeLatentWeightsBytes) / (1024.0 * 1024.0),
                      static_cast<double>(mStats.cacheVramBytes) / (1024.0 * 1024.0));
+    } else {
+        DestroyCacheArrays(device);
+        mStats.valid = false;
     }
     return decoded;
 }
 
-bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
+bool NtcDecoder::TranscodeAllMaterials(rhi::IRhiDevice& device,
                                        const NeuralRuntimeManager* runtimeMgr,
                                        NeuralJobScheduler* scheduler,
                                        int backendPref,
@@ -1753,32 +1448,28 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
     if (!mInitialized || !mLatentsResident || mMaterials.empty() || !mHasRg8Storage) return false;
 
     bool useEtc2 = false;
-    VkPipeline transPipe = EnsureTranscodePipeline(ctx, useEtc2);
-    if (transPipe == VK_NULL_HANDLE) {
+    rhi::PipelineHandle transPipe = EnsureTranscodePipeline(device, useEtc2);
+    if (!transPipe.IsValid()) {
         MNR_LOG_WARN("NtcDecoder::TranscodeAllMaterials: device lacks BOTH ETC2 and BC hardware texture compression");
         return false;
     }
 
-    const VkFormat albFmt = useEtc2 ? VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK : VK_FORMAT_BC1_RGB_SRGB_BLOCK;
-    const VkFormat norFmt = useEtc2 ? VK_FORMAT_EAC_R11G11_UNORM_BLOCK : VK_FORMAT_BC5_UNORM_BLOCK;
-    const VkFormat ormFmt = useEtc2 ? VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+    const rhi::Format albFmt = useEtc2 ? rhi::Format::ETC2_RGB8_Srgb : rhi::Format::BC1_Srgb;
+    const rhi::Format norFmt = useEtc2 ? rhi::Format::EAC_RG11_Unorm : rhi::Format::BC5_Unorm;
+    const rhi::Format ormFmt = useEtc2 ? rhi::Format::ETC2_RGB8_Unorm : rhi::Format::BC1_Unorm;
     const char* fmtLabel = useEtc2 ? "HW ETC2_SRGB + EAC_R11G11 (16 bpp)" : "HW BC1_SRGB + BC5_RG (16 bpp)";
 
-    // Verify all 3 target compressed formats are supported for sampling & transfer dst
-    auto checkCompressedFmt = [&](VkFormat f) -> bool {
-        VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(ctx.GetPhysicalDevice(), f, &fp);
-        return (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0 &&
-               (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) != 0;
+    auto checkCompressedFmt = [&](rhi::Format f) -> bool {
+        const auto s = device.QueryFormatSupport(f);
+        return s.sampled && s.transferDst;
     };
     if (!checkCompressedFmt(albFmt) || !checkCompressedFmt(norFmt) || !checkCompressedFmt(ormFmt)) {
         MNR_LOG_WARN("NtcDecoder::TranscodeAllMaterials: target hardware compressed formats unsupported");
         return false;
     }
 
-    // Free uncompressed 160 MB streaming cache FIRST so peak memory stays tiny!
-    DestroyCacheArrays(ctx);
-    DestroyTranscodeArrays(ctx);
+    DestroyCacheArrays(device);
+    DestroyTranscodeArrays(device);
     mStats = NtcDecodeStats{};
 
     const uint32_t mip = static_cast<uint32_t>(std::clamp(targetMip, 0, 2));
@@ -1786,103 +1477,72 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
     const uint32_t matCount = static_cast<uint32_t>(mMaterials.size());
     const uint32_t mipLevels = static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(outRes)))) + 1u;
 
-    // Choose NPU vs GPU Compute decode backend BEFORE allocating scratch so GPU-only uses 1 scratch
-    // while NPU+GPU overlapped mode uses 2 ping-pong scratches (both freed immediately after bake!).
     std::string fbReason;
     bool useNpu = false;
     bool npuFailed = false;
     const bool wantsNpu = (backendPref == 0 || backendPref == 2);
     if (!wantsNpu) {
-        DestroyNpuRuntime(ctx);
-    } else if (EnsureNpuRuntime(ctx, runtimeMgr, backendPref, fbReason)) {
+        DestroyNpuRuntime(device);
+    } else if (EnsureNpuRuntime(device, runtimeMgr, backendPref, fbReason)) {
         useNpu = true;
     } else if (backendPref == 2) {
         npuFailed = true;
     }
-    // Pre-compile only the active mode's compute pipeline(s) BEFORE tAllStart (time honestly billed to mAssetInitMs!)
+
     bool useFp16 = false;
-    VkPipeline gpuDecPipe = VK_NULL_HANDLE;
+    rhi::PipelineHandle gpuDecPipe;
     if (useNpu) {
-        if (!EnsurePackUnpackPipelines(ctx)) {
+        if (!EnsurePackUnpackPipelines(device)) {
             useNpu = false;
             npuFailed = true;
             fbReason = "NPU pack/unpack compute pipelines unavailable";
-            DestroyNpuRuntime(ctx);
+            DestroyNpuRuntime(device);
         }
     }
     if (!useNpu) {
-        gpuDecPipe = EnsureGpuDecodePipeline(ctx, (backendPref != 3) && allowFp16Compute, useFp16);
+        gpuDecPipe = EnsureGpuDecodePipeline(device, (backendPref != 3) && allowFp16Compute, useFp16);
     }
     const int scratchCount = (useNpu && matCount > 1u) ? 2 : 1;
 
-    // 1. Allocate 1-layer transient scratch target(s) (immediately freed at end -> 32 MiB steady HW cache!)
     ScratchMaterialTarget scratches[2]{};
     auto destroyAllScratches = [&]() {
-        DestroyScratchTarget(ctx, scratches[0]);
-        DestroyScratchTarget(ctx, scratches[1]);
+        DestroyScratchTarget(device, scratches[0]);
+        DestroyScratchTarget(device, scratches[1]);
     };
     for (int sc = 0; sc < scratchCount; ++sc) {
-        if (!CreateScratchTarget(ctx, outRes, scratches[sc])) {
+        if (!CreateScratchTarget(device, outRes, scratches[sc])) {
             destroyAllScratches();
             return false;
         }
     }
-    const uint32_t actualMips = std::min({mipLevels, scratches[0].albedo.mipLevels,
-                                          scratches[0].normal.mipLevels, scratches[0].orm.mipLevels});
+    const uint32_t actualMips = std::min({
+        mipLevels,
+        device.GetTextureDesc(scratches[0].albedo).mipLevels,
+        device.GetTextureDesc(scratches[0].normal).mipLevels,
+        device.GetTextureDesc(scratches[0].orm).mipLevels
+    });
 
-    // 2. Allocate persistent native hardware-compressed 2D_ARRAY textures (32 MiB Mip0 / 8 MiB Mip1!)
-    auto makeCompressedArray = [&](VkFormat fmt, const char* name, GpuImage& outImg) -> bool {
-        outImg.format = fmt;
-        outImg.extent = {outRes, outRes};
-        outImg.mipLevels = actualMips;
-        outImg.arrayLayers = matCount;
-        outImg.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-        outImg.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = fmt;
-        ici.extent = {outRes, outRes, 1};
-        ici.mipLevels = actualMips;
-        ici.arrayLayers = matCount;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-        VmaAllocationCreateInfo aci{};
-        aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-        MNR_VK_CHECK(vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &outImg.handle, &outImg.allocation, nullptr));
-
-        VkImageViewCreateInfo iv{};
-        iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        iv.image = outImg.handle;
-        iv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        iv.format = fmt;
-        iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, actualMips, 0, matCount};
-        MNR_VK_CHECK(vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &outImg.view));
-        if (name) {
-            ctx.SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(outImg.handle), name);
-        }
-        return true;
-    };
-
-    if (!makeCompressedArray(albFmt, "NTC_TranscodeAlbedoHW", mTranscodeAlbedo) ||
-        !makeCompressedArray(norFmt, "NTC_TranscodeNormalHW", mTranscodeNormal) ||
-        !makeCompressedArray(ormFmt, "NTC_TranscodeOrmHW", mTranscodeOrm)) {
+    mTranscodeAlbedo = device.CreateTexture({
+        outRes, outRes, actualMips, matCount, rhi::TextureType::Tex2DArray, albFmt,
+        rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst, "NTC_TranscodeAlbedoHW"
+    });
+    mTranscodeNormal = device.CreateTexture({
+        outRes, outRes, actualMips, matCount, rhi::TextureType::Tex2DArray, norFmt,
+        rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst, "NTC_TranscodeNormalHW"
+    });
+    mTranscodeOrm = device.CreateTexture({
+        outRes, outRes, actualMips, matCount, rhi::TextureType::Tex2DArray, ormFmt,
+        rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst, "NTC_TranscodeOrmHW"
+    });
+    if (!mTranscodeAlbedo.IsValid() || !mTranscodeNormal.IsValid() || !mTranscodeOrm.IsValid()) {
         destroyAllScratches();
-        DestroyTranscodeArrays(ctx);
+        DestroyTranscodeArrays(device);
         return false;
     }
 
-    // 3. Precompute per-mip block offsets for ONE material's full mipchain (16-byte aligned per mip!)
     struct MipPlan {
         uint32_t w, h, bx, by;
-        uint32_t albOffBlocks; // in 8-byte blocks (even -> 16-byte aligned!)
-        uint32_t norOffBlocks; // in 16-byte blocks
-        uint32_t ormOffBlocks; // in 8-byte blocks (even -> 16-byte aligned!)
+        uint32_t albOffBlocks, norOffBlocks, ormOffBlocks;
     };
     std::vector<MipPlan> mipPlans;
     mipPlans.reserve(actualMips);
@@ -1903,100 +1563,81 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
         mh = std::max(1u, mh >> 1u);
     }
 
-    // Populate TranscodeUbo slots (one per mip level, reused identically across all materials!)
-    auto* trUboBase = static_cast<uint8_t*>(mTranscodeUboBuf.mapped);
+    auto* trUboBase = static_cast<uint8_t*>(device.GetBufferMappedPtr(mTranscodeUboBuf));
+    if (!trUboBase) {
+        MNR_LOG_ERROR("NtcDecoder::TranscodeAllMaterials: transcode UBO is not host-mapped");
+        destroyAllScratches();
+        DestroyTranscodeArrays(device);
+        return false;
+    }
     for (uint32_t m = 0; m < actualMips; ++m) {
         TranscodeUbo u{};
-        u.mipInfo[0] = mipPlans[m].w;
-        u.mipInfo[1] = mipPlans[m].h;
-        u.mipInfo[2] = mipPlans[m].bx;
-        u.mipInfo[3] = mipPlans[m].by;
-        u.offsets[0] = m;
-        u.offsets[1] = mipPlans[m].albOffBlocks;
-        u.offsets[2] = mipPlans[m].norOffBlocks;
-        u.offsets[3] = mipPlans[m].ormOffBlocks;
-        std::memcpy(trUboBase + mUboStride * static_cast<VkDeviceSize>(m), &u, sizeof(u));
+        u.mipInfo[0] = mipPlans[m].w; u.mipInfo[1] = mipPlans[m].h; u.mipInfo[2] = mipPlans[m].bx; u.mipInfo[3] = mipPlans[m].by;
+        u.offsets[0] = m; u.offsets[1] = mipPlans[m].albOffBlocks; u.offsets[2] = mipPlans[m].norOffBlocks; u.offsets[3] = mipPlans[m].ormOffBlocks;
+        std::memcpy(trUboBase + mUboStride * static_cast<uint64_t>(m), &u, sizeof(u));
     }
-    FlushIfHostBuffer(ctx, mTranscodeUboBuf);
+    device.FlushMappedBuffer(mTranscodeUboBuf, 0, mUboStride * actualMips);
 
-    // Allocate tiny 1-material GPU-ONLY compressed block staging buffers (~2.67 MiB total, freed immediately after loop!)
-    GpuBuffer tmpAlbBlocks = rhi::CreateBuffer(
-        ctx, static_cast<VkDeviceSize>(totalAlbBlocks) * 8u,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        VMA_MEMORY_USAGE_GPU_ONLY, false, "NTC_TmpAlbBlocks");
-    GpuBuffer tmpNorBlocks = rhi::CreateBuffer(
-        ctx, static_cast<VkDeviceSize>(totalNorBlocks) * 16u,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        VMA_MEMORY_USAGE_GPU_ONLY, false, "NTC_TmpNorBlocks");
-    GpuBuffer tmpOrmBlocks = rhi::CreateBuffer(
-        ctx, static_cast<VkDeviceSize>(totalOrmBlocks) * 8u,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        VMA_MEMORY_USAGE_GPU_ONLY, false, "NTC_TmpOrmBlocks");
-
-    // Bind scratch texture(s) + block output SSBOs to mTranscodeDescSets[0..scratchCount-1]
-    for (int sc = 0; sc < scratchCount; ++sc) {
-        VkDescriptorImageInfo srcImgs[3] = {
-            {mNearestClampSampler, scratches[sc].albUnormSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            {mNearestClampSampler, scratches[sc].normal.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            {mNearestClampSampler, scratches[sc].orm.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        };
-        VkDescriptorBufferInfo outBufs[3] = {
-            {tmpAlbBlocks.handle, 0, VK_WHOLE_SIZE},
-            {tmpNorBlocks.handle, 0, VK_WHOLE_SIZE},
-            {tmpOrmBlocks.handle, 0, VK_WHOLE_SIZE},
-        };
-        VkWriteDescriptorSet tw[6]{};
-        for (uint32_t i = 0; i < 3u; ++i) {
-            tw[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mTranscodeDescSets[sc], 1u + i, 0, 1,
-                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcImgs[i], nullptr, nullptr};
-            tw[3u + i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mTranscodeDescSets[sc], 4u + i, 0, 1,
-                          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &outBufs[i], nullptr};
-        }
-        vkUpdateDescriptorSets(ctx.GetDevice(), 6, tw, 0, nullptr);
-    }
-
-    // Bind scratch mip-0 storage views to decoder / ping-pong unpack compute sets
-    UpdateDecodeOutputViews(ctx, scratches[0].albStorageView, scratches[0].norStorageView, scratches[0].ormStorageView);
-    if (scratchCount > 1) {
-        UpdateUnpackScratchViews(ctx, 1, scratches[1].albStorageView, scratches[1].norStorageView, scratches[1].ormStorageView);
-    }
-
-    auto calcImgVram = [](const GpuImage& img, size_t bpp) -> size_t {
-        size_t tot = 0;
-        uint32_t w = img.extent.width;
-        uint32_t h = img.extent.height;
-        for (uint32_t m = 0; m < img.mipLevels; ++m) {
-            tot += static_cast<size_t>(w) * h * bpp * img.arrayLayers;
-            w = std::max(1u, w >> 1u);
-            h = std::max(1u, h >> 1u);
-        }
-        return tot;
-    };
-    size_t transientPeakBytes = static_cast<size_t>(tmpAlbBlocks.size + tmpNorBlocks.size + tmpOrmBlocks.size);
-    for (int sc = 0; sc < scratchCount; ++sc) {
-        transientPeakBytes += calcImgVram(scratches[sc].albedo, 4u) +
-                              calcImgVram(scratches[sc].normal, 2u) +
-                              calcImgVram(scratches[sc].orm, 4u);
-    }
-
-    // Transition all layers & mips of persistent hardware-compressed arrays -> TRANSFER_DST_OPTIMAL
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        GpuImage* dsts[3] = {&mTranscodeAlbedo, &mTranscodeNormal, &mTranscodeOrm};
-        VkImageMemoryBarrier bars[3]{};
-        for (int i = 0; i < 3; ++i) {
-            bars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            bars[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            bars[i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            bars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].image = dsts[i]->handle;
-            bars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, actualMips, 0, matCount};
-            bars[i].srcAccessMask = 0;
-            bars[i].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        }
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, 3, bars);
+    const uint64_t tmpAlbBytes = static_cast<uint64_t>(totalAlbBlocks) * 8u;
+    const uint64_t tmpNorBytes = static_cast<uint64_t>(totalNorBlocks) * 16u;
+    const uint64_t tmpOrmBytes = static_cast<uint64_t>(totalOrmBlocks) * 8u;
+    rhi::BufferHandle tmpAlbBlocks = device.CreateBuffer({
+        tmpAlbBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferSrc, rhi::MemoryUsage::GpuOnly, false, "NTC_TmpAlbBlocks"
     });
+    rhi::BufferHandle tmpNorBlocks = device.CreateBuffer({
+        tmpNorBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferSrc, rhi::MemoryUsage::GpuOnly, false, "NTC_TmpNorBlocks"
+    });
+    rhi::BufferHandle tmpOrmBlocks = device.CreateBuffer({
+        tmpOrmBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferSrc, rhi::MemoryUsage::GpuOnly, false, "NTC_TmpOrmBlocks"
+    });
+    auto cleanupTransientAndFail = [&]() {
+        device.DestroyBuffer(tmpAlbBlocks);
+        device.DestroyBuffer(tmpNorBlocks);
+        device.DestroyBuffer(tmpOrmBlocks);
+        destroyAllScratches();
+        ResetBindGroups(device);
+        DestroyTranscodeArrays(device);
+        mStats.valid = false;
+    };
+    if (!tmpAlbBlocks.IsValid() || !tmpNorBlocks.IsValid() || !tmpOrmBlocks.IsValid()) {
+        MNR_LOG_ERROR("NtcDecoder::TranscodeAllMaterials: failed to allocate temporary compressed block buffers");
+        cleanupTransientAndFail();
+        return false;
+    }
+
+    using E = rhi::BindGroupEntry;
+    for (int sc = 0; sc < scratchCount; ++sc) {
+        device.UpdateBindGroup(mTranscodeGroups[sc], {
+            E::TextureView(1, scratches[sc].albUnormSampleView),
+            E::Texture(2, scratches[sc].normal),
+            E::Texture(3, scratches[sc].orm),
+            E::StorageBuf(4, tmpAlbBlocks),
+            E::StorageBuf(5, tmpNorBlocks),
+            E::StorageBuf(6, tmpOrmBlocks),
+        });
+    }
+
+    UpdateDecodeOutputViews(device, scratches[0].albStorageView, scratches[0].norStorageView, scratches[0].ormStorageView);
+    if (scratchCount > 1) {
+        UpdateUnpackScratchViews(device, 1, scratches[1].albStorageView, scratches[1].norStorageView, scratches[1].ormStorageView);
+    }
+
+    size_t transientPeakBytes = static_cast<size_t>(tmpAlbBytes + tmpNorBytes + tmpOrmBytes);
+    for (int sc = 0; sc < scratchCount; ++sc) {
+        transientPeakBytes += CalcTextureArrayVramBytes(device, scratches[sc].albedo, 4u) +
+                              CalcTextureArrayVramBytes(device, scratches[sc].normal, 2u) +
+                              CalcTextureArrayVramBytes(device, scratches[sc].orm, 4u);
+    }
+
+    if (!device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
+            cmd.TransitionTexture(mTranscodeAlbedo, rhi::ResourceState::TransferDst);
+            cmd.TransitionTexture(mTranscodeNormal, rhi::ResourceState::TransferDst);
+            cmd.TransitionTexture(mTranscodeOrm, rhi::ResourceState::TransferDst);
+        })) {
+        MNR_LOG_ERROR("NtcDecoder::TranscodeAllMaterials: initial destination transition GPU submit failed");
+        cleanupTransientAndFail();
+        return false;
+    }
 
     double totalDecodeMs = -1.0;
     double totalMipGenMs = -1.0;
@@ -2008,70 +1649,35 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
     bool npuGpuOverlapped = false;
     const auto tAllStart = std::chrono::steady_clock::now();
 
-    std::vector<VkBufferImageCopy> albCopies(actualMips);
-    std::vector<VkBufferImageCopy> norCopies(actualMips);
-    std::vector<VkBufferImageCopy> ormCopies(actualMips);
-
-    auto fillCopyRegions = [&](uint32_t matIdx) {
-        for (uint32_t m = 0; m < actualMips; ++m) {
-            albCopies[m] = {};
-            albCopies[m].bufferOffset = static_cast<VkDeviceSize>(mipPlans[m].albOffBlocks) * 8u;
-            albCopies[m].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, matIdx, 1};
-            albCopies[m].imageExtent = {mipPlans[m].w, mipPlans[m].h, 1};
-
-            norCopies[m] = {};
-            norCopies[m].bufferOffset = static_cast<VkDeviceSize>(mipPlans[m].norOffBlocks) * 16u;
-            norCopies[m].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, matIdx, 1};
-            norCopies[m].imageExtent = {mipPlans[m].w, mipPlans[m].h, 1};
-
-            ormCopies[m] = {};
-            ormCopies[m].bufferOffset = static_cast<VkDeviceSize>(mipPlans[m].ormOffBlocks) * 8u;
-            ormCopies[m].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, matIdx, 1};
-            ormCopies[m].imageExtent = {mipPlans[m].w, mipPlans[m].h, 1};
-        }
-    };
-
-    auto dispatchMipStrip = [&](VkCommandBuffer cmd, int scIdx, uint32_t mIdx, uint32_t startRow, uint32_t rowCount) {
+    auto dispatchMipStrip = [&](rhi::ICommandList& cmd, int scIdx, uint32_t mIdx, uint32_t startRow, uint32_t rowCount) {
         if (mIdx >= actualMips || rowCount == 0u || startRow >= mipPlans[mIdx].by) return;
         const uint32_t clampedRows = std::min(rowCount, mipPlans[mIdx].by - startRow);
         const uint32_t pc[2] = {startRow, clampedRows};
-        const uint32_t trOff = static_cast<uint32_t>(mUboStride * static_cast<VkDeviceSize>(mIdx));
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, transPipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mTranscodePipeLayout,
-                                0, 1, &mTranscodeDescSets[scIdx], 1, &trOff);
-        vkCmdPushConstants(cmd, mTranscodePipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
-        vkCmdDispatch(cmd, (mipPlans[mIdx].bx + 7u) / 8u, (clampedRows + 7u) / 8u, 1u);
+        const uint32_t trOff = static_cast<uint32_t>(mUboStride * static_cast<uint64_t>(mIdx));
+        cmd.BindComputePipeline(transPipe);
+        cmd.BindGroup(0, mTranscodeGroups[scIdx], &trOff, 1);
+        cmd.PushConstants(rhi::ShaderStage::Compute, 0, sizeof(pc), pc);
+        cmd.Dispatch((mipPlans[mIdx].bx + 7u) / 8u, (clampedRows + 7u) / 8u, 1u);
     };
 
-    auto finishMaterialCopy = [&](VkCommandBuffer cmd, uint32_t matIdx) {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                           VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 1, &mb, 0, nullptr, 0, nullptr);
-        fillCopyRegions(matIdx);
-        vkCmdCopyBufferToImage(cmd, tmpAlbBlocks.handle, mTranscodeAlbedo.handle,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, actualMips, albCopies.data());
-        vkCmdCopyBufferToImage(cmd, tmpNorBlocks.handle, mTranscodeNormal.handle,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, actualMips, norCopies.data());
-        vkCmdCopyBufferToImage(cmd, tmpOrmBlocks.handle, mTranscodeOrm.handle,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, actualMips, ormCopies.data());
+    auto finishMaterialCopy = [&](rhi::ICommandList& cmd, uint32_t matIdx) {
+        cmd.BufferBarrier({}, rhi::BufferBarrierKind::ComputeWriteToTransferRead);
+        for (uint32_t m = 0; m < actualMips; ++m) {
+            cmd.CopyBufferToTexture(tmpAlbBlocks, mTranscodeAlbedo, mipPlans[m].w, mipPlans[m].h, m, matIdx,
+                                    static_cast<uint64_t>(mipPlans[m].albOffBlocks) * 8u);
+            cmd.CopyBufferToTexture(tmpNorBlocks, mTranscodeNormal, mipPlans[m].w, mipPlans[m].h, m, matIdx,
+                                    static_cast<uint64_t>(mipPlans[m].norOffBlocks) * 16u);
+            cmd.CopyBufferToTexture(tmpOrmBlocks, mTranscodeOrm, mipPlans[m].w, mipPlans[m].h, m, matIdx,
+                                    static_cast<uint64_t>(mipPlans[m].ormOffBlocks) * 8u);
+        }
     };
 
-    // Heterogeneous NPU + GPU Interleaved Strip Overlap Path:
-    // While NPU 890 / DirectML infers tiles of material M into scratch[M&1], the GPU concurrently
-    // executes MipGen + horizontal ETC2/BC strips + CopyBufferToImage for material (M-1) in scratch[(M-1)&1],
-    // hiding ~90-100% of GPU block transcode latency behind NPU execution with zero extra queues!
     if (useNpu) {
-        bool inferOk = (mNpuRuntime && mNpuRuntime->IsModelLoaded() && mUnpackPipe != VK_NULL_HANDLE);
+        bool inferOk = (mNpuRuntime && mNpuRuntime->IsModelLoaded() && mUnpackPipe.IsValid());
         if (inferOk) {
             const uint32_t tilesPerAxis = std::max(1u, (outRes + kTileSize - 1u) / kTileSize);
             const uint32_t tilesPerMat = tilesPerAxis * tilesPerAxis;
-            struct GlobalTile {
-                uint32_t matIdx;
-                uint32_t localIdx;
-                uint32_t ox;
-                uint32_t oy;
-            };
+            struct GlobalTile { uint32_t matIdx, localIdx, ox, oy; };
             std::vector<GlobalTile> tiles;
             tiles.reserve(static_cast<size_t>(matCount) * tilesPerMat);
             for (uint32_t m = 0; m < matCount; ++m) {
@@ -2087,198 +1693,89 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
             const uint32_t gyTile = (kTileSize + 7u) / 8u;
             const uint32_t inShaderFmt = SpecToShaderFmt(mNpuSlots[0].inDesc);
             const uint32_t outShaderFmt = SpecToShaderFmt(mNpuSlots[0].outDesc);
-            bool scratchInited[2] = {false, false};
 
             auto writePackUbo = [&](int slot, const GlobalTile& tw) {
                 const auto& mat = mMaterials[tw.matIdx];
                 PackTileUbo u{};
-                u.tileRect[0] = tw.ox;
-                u.tileRect[1] = tw.oy;
-                u.tileRect[2] = kTileSize;
-                u.tileRect[3] = kTileSize;
-                u.mipAndFormat[0] = outRes;
-                u.mipAndFormat[1] = mip;
-                u.mipAndFormat[2] = inShaderFmt;
-                u.mipAndFormat[3] = mat.g0ByteOffset;
-                u.gridOffsets[0] = mat.g1ByteOffset;
-                u.gridOffsets[1] = mat.g2ByteOffset;
-                u.gridOffsets[2] = mat.gridConfig;
-                std::memcpy(static_cast<uint8_t*>(mPackUboBuf.mapped) + mUboStride * static_cast<VkDeviceSize>(slot),
-                            &u, sizeof(u));
-                FlushIfHostBuffer(ctx, mPackUboBuf);
+                u.tileRect[0] = tw.ox; u.tileRect[1] = tw.oy; u.tileRect[2] = kTileSize; u.tileRect[3] = kTileSize;
+                u.mipAndFormat[0] = outRes; u.mipAndFormat[1] = mip; u.mipAndFormat[2] = inShaderFmt; u.mipAndFormat[3] = mat.g0ByteOffset;
+                u.gridOffsets[0] = mat.g1ByteOffset; u.gridOffsets[1] = mat.g2ByteOffset; u.gridOffsets[2] = mat.gridConfig;
+                device.UpdateBuffer(mPackUboBuf, &u, sizeof(u), mUboStride * static_cast<uint64_t>(slot));
             };
 
             auto writeUnpackUbo = [&](int slot, const GlobalTile& tw) {
                 const auto& mat = mMaterials[tw.matIdx];
                 UnpackTileUbo u{};
-                u.tileRect[0] = tw.ox;
-                u.tileRect[1] = tw.oy;
-                u.tileRect[2] = kTileSize;
-                u.tileRect[3] = kTileSize;
-                u.mipAndLayer[0] = outRes;
-                u.mipAndLayer[1] = outShaderFmt;
-                u.mipAndLayer[2] = 0u; // Scratch is 1-layer!
+                u.tileRect[0] = tw.ox; u.tileRect[1] = tw.oy; u.tileRect[2] = kTileSize; u.tileRect[3] = kTileSize;
+                u.mipAndLayer[0] = outRes; u.mipAndLayer[1] = outShaderFmt; u.mipAndLayer[2] = 0u;
                 for (int c = 0; c < 4; ++c) {
-                    u.outScale0[c] = mat.outScale[c];
-                    u.outScale1[c] = mat.outScale[c + 4];
-                    u.outBias0[c] = mat.outBias[c];
-                    u.outBias1[c] = mat.outBias[c + 4];
+                    u.outScale0[c] = mat.outScale[c]; u.outScale1[c] = mat.outScale[c + 4];
+                    u.outBias0[c] = mat.outBias[c];   u.outBias1[c] = mat.outBias[c + 4];
                 }
-                std::memcpy(static_cast<uint8_t*>(mUnpackUboBuf.mapped) + mUboStride * static_cast<VkDeviceSize>(slot),
-                            &u, sizeof(u));
-                FlushIfHostBuffer(ctx, mUnpackUboBuf);
+                device.UpdateBuffer(mUnpackUboBuf, &u, sizeof(u), mUboStride * static_cast<uint64_t>(slot));
             };
 
-            auto recordPack = [&](VkCommandBuffer cmd, int slot) {
+            auto recordPack = [&](rhi::ICommandList& cmd, int slot) {
                 auto& sl = mNpuSlots[slot];
-                if (sl.inBuf.usesForeignQueue && mSupportsForeignQueue && sl.inReleasedToForeign) {
-                    VkBufferMemoryBarrier acq{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-                    acq.srcAccessMask = 0;
-                    acq.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                    acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-                    acq.dstQueueFamilyIndex = mGraphicsQueueFamily;
-                    acq.buffer = sl.inBuf.handle;
-                    acq.offset = 0;
-                    acq.size = VK_WHOLE_SIZE;
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                         0, 0, nullptr, 1, &acq, 0, nullptr);
-                    sl.inReleasedToForeign = false;
+                if (sl.inUsesForeignQueue && mSupportsForeignQueue && sl.inReleasedToForeign) {
+                    cmd.AcquireBufferFromForeignQueue(sl.inBuf, sl.inReleasedToForeign);
                 }
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPackPipe);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPackPipeLayout, 0, 1, &mPackDescSets[slot], 0, nullptr);
-                vkCmdDispatch(cmd, gxTile, gyTile, 1u);
-
-                VkBufferMemoryBarrier rel{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-                rel.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                rel.buffer = sl.inBuf.handle;
-                rel.offset = 0;
-                rel.size = VK_WHOLE_SIZE;
-                if (sl.inBuf.usesForeignQueue && mSupportsForeignQueue) {
-                    rel.dstAccessMask = 0;
-                    rel.srcQueueFamilyIndex = mGraphicsQueueFamily;
-                    rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                         0, 0, nullptr, 1, &rel, 0, nullptr);
-                    sl.inReleasedToForeign = true;
-                } else {
-                    rel.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-                    rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                                         0, 0, nullptr, 1, &rel, 0, nullptr);
-                }
+                cmd.BindComputePipeline(mPackPipe);
+                cmd.BindGroup(0, mPackGroups[slot]);
+                cmd.Dispatch(gxTile, gyTile, 1u);
+                cmd.ReleaseBufferToForeignQueue(sl.inBuf, sl.inReleasedToForeign, true);
             };
 
-            auto transitionScratchForWrite = [&](VkCommandBuffer cmd, int scIdx) {
-                GpuImage* arrs[3] = {&scratches[scIdx].albedo, &scratches[scIdx].normal, &scratches[scIdx].orm};
-                const bool reused = scratchInited[scIdx];
-                VkImageMemoryBarrier bars[3]{};
-                for (int i = 0; i < 3; ++i) {
-                    bars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    bars[i].oldLayout = reused ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-                    bars[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    bars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    bars[i].image = arrs[i]->handle;
-                    bars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                    bars[i].srcAccessMask = reused ? VK_ACCESS_SHADER_READ_BIT : 0u;
-                    bars[i].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                }
-                vkCmdPipelineBarrier(cmd,
-                                     reused ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     0, 0, nullptr, 0, nullptr, 3, bars);
-                scratchInited[scIdx] = true;
+            auto transitionScratchForWrite = [&](rhi::ICommandList& cmd, int scIdx) {
+                cmd.TransitionTexture(scratches[scIdx].albedo, rhi::ResourceState::StorageReadWrite);
+                cmd.TransitionTexture(scratches[scIdx].normal, rhi::ResourceState::StorageReadWrite);
+                cmd.TransitionTexture(scratches[scIdx].orm, rhi::ResourceState::StorageReadWrite);
             };
 
-            auto recordUnpack = [&](VkCommandBuffer cmd, int scIdx, int slot) {
+            auto recordUnpack = [&](rhi::ICommandList& cmd, int scIdx, int slot) {
                 auto& sl = mNpuSlots[slot];
-                VkBufferMemoryBarrier acq{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-                acq.buffer = sl.outBuf.handle;
-                acq.offset = 0;
-                acq.size = VK_WHOLE_SIZE;
-                if (sl.outBuf.usesForeignQueue && mSupportsForeignQueue) {
-                    acq.srcAccessMask = 0;
-                    acq.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-                    acq.dstQueueFamilyIndex = mGraphicsQueueFamily;
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                         0, 0, nullptr, 1, &acq, 0, nullptr);
-                    sl.outReleasedToForeign = false;
-                } else {
-                    acq.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-                    acq.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    acq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                         0, 0, nullptr, 1, &acq, 0, nullptr);
-                }
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mUnpackPipe);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mUnpackPipeLayout, 0, 1,
-                                        &mUnpackDescSets[scIdx][slot], 0, nullptr);
-                vkCmdDispatch(cmd, gxTile, gyTile, 1u);
-                if (sl.outBuf.usesForeignQueue && mSupportsForeignQueue) {
-                    VkBufferMemoryBarrier rel{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-                    rel.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    rel.dstAccessMask = 0;
-                    rel.srcQueueFamilyIndex = mGraphicsQueueFamily;
-                    rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-                    rel.buffer = sl.outBuf.handle;
-                    rel.offset = 0;
-                    rel.size = VK_WHOLE_SIZE;
-                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                         0, 0, nullptr, 1, &rel, 0, nullptr);
-                    sl.outReleasedToForeign = true;
+                cmd.AcquireBufferFromForeignQueue(sl.outBuf, sl.outReleasedToForeign);
+                cmd.BindComputePipeline(mUnpackPipe);
+                cmd.BindGroup(0, mUnpackGroups[scIdx][slot]);
+                cmd.Dispatch(gxTile, gyTile, 1u);
+                if (sl.outUsesForeignQueue && mSupportsForeignQueue) {
+                    cmd.ReleaseBufferToForeignQueue(sl.outBuf, sl.outReleasedToForeign, false);
                 }
             };
 
-            // Pre-pack tile 0 & release output AHB slots to foreign queue if needed
             if (totalGlobalTiles > 0u) {
                 writePackUbo(0, tiles[0]);
-                ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-                    for (int s = 0; s < 2; ++s) {
-                        if (mNpuSlots[s].outBuf.usesForeignQueue && mSupportsForeignQueue && !mNpuSlots[s].outReleasedToForeign) {
-                            VkBufferMemoryBarrier rel{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-                            rel.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                            rel.dstAccessMask = 0;
-                            rel.srcQueueFamilyIndex = mGraphicsQueueFamily;
-                            rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
-                            rel.buffer = mNpuSlots[s].outBuf.handle;
-                            rel.offset = 0;
-                            rel.size = VK_WHOLE_SIZE;
-                            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                                 0, 0, nullptr, 1, &rel, 0, nullptr);
-                            mNpuSlots[s].outReleasedToForeign = true;
+                if (!device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
+                        for (int s = 0; s < 2; ++s) {
+                            if (mNpuSlots[s].outUsesForeignQueue && mSupportsForeignQueue && !mNpuSlots[s].outReleasedToForeign) {
+                                cmd.ReleaseBufferToForeignQueue(mNpuSlots[s].outBuf, mNpuSlots[s].outReleasedToForeign, true);
+                            }
                         }
-                    }
-                    recordPack(cmd, 0);
-                });
-                InvalidateIfHostBuffer(ctx, mNpuSlots[0].inBuf);
+                        recordPack(cmd, 0);
+                    })) {
+                    MNR_LOG_WARN("NtcDecoder: overlapped NPU initial pack GPU submit failed");
+                    inferOk = false;
+                } else if (!mNpuSlots[0].isZeroCopy) {
+                    device.InvalidateMappedBuffer(mNpuSlots[0].inBuf, 0, mNpuSlots[0].inBytes);
+                }
             }
 
-            // Active background GPU strip-transcode state for the previously decoded material
             int activeTransMat = -1;
             int activeTransScratch = 0;
             uint32_t activeTransStep = 0u;
             double accumGpuOverlapMs = 0.0;
 
-            auto advanceTranscodeStrip = [&](VkCommandBuffer cmd) {
+            auto advanceTranscodeStrip = [&](rhi::ICommandList& cmd) {
                 if (activeTransMat < 0) return;
                 const uint32_t mId = static_cast<uint32_t>(activeTransMat);
                 if (tilesPerMat >= 16u) {
-                    // 1024px (16 NPU tiles/mat): 15 balanced strips (12 light Mip0 + Mip1 + Mip2..end + Copy)
-                    // filling all 15 inter-tile GPU slots with zero idle gaps and zero collision with BlitArrayMipchain!
                     if (activeTransStep < 12u) {
                         const uint32_t rowsPerStrip = (mipPlans[0].by + 11u) / 12u;
                         dispatchMipStrip(cmd, activeTransScratch, 0u, activeTransStep * rowsPerStrip, rowsPerStrip);
                     } else if (activeTransStep == 12u) {
-                        if (actualMips > 1u) {
-                            dispatchMipStrip(cmd, activeTransScratch, 1u, 0u, mipPlans[1].by);
-                        }
+                        if (actualMips > 1u) dispatchMipStrip(cmd, activeTransScratch, 1u, 0u, mipPlans[1].by);
                     } else if (activeTransStep == 13u) {
-                        for (uint32_t m = 2u; m < actualMips; ++m) {
-                            dispatchMipStrip(cmd, activeTransScratch, m, 0u, mipPlans[m].by);
-                        }
+                        for (uint32_t m = 2u; m < actualMips; ++m) dispatchMipStrip(cmd, activeTransScratch, m, 0u, mipPlans[m].by);
                     } else {
                         finishMaterialCopy(cmd, mId);
                         activeTransMat = -1;
@@ -2286,7 +1783,6 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                     }
                     ++activeTransStep;
                 } else if (tilesPerMat >= 4u) {
-                    // 512px (4 NPU tiles/mat): 3 balanced strips behind NPU tiles 1..3
                     if (activeTransStep == 0u) {
                         const uint32_t halfRows = (mipPlans[0].by + 1u) / 2u;
                         dispatchMipStrip(cmd, activeTransScratch, 0u, 0u, halfRows);
@@ -2296,17 +1792,12 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                         dispatchMipStrip(cmd, activeTransScratch, 0u, halfRows, mipPlans[0].by - halfRows);
                         ++activeTransStep;
                     } else {
-                        for (uint32_t m = 1u; m < actualMips; ++m) {
-                            dispatchMipStrip(cmd, activeTransScratch, m, 0u, mipPlans[m].by);
-                        }
+                        for (uint32_t m = 1u; m < actualMips; ++m) dispatchMipStrip(cmd, activeTransScratch, m, 0u, mipPlans[m].by);
                         finishMaterialCopy(cmd, mId);
                         activeTransMat = -1;
                     }
                 } else {
-                    // 256px (1 NPU tile/mat): full single-step transcode + copy
-                    for (uint32_t m = 0u; m < actualMips; ++m) {
-                        dispatchMipStrip(cmd, activeTransScratch, m, 0u, mipPlans[m].by);
-                    }
+                    for (uint32_t m = 0u; m < actualMips; ++m) dispatchMipStrip(cmd, activeTransScratch, m, 0u, mipPlans[m].by);
                     finishMaterialCopy(cmd, mId);
                     activeTransMat = -1;
                 }
@@ -2321,11 +1812,12 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
 
                 float curNpuMs = -1.0f;
                 std::string curErr;
+                bool gpuOverlapOk = true;
                 auto runCurNpu = [&]() {
-                    NeuralBufferView inV{mNpuSlots[curSlot].inBuf.mapped, mNpuSlots[curSlot].inNativeHandle,
+                    NeuralBufferView inV{mNpuSlots[curSlot].inMapped, mNpuSlots[curSlot].inNativeHandle,
                                          mNpuSlots[curSlot].inDesc.ByteSize(), static_cast<uint32_t>(curSlot),
                                          mNpuSlots[curSlot].inDesc};
-                    NeuralBufferView outV{mNpuSlots[curSlot].outBuf.mapped, mNpuSlots[curSlot].outNativeHandle,
+                    NeuralBufferView outV{mNpuSlots[curSlot].outMapped, mNpuSlots[curSlot].outNativeHandle,
                                           mNpuSlots[curSlot].outDesc.ByteSize(), static_cast<uint32_t>(curSlot),
                                           mNpuSlots[curSlot].outDesc};
                     curNpuMs = mNpuRuntime->InferBuffersSync(inV, outV, curErr);
@@ -2335,43 +1827,36 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                     if (!hasPrev && !hasNext && activeTransMat < 0) return;
                     const auto tG0 = std::chrono::steady_clock::now();
                     if (hasPrev) {
-                        FlushIfHostBuffer(ctx, mNpuSlots[nextSlot].outBuf);
+                        if (!mNpuSlots[nextSlot].isZeroCopy) device.FlushMappedBuffer(mNpuSlots[nextSlot].outBuf, 0, mNpuSlots[nextSlot].outBytes);
                         writeUnpackUbo(nextSlot, tiles[k - 1u]);
                     }
                     if (hasNext) {
                         writePackUbo(nextSlot, tiles[k + 1u]);
                     }
-                    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+                    gpuOverlapOk = device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
                         const bool hadActiveStrip = (activeTransMat >= 0);
                         if (hasPrev) {
                             const auto& prevTw = tiles[k - 1u];
                             const int sPrev = static_cast<int>(prevTw.matIdx & 1u) % scratchCount;
-                            if (prevTw.localIdx == 0u) {
-                                transitionScratchForWrite(cmd, sPrev);
-                            }
+                            if (prevTw.localIdx == 0u) transitionScratchForWrite(cmd, sPrev);
                             recordUnpack(cmd, sPrev, nextSlot);
                             if (prevTw.localIdx + 1u == tilesPerMat) {
-                                BlitArrayMipchain(cmd, scratches[sPrev].albedo);
-                                BlitArrayMipchain(cmd, scratches[sPrev].normal);
-                                BlitArrayMipchain(cmd, scratches[sPrev].orm);
+                                cmd.GenerateMipmaps(scratches[sPrev].albedo);
+                                cmd.GenerateMipmaps(scratches[sPrev].normal);
+                                cmd.GenerateMipmaps(scratches[sPrev].orm);
                                 activeTransMat = static_cast<int>(prevTw.matIdx);
                                 activeTransScratch = sPrev;
                                 activeTransStep = 0u;
-                                if (tilesPerMat == 1u) {
-                                    advanceTranscodeStrip(cmd);
-                                }
+                                if (tilesPerMat == 1u) advanceTranscodeStrip(cmd);
                             }
                         }
-                        if (hadActiveStrip) {
-                            advanceTranscodeStrip(cmd);
-                        }
-                        if (hasNext) {
-                            recordPack(cmd, nextSlot);
-                        }
+                        if (hadActiveStrip) advanceTranscodeStrip(cmd);
+                        if (hasNext) recordPack(cmd, nextSlot);
                     });
-                    if (hasNext) InvalidateIfHostBuffer(ctx, mNpuSlots[nextSlot].inBuf);
-                    const auto tG1 = std::chrono::steady_clock::now();
-                    accumGpuOverlapMs += std::chrono::duration<double, std::milli>(tG1 - tG0).count();
+                    if (gpuOverlapOk && hasNext && !mNpuSlots[nextSlot].isZeroCopy) {
+                        device.InvalidateMappedBuffer(mNpuSlots[nextSlot].inBuf, 0, mNpuSlots[nextSlot].inBytes);
+                    }
+                    accumGpuOverlapMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tG0).count();
                 };
 
                 if (canOverlapAsync && (hasNext || hasPrev || activeTransMat >= 0)) {
@@ -2383,6 +1868,11 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                     runGpuOverlapStep();
                 }
 
+                if (!gpuOverlapOk) {
+                    MNR_LOG_WARN("NtcDecoder: overlapped GPU transcode submit failed at tile %u", k);
+                    inferOk = false;
+                    break;
+                }
                 if (curNpuMs < 0.0f) {
                     MNR_LOG_WARN("NtcDecoder: overlapped NPU tile inference failed at tile %u (%s)", k, curErr.c_str());
                     inferOk = false;
@@ -2396,67 +1886,59 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                 const auto& lastTw = tiles[totalGlobalTiles - 1u];
                 const int lastSlot = static_cast<int>((totalGlobalTiles - 1u) & 1u);
                 const int lastScratch = static_cast<int>(lastTw.matIdx & 1u) % scratchCount;
-                FlushIfHostBuffer(ctx, mNpuSlots[lastSlot].outBuf);
+                if (!mNpuSlots[lastSlot].isZeroCopy) device.FlushMappedBuffer(mNpuSlots[lastSlot].outBuf, 0, mNpuSlots[lastSlot].outBytes);
                 writeUnpackUbo(lastSlot, lastTw);
-                ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-                    bool drainedPrior = false;
-                    while (activeTransMat >= 0) {
-                        advanceTranscodeStrip(cmd);
-                        drainedPrior = true;
-                    }
-                    if (drainedPrior) {
-                        VkMemoryBarrier tailReuseMb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT};
-                        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                             0, 1, &tailReuseMb, 0, nullptr, 0, nullptr);
-                    }
-                    if (lastTw.localIdx == 0u) {
-                        transitionScratchForWrite(cmd, lastScratch);
-                    }
-                    recordUnpack(cmd, lastScratch, lastSlot);
-                    BlitArrayMipchain(cmd, scratches[lastScratch].albedo);
-                    BlitArrayMipchain(cmd, scratches[lastScratch].normal);
-                    BlitArrayMipchain(cmd, scratches[lastScratch].orm);
-                    for (uint32_t m = 0u; m < actualMips; ++m) {
-                        dispatchMipStrip(cmd, lastScratch, m, 0u, mipPlans[m].by);
-                    }
-                    finishMaterialCopy(cmd, lastTw.matIdx);
-                });
-                const auto tTail1 = std::chrono::steady_clock::now();
-                const double tailMs = std::chrono::duration<double, std::milli>(tTail1 - tTail0).count();
-                npuGpuOverlapped = canOverlapAsync && (matCount > 1u);
-                totalDecodeMs = accumNpuMs;
-                totalTranscodeMs = npuGpuOverlapped ? tailMs : (accumGpuOverlapMs + tailMs);
-                overlappedGpuMs = npuGpuOverlapped ? accumGpuOverlapMs : -1.0;
-                hasStageBreakdown = true;
-                stageTimingFromGpuTs = false;
+                if (!device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
+                        bool drainedPrior = false;
+                        while (activeTransMat >= 0) {
+                            advanceTranscodeStrip(cmd);
+                            drainedPrior = true;
+                        }
+                        if (drainedPrior) {
+                            cmd.BufferBarrier({}, rhi::BufferBarrierKind::TransferReadToComputeWrite);
+                        }
+                        if (lastTw.localIdx == 0u) transitionScratchForWrite(cmd, lastScratch);
+                        recordUnpack(cmd, lastScratch, lastSlot);
+                        cmd.GenerateMipmaps(scratches[lastScratch].albedo);
+                        cmd.GenerateMipmaps(scratches[lastScratch].normal);
+                        cmd.GenerateMipmaps(scratches[lastScratch].orm);
+                        for (uint32_t m = 0u; m < actualMips; ++m) {
+                            dispatchMipStrip(cmd, lastScratch, m, 0u, mipPlans[m].by);
+                        }
+                        finishMaterialCopy(cmd, lastTw.matIdx);
+                    })) {
+                    MNR_LOG_WARN("NtcDecoder: overlapped tail transcode GPU submit failed");
+                    inferOk = false;
+                } else {
+                    const double tailMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tTail0).count();
+                    npuGpuOverlapped = canOverlapAsync && (matCount > 1u);
+                    totalDecodeMs = accumNpuMs;
+                    totalTranscodeMs = npuGpuOverlapped ? tailMs : (accumGpuOverlapMs + tailMs);
+                    overlappedGpuMs = npuGpuOverlapped ? accumGpuOverlapMs : -1.0;
+                    hasStageBreakdown = true;
+                    stageTimingFromGpuTs = false;
+                }
             }
         }
 
         if (!inferOk) {
             npuFailed = true;
-            fbReason = "NPU tile execution failed -> auto-fallback to Vulkan Compute";
-            DestroyNpuRuntime(ctx);
+            fbReason = "NPU tile execution failed -> auto-fallback to GPU Compute";
+            DestroyNpuRuntime(device);
             useNpu = false;
             accumNpuMs = 0.0;
         }
     }
 
     if (!useNpu) {
-        // Batched GPU-Compute Fast Path: ONE single Vulkan command buffer submission across ALL materials
-        // with per-stage Vulkan GPU Timestamp queries (Decode / MipGen / BlockCompress+Copy)!
-        VkPipeline decPipe = (gpuDecPipe != VK_NULL_HANDLE)
-                                 ? gpuDecPipe
-                                 : EnsureGpuDecodePipeline(ctx, (backendPref != 3) && allowFp16Compute, useFp16);
-        if (decPipe == VK_NULL_HANDLE) {
-            rhi::DestroyBuffer(ctx, tmpAlbBlocks);
-            rhi::DestroyBuffer(ctx, tmpNorBlocks);
-            rhi::DestroyBuffer(ctx, tmpOrmBlocks);
-            destroyAllScratches();
-            DestroyTranscodeArrays(ctx);
+        rhi::PipelineHandle decPipe = gpuDecPipe.IsValid()
+                                          ? gpuDecPipe
+                                          : EnsureGpuDecodePipeline(device, (backendPref != 3) && allowFp16Compute, useFp16);
+        auto* uboBase = static_cast<uint8_t*>(device.GetBufferMappedPtr(mDecodeUboBuf));
+        if (!decPipe.IsValid() || !uboBase || !mDecodeGroup.IsValid()) {
+            cleanupTransientAndFail();
             return false;
         }
-        auto* uboBase = static_cast<uint8_t*>(mDecodeUboBuf.mapped);
         for (uint32_t i = 0; i < matCount; ++i) {
             const auto& m = mMaterials[i];
             DecodeTileUbo u{};
@@ -2467,133 +1949,86 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
                 u.outScale0[c] = m.outScale[c]; u.outScale1[c] = m.outScale[c + 4];
                 u.outBias0[c] = m.outBias[c];   u.outBias1[c] = m.outBias[c + 4];
             }
-            std::memcpy(uboBase + mUboStride * static_cast<VkDeviceSize>(i), &u, sizeof(u));
+            std::memcpy(uboBase + mUboStride * static_cast<uint64_t>(i), &u, sizeof(u));
         }
-        FlushIfHostBuffer(ctx, mDecodeUboBuf);
+        device.FlushMappedBuffer(mDecodeUboBuf, 0, mUboStride * matCount);
 
-        VkQueryPool tsPool = VK_NULL_HANDLE;
         const uint32_t tsQueryCount = matCount * 3u + 1u;
-        if (ctx.GetCaps().supportsTimestampQueries && matCount > 0u) {
-            VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, tsQueryCount, 0};
-            if (vkCreateQueryPool(ctx.GetDevice(), &qci, nullptr, &tsPool) != VK_SUCCESS) {
-                tsPool = VK_NULL_HANDLE;
-            }
-        }
-
         const uint32_t gx = (outRes + 7u) / 8u;
         const uint32_t gy = (outRes + 7u) / 8u;
-        ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-            if (tsPool) {
-                vkCmdResetQueryPool(cmd, tsPool, 0, tsQueryCount);
-                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 0u);
-            }
-            GpuImage* scrArr[3] = {&scratches[0].albedo, &scratches[0].normal, &scratches[0].orm};
-            for (uint32_t matIdx = 0; matIdx < matCount; ++matIdx) {
-                const uint32_t qBase = 1u + matIdx * 3u;
-                if (matIdx > 0u) {
-                    VkMemoryBarrier reuseMb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
-                                            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-                    vkCmdPipelineBarrier(cmd,
-                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                         0, 1, &reuseMb, 0, nullptr, 0, nullptr);
-                }
-                VkImageMemoryBarrier bars[3]{};
-                for (int i = 0; i < 3; ++i) {
-                    bars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    bars[i].oldLayout = (matIdx == 0u) ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                    bars[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    bars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    bars[i].image = scrArr[i]->handle;
-                    bars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                    bars[i].srcAccessMask = (matIdx == 0u) ? 0u : VK_ACCESS_SHADER_READ_BIT;
-                    bars[i].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                }
-                vkCmdPipelineBarrier(cmd,
-                                     (matIdx == 0u) ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     0, 0, nullptr, 0, nullptr, 3, bars);
+        std::vector<double> tsMs;
 
-                uint32_t decOff = static_cast<uint32_t>(mUboStride * static_cast<VkDeviceSize>(matIdx));
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, decPipe);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mDecodePipeLayout, 0, 1, &mDecodeDescSet, 1, &decOff);
-                vkCmdDispatch(cmd, gx, gy, 1u);
-                if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, qBase + 0u);
-
-                BlitArrayMipchain(cmd, scratches[0].albedo);
-                BlitArrayMipchain(cmd, scratches[0].normal);
-                BlitArrayMipchain(cmd, scratches[0].orm);
-                if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, qBase + 1u);
-
-                for (uint32_t m = 0; m < actualMips; ++m) {
-                    dispatchMipStrip(cmd, 0, m, 0u, mipPlans[m].by);
-                }
-                finishMaterialCopy(cmd, matIdx);
-                if (tsPool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, qBase + 2u);
-            }
-        });
-
-        if (tsPool) {
-            std::vector<uint64_t> ts(tsQueryCount, 0u);
-            if (vkGetQueryPoolResults(ctx.GetDevice(), tsPool, 0, tsQueryCount,
-                                      ts.size() * sizeof(uint64_t), ts.data(),
-                                      sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-                const double nsToMs = static_cast<double>(ctx.GetCaps().timestampPeriodNs) * 1e-6;
-                double decAcc = 0.0, mipAcc = 0.0, trAcc = 0.0;
-                bool allMonotonic = true;
-                for (uint32_t i = 0; i < matCount; ++i) {
-                    const uint64_t tStart = ts[i * 3u + 0u];
-                    const uint64_t tDec = ts[i * 3u + 1u];
-                    const uint64_t tMip = ts[i * 3u + 2u];
-                    const uint64_t tEnc = ts[i * 3u + 3u];
-                    if (tDec < tStart || tMip < tDec || tEnc < tMip) {
-                        allMonotonic = false;
-                        break;
+        const rhi::ImmediateSubmitResult submitRes = device.ImmediateSubmitWithTimestamps(
+            tsQueryCount,
+            [&](rhi::ICommandList& cmd, const std::function<void(uint32_t)>& mark) {
+                mark(0u);
+                for (uint32_t matIdx = 0; matIdx < matCount; ++matIdx) {
+                    const uint32_t qBase = 1u + matIdx * 3u;
+                    if (matIdx > 0u) {
+                        cmd.BufferBarrier({}, rhi::BufferBarrierKind::TransferReadToComputeWrite);
                     }
-                    decAcc += static_cast<double>(tDec - tStart) * nsToMs;
-                    mipAcc += static_cast<double>(tMip - tDec) * nsToMs;
-                    trAcc += static_cast<double>(tEnc - tMip) * nsToMs;
+                    cmd.TransitionTexture(scratches[0].albedo, rhi::ResourceState::StorageReadWrite);
+                    cmd.TransitionTexture(scratches[0].normal, rhi::ResourceState::StorageReadWrite);
+                    cmd.TransitionTexture(scratches[0].orm, rhi::ResourceState::StorageReadWrite);
+
+                    uint32_t decOff = static_cast<uint32_t>(mUboStride * static_cast<uint64_t>(matIdx));
+                    cmd.BindComputePipeline(decPipe);
+                    cmd.BindGroup(0, mDecodeGroup, &decOff, 1);
+                    cmd.Dispatch(gx, gy, 1u);
+                    mark(qBase + 0u);
+
+                    cmd.GenerateMipmaps(scratches[0].albedo);
+                    cmd.GenerateMipmaps(scratches[0].normal);
+                    cmd.GenerateMipmaps(scratches[0].orm);
+                    mark(qBase + 1u);
+
+                    for (uint32_t m = 0; m < actualMips; ++m) {
+                        dispatchMipStrip(cmd, 0, m, 0u, mipPlans[m].by);
+                    }
+                    finishMaterialCopy(cmd, matIdx);
+                    mark(qBase + 2u);
                 }
-                if (allMonotonic) {
-                    totalDecodeMs = decAcc;
-                    totalMipGenMs = mipAcc;
-                    totalTranscodeMs = trAcc;
-                    hasStageBreakdown = true;
-                    stageTimingFromGpuTs = true;
-                }
+            },
+            tsMs);
+
+        if (!submitRes.executedOk) {
+            MNR_LOG_ERROR("NtcDecoder::TranscodeAllMaterials: GPU transcode submission failed");
+            cleanupTransientAndFail();
+            return false;
+        }
+        if (submitRes.timestampsValid && tsMs.size() >= tsQueryCount) {
+            double decAcc = 0.0, mipAcc = 0.0, trAcc = 0.0;
+            for (uint32_t i = 0; i < matCount; ++i) {
+                decAcc += tsMs[i * 3u + 1u] - tsMs[i * 3u + 0u];
+                mipAcc += tsMs[i * 3u + 2u] - tsMs[i * 3u + 1u];
+                trAcc += tsMs[i * 3u + 3u] - tsMs[i * 3u + 2u];
             }
-            vkDestroyQueryPool(ctx.GetDevice(), tsPool, nullptr);
+            totalDecodeMs = decAcc;
+            totalMipGenMs = mipAcc;
+            totalTranscodeMs = trAcc;
+            hasStageBreakdown = true;
+            stageTimingFromGpuTs = true;
         }
     }
 
-    // Final layout transition -> SHADER_READ_ONLY_OPTIMAL across all layers & mip levels
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        GpuImage* dsts[3] = {&mTranscodeAlbedo, &mTranscodeNormal, &mTranscodeOrm};
-        VkImageMemoryBarrier bars[3]{};
-        for (int i = 0; i < 3; ++i) {
-            bars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            bars[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            bars[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            bars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].image = dsts[i]->handle;
-            bars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, actualMips, 0, matCount};
-            bars[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            bars[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            dsts[i]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        }
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 3, bars);
+    const bool finalTransitionOk = device.ImmediateSubmit([&](rhi::ICommandList& cmd) {
+        cmd.TransitionTexture(mTranscodeAlbedo, rhi::ResourceState::ShaderRead);
+        cmd.TransitionTexture(mTranscodeNormal, rhi::ResourceState::ShaderRead);
+        cmd.TransitionTexture(mTranscodeOrm, rhi::ResourceState::ShaderRead);
     });
 
-    // Immediately free ALL temporary scratch & block buffers! Only the 32 MiB HW-compressed array remains!
-    rhi::DestroyBuffer(ctx, tmpAlbBlocks);
-    rhi::DestroyBuffer(ctx, tmpNorBlocks);
-    rhi::DestroyBuffer(ctx, tmpOrmBlocks);
+    device.DestroyBuffer(tmpAlbBlocks);
+    device.DestroyBuffer(tmpNorBlocks);
+    device.DestroyBuffer(tmpOrmBlocks);
     destroyAllScratches();
+    ResetBindGroups(device);
+
+    if (!finalTransitionOk) {
+        MNR_LOG_ERROR("NtcDecoder::TranscodeAllMaterials: final ShaderRead transition GPU submit failed");
+        DestroyTranscodeArrays(device);
+        mStats.valid = false;
+        return false;
+    }
 
     const float wallTotalMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tAllStart).count();
     const uint32_t tilesPerAxis = std::max(1u, (outRes + kTileSize - 1u) / kTileSize);
@@ -2606,10 +2041,13 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
 
     mStats = NtcDecodeStats{};
     mStats.valid = true;
+    mStats.graphicsBackend = device.GetBackend();
+    mStats.executor = (useNpu && mNpuRuntime) ? BackendKindToExecutor(mNpuRuntime->GetKind()) : NeuralExecutorKind::GpuCompute;
+    mStats.actualHardware = (useNpu && mNpuRuntime) ? mNpuRuntime->GetActualHardware() : NeuralActualHardware::Gpu;
     mStats.bitrateTier = mBitrateTier;
     mStats.requestedBackendPref = backendPref;
     mStats.usingNpu = useNpu;
-    mStats.usingHardwareNpu = useNpu && mNpuRuntime && IsDedicatedHardwareNpuKind(mNpuRuntime->GetKind());
+    mStats.usingHardwareNpu = (mStats.actualHardware == NeuralActualHardware::Npu);
     mStats.usingZeroCopy = useNpu && mNpuZeroCopyBound;
     mStats.usingFp16Compute = !useNpu && useFp16;
     const bool downgradedToCpu =
@@ -2655,9 +2093,7 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
     mStats.avgPerMaterialMs = wallTotalMs / static_cast<float>(std::max(1u, matCount));
     mStats.avgPerTileMs = wallTotalMs / static_cast<float>(std::max(1u, totalTiles));
     mStats.npuInferMs = static_cast<float>(accumNpuMs);
-    mStats.throughputMPixPerSec = (wallTotalMs > 0.001f)
-                                      ? static_cast<float>((totalPix / 1e6) / (wallTotalMs * 1e-3))
-                                      : 0.0f;
+    mStats.throughputMPixPerSec = (wallTotalMs > 0.001f) ? static_cast<float>((totalPix / 1e6) / (wallTotalMs * 1e-3)) : 0.0f;
     mStats.transcodeFormatName = fmtLabel;
     mStats.fallbackReason = fbReason;
     if (useNpu && mNpuRuntime) {
@@ -2665,9 +2101,9 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
         mStats.activeDeviceDetail = mNpuRuntime->GetActiveDeviceDetail();
         mStats.tensorMemoryPath = DescribeNtcTensorPath(mNpuSlots[0].inDesc, mNpuZeroCopyBound);
     } else {
-        mStats.activeBackendName = (useFp16 ? "Vulkan Compute FP16 + " : "Vulkan Compute FP32 + ") +
+        mStats.activeBackendName = (useFp16 ? "GPU Compute FP16 + " : "GPU Compute FP32 + ") +
                                    std::string(useEtc2 ? "ETC2/EAC" : "BC1/BC5");
-        mStats.activeDeviceDetail = ctx.GetCaps().deviceName + (useFp16 ? " (f16vec4)" : " (fp32)");
+        mStats.activeDeviceDetail = device.GetCaps().deviceName + (useFp16 ? " (fp16)" : " (fp32)");
         mStats.tensorMemoryPath = "1-Layer Scratch -> GPU Online Block Compress -> HW 2D_ARRAY";
     }
 
@@ -2709,32 +2145,33 @@ bool NtcDecoder::TranscodeAllMaterials(VulkanContext& ctx,
     return true;
 }
 
-bool NtcDecoder::ActivateInlineMode(VulkanContext& ctx, bool useFast32, bool allowFp16) {
+bool NtcDecoder::ActivateInlineMode(rhi::IRhiDevice& device, bool useFast32, bool allowFp16) {
     if (!mInitialized || !mLatentsResident || mMaterials.empty()) return false;
 
-    const bool actualFp16 = allowFp16 && ctx.GetCaps().supportsFloat16;
+    const bool actualFp16 = allowFp16 && device.GetCaps().supportsFloat16;
     const bool hasFastWeights = HasFastWeights();
-    std::vector<uint8_t> spvProbe;
-    const bool hasFast32Spv = actualFp16 && FileSystem::ReadBinary("shaders/gbuffer_pbr_ntc_inline_fast32_fp16.frag.spv", spvProbe);
-    const bool hasFp16Spv = actualFp16 && FileSystem::ReadBinary("shaders/gbuffer_pbr_ntc_inline_fp16.frag.spv", spvProbe);
-    const bool hasFp32Spv = FileSystem::ReadBinary("shaders/gbuffer_pbr_ntc_inline.frag.spv", spvProbe);
-    if (!hasFast32Spv && !hasFp16Spv && !hasFp32Spv) {
-        MNR_LOG_WARN("NtcDecoder::ActivateInlineMode: missing gbuffer_pbr_ntc_inline*.frag.spv; falling back");
+    const bool hasFast32Shader = actualFp16 && HasShaderAsset(device, "gbuffer_pbr_ntc_inline_fast32_fp16.frag");
+    const bool hasFp16Shader = actualFp16 && HasShaderAsset(device, "gbuffer_pbr_ntc_inline_fp16.frag");
+    const bool hasFp32Shader = HasShaderAsset(device, "gbuffer_pbr_ntc_inline.frag");
+    if (!hasFast32Shader && !hasFp16Shader && !hasFp32Shader) {
+        MNR_LOG_WARN("NtcDecoder::ActivateInlineMode: missing gbuffer_pbr_ntc_inline* shader; falling back");
         return false;
     }
 
-    // Release ALL physical decoded texture caches AND NPU tile slots so only active latent/weight SSBOs remain.
-    DestroyCacheArrays(ctx);
-    DestroyTranscodeArrays(ctx);
-    DestroyNpuRuntime(ctx);
+    DestroyCacheArrays(device);
+    DestroyTranscodeArrays(device);
+    DestroyNpuRuntime(device);
 
-    const bool actualFast32 = useFast32 && hasFastWeights && hasFast32Spv;
-    const bool usingFp16Pipe = actualFast32 || hasFp16Spv;
+    const bool actualFast32 = useFast32 && hasFastWeights && hasFast32Shader;
+    const bool usingFp16Pipe = actualFast32 || hasFp16Shader;
     const size_t weightFileBytes = actualFast32 ? mFastWeightsFileBytes : mSharedWeightsFileBytes;
     const size_t diskBytes = (mTotalDiskBytes - mSharedWeightsFileBytes) + weightFileBytes;
 
     mStats = NtcDecodeStats{};
     mStats.valid = true;
+    mStats.graphicsBackend = device.GetBackend();
+    mStats.executor = NeuralExecutorKind::GpuCompute;
+    mStats.actualHardware = NeuralActualHardware::Gpu;
     mStats.bitrateTier = mBitrateTier;
     mStats.usingNpu = false;
     mStats.usingHardwareNpu = false;
@@ -2753,7 +2190,7 @@ bool NtcDecoder::ActivateInlineMode(VulkanContext& ctx, bool useFast32, bool all
     mStats.diskBytes = diskBytes;
     mStats.sharedWeightsBytes = weightFileBytes;
     mStats.activeLatentWeightsBytes = GetActiveLatentWeightsBytes();
-    mStats.cacheVramBytes = 0u; // Zero decoded texture cache!
+    mStats.cacheVramBytes = 0u;
     mStats.transientPeakVramBytes = 0u;
     mStats.assetInitMs = mAssetInitMs;
     mStats.totalDecodeMs = 0.0f;
@@ -2771,7 +2208,7 @@ bool NtcDecoder::ActivateInlineMode(VulkanContext& ctx, bool useFast32, bool all
     } else {
         mStats.activeBackendName = "Inline Frag Shader FP32 (Quality 64-Wide)";
     }
-    mStats.activeDeviceDetail = ctx.GetCaps().deviceName + (usingFp16Pipe ? " (f16vec4)" : " (fp32)");
+    mStats.activeDeviceDetail = device.GetCaps().deviceName + (usingFp16Pipe ? " (fp16)" : " (fp32)");
     const char* quantLabel = (mBitrateTier == NtcBitrateTier::Medium)
                                  ? "INT4"
                                  : (mBitrateTier == NtcBitrateTier::Mixed ? "Mixed INT4/INT8" : "INT8");
@@ -2790,13 +2227,15 @@ bool NtcDecoder::ActivateInlineMode(VulkanContext& ctx, bool useFast32, bool all
     return true;
 }
 
-void NtcDecoder::ReleasePostBakeTransientResources(VulkanContext& ctx) {
+void NtcDecoder::ReleasePostBakeTransientResources(rhi::IRhiDevice& device) {
     if (!mTranscodeValid) return;
-    DestroyNpuRuntime(ctx);
-    rhi::DestroyBuffer(ctx, mAllLatentsBuf);
-    rhi::DestroyBuffer(ctx, mSharedWeightsBuf);
-    rhi::DestroyBuffer(ctx, mFastWeightsBuf);
-    rhi::DestroyBuffer(ctx, mMatMetaBuf);
+    DestroyNpuRuntime(device);
+    device.DestroyBuffer(mAllLatentsBuf);
+    device.DestroyBuffer(mSharedWeightsBuf);
+    device.DestroyBuffer(mFastWeightsBuf);
+    device.DestroyBuffer(mMatMetaBuf);
+    ResetBindGroups(device);
+    mAllLatentsBytes = mSharedWeightsBytes = mFastWeightsBytes = mMatMetaBytes = 0;
     mLatentsResident = false;
     mStats.activeLatentWeightsBytes = 0u;
     mStats.postBakeLatentsReleased = true;
@@ -2804,18 +2243,17 @@ void NtcDecoder::ReleasePostBakeTransientResources(VulkanContext& ctx) {
                  static_cast<double>(mStats.cacheVramBytes) / (1024.0 * 1024.0));
 }
 
-void NtcDecoder::ReleaseDecodedCaches(VulkanContext& ctx) {
-    DestroyNpuRuntime(ctx);
-    DestroyCacheArrays(ctx);
-    DestroyTranscodeArrays(ctx);
+void NtcDecoder::ReleaseDecodedCaches(rhi::IRhiDevice& device) {
+    DestroyNpuRuntime(device);
+    DestroyCacheArrays(device);
+    DestroyTranscodeArrays(device);
     mStats.cacheVramBytes = 0u;
     mStats.valid = false;
 }
 
 size_t NtcDecoder::GetActiveLatentWeightsBytes() const {
     if (!mLatentsResident) return 0u;
-    return static_cast<size_t>(mAllLatentsBuf.size + mSharedWeightsBuf.size +
-                               mFastWeightsBuf.size + mMatMetaBuf.size);
+    return static_cast<size_t>(mAllLatentsBytes + mSharedWeightsBytes + mFastWeightsBytes + mMatMetaBytes);
 }
 
 size_t NtcDecoder::GetResidentCacheVramBytes() const {
@@ -2825,29 +2263,26 @@ size_t NtcDecoder::GetResidentCacheVramBytes() const {
 size_t NtcDecoder::GetResidentNpuSlotBytes() const {
     size_t total = 0u;
     for (int s = 0; s < 2; ++s) {
-        if (mNpuSlots[s].inBuf.IsValid()) total += static_cast<size_t>(mNpuSlots[s].inBuf.size);
-        if (mNpuSlots[s].outBuf.IsValid()) total += static_cast<size_t>(mNpuSlots[s].outBuf.size);
+        if (mNpuSlots[s].inBuf.IsValid()) total += static_cast<size_t>(mNpuSlots[s].inBytes);
+        if (mNpuSlots[s].outBuf.IsValid()) total += static_cast<size_t>(mNpuSlots[s].outBytes);
     }
     return total;
 }
 
-void NtcDecoder::Destroy(VulkanContext& ctx) {
-    DestroyNpuRuntime(ctx);
-    DestroyCacheArrays(ctx);
-    DestroyTranscodeArrays(ctx);
-    DestroyComputePipelines(ctx);
-    if (mNearestClampSampler) {
-        vkDestroySampler(ctx.GetDevice(), mNearestClampSampler, nullptr);
-        mNearestClampSampler = VK_NULL_HANDLE;
-    }
-    rhi::DestroyBuffer(ctx, mAllLatentsBuf);
-    rhi::DestroyBuffer(ctx, mSharedWeightsBuf);
-    rhi::DestroyBuffer(ctx, mFastWeightsBuf);
-    rhi::DestroyBuffer(ctx, mMatMetaBuf);
-    rhi::DestroyBuffer(ctx, mDecodeUboBuf);
-    rhi::DestroyBuffer(ctx, mPackUboBuf);
-    rhi::DestroyBuffer(ctx, mUnpackUboBuf);
-    rhi::DestroyBuffer(ctx, mTranscodeUboBuf);
+void NtcDecoder::Destroy(rhi::IRhiDevice& device) {
+    DestroyNpuRuntime(device);
+    DestroyCacheArrays(device);
+    DestroyTranscodeArrays(device);
+    DestroyComputePipelines(device);
+    device.DestroyBuffer(mAllLatentsBuf);
+    device.DestroyBuffer(mSharedWeightsBuf);
+    device.DestroyBuffer(mFastWeightsBuf);
+    device.DestroyBuffer(mMatMetaBuf);
+    device.DestroyBuffer(mDecodeUboBuf);
+    device.DestroyBuffer(mPackUboBuf);
+    device.DestroyBuffer(mUnpackUboBuf);
+    device.DestroyBuffer(mTranscodeUboBuf);
+    mAllLatentsBytes = mSharedWeightsBytes = mFastWeightsBytes = mMatMetaBytes = 0;
     mMaterials.clear();
     mTotalDiskBytes = 0;
     mSharedWeightsFileBytes = 0;

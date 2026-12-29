@@ -1,16 +1,15 @@
 #pragma once
 
 #include "render_graph/RenderPass.h"
-#include "rhi/GpuProfiler.h"
 
 #include <memory>
 #include <vector>
 
 namespace mnr {
 
-// Lightweight UE RDG-inspired pass graph:
-// - Register any IRenderPass (PBR, Neural Upscale, NTC, NRC, Denoiser, Custom Experiment)
-// - Automatically wraps each pass with RenderDoc/Nsight debug labels & GPU timestamp scopes
+// Lightweight UE RDG-inspired pass graph (100% backend-agnostic over rhi::IRhiDevice / ICommandList):
+// - Register any IRenderPass (PBR, Neural Upscale, NTC, Dynamic GI, Denoiser, Custom Experiment)
+// - Automatically wraps each pass with GPU debug labels & timestamp scopes
 class RenderGraph {
 public:
     template <typename T, typename... Args>
@@ -21,11 +20,11 @@ public:
         return raw;
     }
 
-    void InitializeAll(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat);
-    void ResizeAll(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat);
+    bool InitializeAll(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat);
+    void ResizeAll(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat);
     void PreFrameAll(FrameContext& fc);
-    void ExecuteAll(FrameContext& fc, GpuProfiler& profiler);
-    void DestroyAll(VulkanContext& ctx);
+    bool ExecuteAll(FrameContext& fc);
+    void DestroyAll(rhi::IRhiDevice& device);
 
     const std::vector<std::unique_ptr<IRenderPass>>& GetPasses() const { return mPasses; }
 

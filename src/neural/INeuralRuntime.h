@@ -25,6 +25,8 @@ public:
     virtual ~INeuralRuntime() = default;
 
     virtual NeuralBackendKind GetKind() const = 0;
+    virtual NeuralExecutorKind GetExecutorKind() const { return BackendKindToExecutor(GetKind()); }
+    virtual NeuralActualHardware GetActualHardware() const { return DefaultActualHardwareForKind(GetKind()); }
     virtual const char* GetName() const = 0;
     virtual bool IsAvailable() const = 0;
     virtual std::string GetUnavailableReason() const { return {}; }

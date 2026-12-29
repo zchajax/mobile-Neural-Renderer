@@ -2,7 +2,6 @@
 #include "research/DatasetDumper.h"
 #include "core/FileSystem.h"
 #include "core/Log.h"
-#include "rhi/VulkanResources.h"
 #include "scene/Camera.h"
 
 #include <stb_image_write.h>
@@ -101,10 +100,10 @@ void DecodeRGBA16FToFloatRGB(const std::vector<uint8_t>& raw, uint32_t w, uint32
 
 } // namespace
 
-bool DatasetDumper::DumpFrameBundle(VulkanContext& ctx, RenderTargets& targets,
+bool DatasetDumper::DumpFrameBundle(rhi::IRhiDevice& device, RenderTargets& targets,
                                     const Camera& camera, const RenderSettings& settings,
                                     uint64_t frameNumber, const std::string& outputDir) {
-    ctx.WaitIdle();
+    device.WaitIdle();
     char frameFolder[64];
     std::snprintf(frameFolder, sizeof(frameFolder), "frame_%06llu", static_cast<unsigned long long>(frameNumber));
     std::string dir = FileSystem::JoinPath(outputDir, frameFolder);
@@ -115,7 +114,7 @@ bool DatasetDumper::DumpFrameBundle(VulkanContext& ctx, RenderTargets& targets,
 
     // 1. Low-res linear HDR SceneColor (.pfm + preview .png)
     std::vector<uint8_t> raw;
-    if (rhi::ReadbackImageRaw(ctx, targets.sceneColor, 8, raw)) {
+    if (device.ReadbackTextureRaw(targets.sceneColor, 8, raw)) {
         std::vector<float> rgb;
         std::vector<uint8_t> png;
         DecodeRGBA16FToFloatRGB(raw, rw, rh, rgb, png, settings.exposure);
@@ -124,12 +123,12 @@ bool DatasetDumper::DumpFrameBundle(VulkanContext& ctx, RenderTargets& targets,
     }
 
     // 2. Albedo + Metallic (.png RGBA)
-    if (rhi::ReadbackImageRaw(ctx, targets.albedo, 4, raw)) {
+    if (device.ReadbackTextureRaw(targets.albedo, 4, raw)) {
         stbi_write_png(FileSystem::JoinPath(dir, "albedo.png").c_str(), rw, rh, 4, raw.data(), rw * 4);
     }
 
     // 3. World Normal + Roughness (.pfm + preview .png)
-    if (rhi::ReadbackImageRaw(ctx, targets.normalRoughness, 8, raw)) {
+    if (device.ReadbackTextureRaw(targets.normalRoughness, 8, raw)) {
         const uint16_t* h = reinterpret_cast<const uint16_t*>(raw.data());
         std::vector<float> nrmRgb(static_cast<size_t>(rw) * rh * 3);
         std::vector<uint8_t> nrmPng(static_cast<size_t>(rw) * rh * 3);
@@ -149,7 +148,7 @@ bool DatasetDumper::DumpFrameBundle(VulkanContext& ctx, RenderTargets& targets,
     }
 
     // 4. Motion Vectors (.pfm RGB with z=0; motionVectors RT packs xy=motion, zw=Lightmap UV2 in RGBA16F)
-    if (rhi::ReadbackImageRaw(ctx, targets.motionVectors, 8, raw)) {
+    if (device.ReadbackTextureRaw(targets.motionVectors, 8, raw)) {
         const uint16_t* h = reinterpret_cast<const uint16_t*>(raw.data());
         std::vector<float> mvRgb(static_cast<size_t>(rw) * rh * 3, 0.0f);
         for (size_t i = 0; i < static_cast<size_t>(rw) * rh; ++i) {
@@ -160,27 +159,26 @@ bool DatasetDumper::DumpFrameBundle(VulkanContext& ctx, RenderTargets& targets,
     }
 
     // 5. Reversed-Z Depth (.pfm grayscale)
-    if (rhi::ReadbackImageRaw(ctx, targets.depth, 4, raw)) {
+    if (device.ReadbackTextureRaw(targets.depth, 4, raw)) {
         const float* d = reinterpret_cast<const float*>(raw.data());
         WritePfm(FileSystem::JoinPath(dir, "depth.pfm"), rw, rh, 1, d);
     }
 
     // 6. Full-res Resolved / Neural Output (.pfm + .png)
     const bool usesTemporalHistory = (settings.neuralMode == NeuralMode::TemporalUpscale) || settings.enableTaa;
-    GpuImage& neuralSrc = usesTemporalHistory
-                              ? targets.neuralHistory[1 - targets.historyIndex] // Most recently written
-                              : (settings.neuralMode == NeuralMode::InlineMaterialMlp
-                                     ? targets.neuralOutput
-                                     : targets.sceneColor);
-    if (neuralSrc.IsValid() && neuralSrc.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
-        const uint32_t dw = neuralSrc.extent.width;
-        const uint32_t dh = neuralSrc.extent.height;
-        if (rhi::ReadbackImageRaw(ctx, neuralSrc, 8, raw)) {
+    rhi::TextureHandle neuralSrc = usesTemporalHistory
+                                       ? targets.neuralHistory[1 - targets.historyIndex]
+                                       : (settings.neuralMode == NeuralMode::InlineMaterialMlp
+                                              ? targets.neuralOutput
+                                              : targets.sceneColor);
+    if (neuralSrc.IsValid() && device.GetTextureState(neuralSrc) != rhi::ResourceState::Undefined) {
+        const auto td = device.GetTextureDesc(neuralSrc);
+        if (device.ReadbackTextureRaw(neuralSrc, 8, raw)) {
             std::vector<float> rgb;
             std::vector<uint8_t> png;
-            DecodeRGBA16FToFloatRGB(raw, dw, dh, rgb, png, settings.exposure);
-            WritePfm(FileSystem::JoinPath(dir, "neural_output.pfm"), dw, dh, 3, rgb.data());
-            stbi_write_png(FileSystem::JoinPath(dir, "neural_output.png").c_str(), dw, dh, 3, png.data(), dw * 3);
+            DecodeRGBA16FToFloatRGB(raw, td.width, td.height, rgb, png, settings.exposure);
+            WritePfm(FileSystem::JoinPath(dir, "neural_output.pfm"), td.width, td.height, 3, rgb.data());
+            stbi_write_png(FileSystem::JoinPath(dir, "neural_output.png").c_str(), td.width, td.height, 3, png.data(), td.width * 3);
         }
     }
 
@@ -206,23 +204,20 @@ bool DatasetDumper::DumpFrameBundle(VulkanContext& ctx, RenderTargets& targets,
     return true;
 }
 
-bool DatasetDumper::SaveScreenshotPng(VulkanContext& ctx, RenderTargets& targets,
+bool DatasetDumper::SaveScreenshotPng(rhi::IRhiDevice& device, RenderTargets& targets,
                                       const RenderSettings& settings, const std::string& pngPath) {
-    ctx.WaitIdle();
+    device.WaitIdle();
     size_t slash = pngPath.find_last_of("/\\");
     if (slash != std::string::npos) {
         FileSystem::EnsureDirectory(pngPath.substr(0, slash));
     }
 
-    // Headless mode already rendered exact Composite output (including SplitCompare / DebugView!) to headlessColor
-    if (ctx.IsHeadless() && targets.headlessColor.IsValid()) {
+    if (device.IsHeadless() && targets.backbufferCopy.IsValid()) {
+        const auto td = device.GetTextureDesc(targets.backbufferCopy);
         std::vector<uint8_t> rgba;
-        if (rhi::ReadbackImageRaw(ctx, targets.headlessColor, 4, rgba)) {
-            int ok = stbi_write_png(pngPath.c_str(),
-                                    static_cast<int>(targets.headlessColor.extent.width),
-                                    static_cast<int>(targets.headlessColor.extent.height),
-                                    4, rgba.data(),
-                                    static_cast<int>(targets.headlessColor.extent.width * 4));
+        if (device.ReadbackTextureRaw(targets.backbufferCopy, 4, rgba)) {
+            int ok = stbi_write_png(pngPath.c_str(), static_cast<int>(td.width), static_cast<int>(td.height),
+                                    4, rgba.data(), static_cast<int>(td.width * 4));
             if (ok) {
                 MNR_LOG_INFO("Saved headless composite screenshot: %s", pngPath.c_str());
                 return true;
@@ -231,23 +226,22 @@ bool DatasetDumper::SaveScreenshotPng(VulkanContext& ctx, RenderTargets& targets
         return false;
     }
 
-    // Windowed mode: read back active HDR output and apply ACES + sRGB
     const bool usesTemporalHistory = (settings.neuralMode == NeuralMode::TemporalUpscale) || settings.enableTaa;
-    GpuImage& src = usesTemporalHistory
-                        ? targets.neuralHistory[1 - targets.historyIndex]
-                        : (settings.neuralMode == NeuralMode::InlineMaterialMlp
-                               ? targets.neuralOutput
-                               : targets.sceneColor);
+    rhi::TextureHandle src = usesTemporalHistory
+                                 ? targets.neuralHistory[1 - targets.historyIndex]
+                                 : (settings.neuralMode == NeuralMode::InlineMaterialMlp
+                                        ? targets.neuralOutput
+                                        : targets.sceneColor);
 
+    const auto td = device.GetTextureDesc(src);
     std::vector<uint8_t> raw;
-    if (!rhi::ReadbackImageRaw(ctx, src, 8, raw)) return false;
+    if (!device.ReadbackTextureRaw(src, 8, raw)) return false;
 
     std::vector<float> rgb;
     std::vector<uint8_t> png;
-    DecodeRGBA16FToFloatRGB(raw, src.extent.width, src.extent.height, rgb, png, settings.exposure);
-    int ok = stbi_write_png(pngPath.c_str(), static_cast<int>(src.extent.width),
-                            static_cast<int>(src.extent.height), 3, png.data(),
-                            static_cast<int>(src.extent.width * 3));
+    DecodeRGBA16FToFloatRGB(raw, td.width, td.height, rgb, png, settings.exposure);
+    int ok = stbi_write_png(pngPath.c_str(), static_cast<int>(td.width), static_cast<int>(td.height),
+                            3, png.data(), static_cast<int>(td.width * 3));
     if (ok) {
         MNR_LOG_INFO("Saved screenshot: %s", pngPath.c_str());
         return true;

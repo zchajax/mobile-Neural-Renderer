@@ -70,6 +70,20 @@
 
     _renderer = mnr_ios_create((__bridge void *)metalLayer, width, height,
                                [resPath UTF8String], [docPath UTF8String]);
+    if (!_renderer) {
+        self.view.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:1.0];
+        UILabel *errLabel = [[UILabel alloc] initWithFrame:CGRectInset(self.view.bounds, 32.0, 32.0)];
+        errLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        errLabel.numberOfLines = 0;
+        errLabel.textAlignment = NSTextAlignmentCenter;
+        errLabel.textColor = [UIColor colorWithRed:0.95 green:0.86 blue:0.86 alpha:1.0];
+        errLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightMedium];
+        const char *reason = mnr_ios_get_last_init_error();
+        errLabel.text = [NSString stringWithFormat:@"Initialization Failed\n\n%s",
+                         reason ? reason : "Unsupported GPU / Metal Tier-2 required."];
+        [self.view addSubview:errLabel];
+        return;
+    }
 
     MNRDisplayLinkProxy *proxy = [[MNRDisplayLinkProxy alloc] initWithTarget:self selector:@selector(onFrame:)];
     _displayLink = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onTick:)];
@@ -88,7 +102,7 @@
     _isBackgrounded = YES;
     _displayLink.paused = YES;
     if (_renderer) {
-        // Flush in-flight Metal/MoltenVK command buffers before iOS suspends GPU access
+        // Flush in-flight Metal command buffers before iOS suspends GPU access
         mnr_ios_set_paused(_renderer, 1);
     }
 }
@@ -97,8 +111,8 @@
     _isBackgrounded = NO;
     if (_renderer) {
         mnr_ios_set_paused(_renderer, 0);
+        _displayLink.paused = NO;
     }
-    _displayLink.paused = NO;
 }
 
 - (void)viewDidLayoutSubviews {

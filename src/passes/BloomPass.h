@@ -14,10 +14,10 @@ public:
         return fc.settings && fc.settings->enablePostProcess && fc.settings->enableBloom;
     }
 
-    void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
-    void OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
+    bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void Execute(FrameContext& fc) override;
-    void Destroy(VulkanContext& ctx) override;
+    void Destroy(rhi::IRhiDevice& device) override;
 
 private:
     struct PrefilterPush {
@@ -29,17 +29,15 @@ private:
         glm::vec4 direction;
     };
 
-    void UpdateDescriptors(VulkanContext& ctx, const RenderTargets& targets);
+    void UpdateDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets);
 
-    VkDescriptorSetLayout mDescLayout = VK_NULL_HANDLE;
-    VkDescriptorPool mDescPool = VK_NULL_HANDLE;
+    rhi::BindGroupLayoutHandle mBindLayout;
     // Prefilter sets for 4 possible HDR input sources: [0]=hist0, [1]=hist1, [2]=neuralOutput, [3]=sceneColor
-    VkDescriptorSet mPrefilterSets[4]{};
+    rhi::BindGroupHandle mPrefilterGroups[4]{};
     // Blur sets: [0]=ping->pong (H), [1]=pong->ping (V)
-    VkDescriptorSet mBlurSets[2]{};
-    VkPipelineLayout mPipelineLayout = VK_NULL_HANDLE;
-    VkPipeline mPrefilterPipeline = VK_NULL_HANDLE;
-    VkPipeline mBlurPipeline = VK_NULL_HANDLE;
+    rhi::BindGroupHandle mBlurGroups[2]{};
+    rhi::PipelineHandle mPrefilterPipeline;
+    rhi::PipelineHandle mBlurPipeline;
 };
 
 } // namespace mnr

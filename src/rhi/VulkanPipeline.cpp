@@ -17,7 +17,11 @@ VkShaderModule LoadShaderModule(VulkanContext& ctx, const std::string& spvPath) 
     ci.pCode = reinterpret_cast<const uint32_t*>(bytes.data());
 
     VkShaderModule mod = VK_NULL_HANDLE;
-    MNR_VK_CHECK(vkCreateShaderModule(ctx.GetDevice(), &ci, nullptr, &mod));
+    VkResult rc = vkCreateShaderModule(ctx.GetDevice(), &ci, nullptr, &mod);
+    if (rc != VK_SUCCESS) {
+        MNR_LOG_ERROR("vkCreateShaderModule failed for %s (%s)", spvPath.c_str(), VkResultToString(rc));
+        return VK_NULL_HANDLE;
+    }
     return mod;
 }
 
@@ -32,11 +36,15 @@ VkPipelineLayout CreatePipelineLayout(VulkanContext& ctx,
     ci.pPushConstantRanges = pushConstants.data();
 
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    MNR_VK_CHECK(vkCreatePipelineLayout(ctx.GetDevice(), &ci, nullptr, &layout));
+    VkResult rc = vkCreatePipelineLayout(ctx.GetDevice(), &ci, nullptr, &layout);
+    if (rc != VK_SUCCESS) {
+        MNR_LOG_ERROR("vkCreatePipelineLayout failed (%s)", VkResultToString(rc));
+        return VK_NULL_HANDLE;
+    }
     return layout;
 }
 
-VkPipeline CreateGraphicsPipeline(VulkanContext& ctx, const GraphicsPipelineDesc& desc) {
+VkPipeline CreateGraphicsPipeline(VulkanContext& ctx, const VkGraphicsPipelineDesc& desc) {
     VkShaderModule vertMod = LoadShaderModule(ctx, desc.vertSpvPath);
     VkShaderModule fragMod = LoadShaderModule(ctx, desc.fragSpvPath);
     if (!vertMod || !fragMod) {
@@ -134,10 +142,15 @@ VkPipeline CreateGraphicsPipeline(VulkanContext& ctx, const GraphicsPipelineDesc
     pci.subpass = 0;
 
     VkPipeline pipeline = VK_NULL_HANDLE;
-    MNR_VK_CHECK(vkCreateGraphicsPipelines(ctx.GetDevice(), VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline));
+    VkResult rc = vkCreateGraphicsPipelines(ctx.GetDevice(), VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline);
 
     vkDestroyShaderModule(ctx.GetDevice(), vertMod, nullptr);
     vkDestroyShaderModule(ctx.GetDevice(), fragMod, nullptr);
+    if (rc != VK_SUCCESS) {
+        MNR_LOG_ERROR("vkCreateGraphicsPipelines failed for (%s, %s): %s",
+                      desc.vertSpvPath.c_str(), desc.fragSpvPath.c_str(), VkResultToString(rc));
+        return VK_NULL_HANDLE;
+    }
     return pipeline;
 }
 
@@ -155,9 +168,14 @@ VkPipeline CreateComputePipeline(VulkanContext& ctx, const std::string& compSpvP
     pci.layout = layout;
 
     VkPipeline pipeline = VK_NULL_HANDLE;
-    MNR_VK_CHECK(vkCreateComputePipelines(ctx.GetDevice(), VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline));
+    VkResult rc = vkCreateComputePipelines(ctx.GetDevice(), VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline);
 
     vkDestroyShaderModule(ctx.GetDevice(), compMod, nullptr);
+    if (rc != VK_SUCCESS) {
+        MNR_LOG_ERROR("vkCreateComputePipelines failed for %s: %s",
+                      compSpvPath.c_str(), VkResultToString(rc));
+        return VK_NULL_HANDLE;
+    }
     return pipeline;
 }
 

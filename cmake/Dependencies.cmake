@@ -6,35 +6,28 @@ endif()
 
 set(FETCHCONTENT_QUIET OFF)
 
-# 1. Khronos Vulkan-Headers (header-only, pinned)
-FetchContent_Declare(
-    vulkan_headers
-    GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
-    GIT_TAG        v1.3.296
-    GIT_SHALLOW    TRUE
-)
-FetchContent_MakeAvailable(vulkan_headers)
+# 1-3. Vulkan stack (Vulkan-Headers, volk, VMA) — only needed for Vulkan RHI backends (Win/Android/Linux)
+if(NOT IOS)
+    FetchContent_Declare(
+        vulkan_headers
+        GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+        GIT_TAG        v1.3.296
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(vulkan_headers)
 
-# 2. volk (dynamic Vulkan loader - eliminates SDK link dependency across Win/Android/iOS)
-FetchContent_Declare(
-    volk
-    GIT_REPOSITORY https://github.com/zeux/volk.git
-    GIT_TAG        vulkan-sdk-1.3.296.0
-    GIT_SHALLOW    TRUE
-)
-set(VOLK_STATIC_DEFINES "" CACHE STRING "" FORCE)
-FetchContent_GetProperties(volk)
-if(NOT volk_POPULATED)
-    FetchContent_Populate(volk)
-endif()
+    FetchContent_Declare(
+        volk
+        GIT_REPOSITORY https://github.com/zeux/volk.git
+        GIT_TAG        vulkan-sdk-1.3.296.0
+        GIT_SHALLOW    TRUE
+    )
+    set(VOLK_STATIC_DEFINES "" CACHE STRING "" FORCE)
+    FetchContent_GetProperties(volk)
+    if(NOT volk_POPULATED)
+        FetchContent_Populate(volk)
+    endif()
 
-if(IOS)
-    # On iOS, LunarG MoltenVK.xcframework is statically linked and exports Vulkan C symbols directly.
-    # Compiling volk.c would cause duplicate symbol collisions with static MoltenVK.
-    add_library(volk_headers INTERFACE)
-    target_link_libraries(volk_headers INTERFACE Vulkan::Headers)
-    target_compile_definitions(volk_headers INTERFACE VK_USE_PLATFORM_METAL_EXT=1 VK_USE_PLATFORM_IOS_MVK=1)
-else()
     add_library(volk_headers STATIC "${volk_SOURCE_DIR}/volk.c")
     target_include_directories(volk_headers PUBLIC "${volk_SOURCE_DIR}")
     target_link_libraries(volk_headers PUBLIC Vulkan::Headers)
@@ -48,26 +41,25 @@ else()
         target_compile_definitions(volk_headers PUBLIC VK_USE_PLATFORM_XCB_KHR=1)
         target_link_libraries(volk_headers PUBLIC ${CMAKE_DL_LIBS})
     endif()
-endif()
 
-# 3. Vulkan Memory Allocator (VMA)
-FetchContent_Declare(
-    vma
-    GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
-    GIT_TAG        v3.1.0
-    GIT_SHALLOW    TRUE
-)
-FetchContent_GetProperties(vma)
-if(NOT vma_POPULATED)
-    FetchContent_Populate(vma)
-endif()
+    FetchContent_Declare(
+        vma
+        GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
+        GIT_TAG        v3.1.0
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_GetProperties(vma)
+    if(NOT vma_POPULATED)
+        FetchContent_Populate(vma)
+    endif()
 
-add_library(vma_lib INTERFACE)
-target_include_directories(vma_lib SYSTEM INTERFACE "${vma_SOURCE_DIR}/include")
-target_compile_definitions(vma_lib INTERFACE
-    VMA_STATIC_VULKAN_FUNCTIONS=0
-    VMA_DYNAMIC_VULKAN_FUNCTIONS=0
-)
+    add_library(vma_lib INTERFACE)
+    target_include_directories(vma_lib SYSTEM INTERFACE "${vma_SOURCE_DIR}/include")
+    target_compile_definitions(vma_lib INTERFACE
+        VMA_STATIC_VULKAN_FUNCTIONS=0
+        VMA_DYNAMIC_VULKAN_FUNCTIONS=0
+    )
+endif()
 
 # 4. GLM
 FetchContent_Declare(
@@ -140,12 +132,18 @@ if(MNR_ENABLE_IMGUI)
         "${imgui_SOURCE_DIR}/imgui_draw.cpp"
         "${imgui_SOURCE_DIR}/imgui_tables.cpp"
         "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
-        "${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp"
     )
-    if(MNR_PLATFORM_DESKTOP)
-        list(APPEND IMGUI_SOURCES "${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp")
-    elseif(MNR_PLATFORM_ANDROID)
-        list(APPEND IMGUI_SOURCES "${imgui_SOURCE_DIR}/backends/imgui_impl_android.cpp")
+    if(MNR_PLATFORM_IOS)
+        list(APPEND IMGUI_SOURCES "${imgui_SOURCE_DIR}/backends/imgui_impl_metal.mm")
+        set_source_files_properties("${imgui_SOURCE_DIR}/backends/imgui_impl_metal.mm"
+            PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    else()
+        list(APPEND IMGUI_SOURCES "${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp")
+        if(MNR_PLATFORM_DESKTOP)
+            list(APPEND IMGUI_SOURCES "${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp")
+        elseif(MNR_PLATFORM_ANDROID)
+            list(APPEND IMGUI_SOURCES "${imgui_SOURCE_DIR}/backends/imgui_impl_android.cpp")
+        endif()
     endif()
 
     add_library(imgui_lib STATIC ${IMGUI_SOURCES})
@@ -153,11 +151,13 @@ if(MNR_ENABLE_IMGUI)
         "${imgui_SOURCE_DIR}"
         "${imgui_SOURCE_DIR}/backends"
     )
-    target_compile_definitions(imgui_lib PUBLIC
-        IMGUI_IMPL_VULKAN_NO_PROTOTYPES
-        $<$<NOT:$<BOOL:${IOS}>>:VK_NO_PROTOTYPES>
-    )
-    target_link_libraries(imgui_lib PUBLIC volk_headers Vulkan::Headers)
+    if(NOT MNR_PLATFORM_IOS)
+        target_compile_definitions(imgui_lib PUBLIC
+            IMGUI_IMPL_VULKAN_NO_PROTOTYPES
+            VK_NO_PROTOTYPES
+        )
+        target_link_libraries(imgui_lib PUBLIC volk_headers Vulkan::Headers)
+    endif()
     if(MNR_PLATFORM_DESKTOP)
         target_link_libraries(imgui_lib PUBLIC glfw)
     endif()

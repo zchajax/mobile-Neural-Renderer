@@ -3,7 +3,7 @@
 #include "scene/Mesh.h"
 #include "scene/LightmapAtlas.h"
 #include "neural/NtcDecoder.h"
-#include "rhi/VulkanContext.h"
+#include "rhi/Rhi.h"
 
 #include <string>
 #include <vector>
@@ -65,9 +65,9 @@ public:
     };
 
     struct PbrTextureArraySet {
-        GpuImage albedoArray;
-        GpuImage normalArray;
-        GpuImage ormArray;
+        rhi::TextureHandle albedoArray;
+        rhi::TextureHandle normalArray;
+        rhi::TextureHandle ormArray;
         uint32_t layerCount = 0;
         uint32_t loadedFileCount = 0;
         uint32_t resolution = 0;
@@ -78,18 +78,18 @@ public:
         bool valid = false;
     };
 
-    // Builds one of the 5 built-in graphics/neural benchmark scenes
-    void LoadPreset(VulkanContext& ctx, ScenePreset preset,
+    // Builds one of the built-in graphics/neural benchmark scenes
+    void LoadPreset(rhi::IRhiDevice& device, ScenePreset preset,
                     bool texBudgetMode = false,
                     TextureCompressionMode initialTexMode = TextureCompressionMode::Uncompressed,
                     bool needTexCompareRef = false);
-    void BuildShowcaseScene(VulkanContext& ctx) { LoadPreset(ctx, ScenePreset::SubPixelStress_NSS); }
+    void BuildShowcaseScene(rhi::IRhiDevice& device) { LoadPreset(device, ScenePreset::SubPixelStress_NSS); }
 
     // Loads a custom glTF 2.0 (.gltf / .glb) scene (falls back to SubPixelStress on error)
-    bool LoadGltf(VulkanContext& ctx, const std::string& gltfPath);
+    bool LoadGltf(rhi::IRhiDevice& device, const std::string& gltfPath);
 
     // Switches active multi-channel PBR texture compression mode in TextureCompressionLab
-    bool SwitchPbrCompressionMode(VulkanContext& ctx,
+    bool SwitchPbrCompressionMode(rhi::IRhiDevice& device,
                                   TextureCompressionMode mode,
                                   const NeuralRuntimeManager* runtimeMgr = nullptr,
                                   NeuralJobScheduler* scheduler = nullptr,
@@ -103,13 +103,13 @@ public:
                                   NtcBitrateTier ntcTier = NtcBitrateTier::Medium);
 
     // Lazy-load or release the 192 MiB Raw A/B reference array (returns true if descriptor rebind needed)
-    bool EnsureReferencePbrLoaded(VulkanContext& ctx);
-    bool ReleaseReferencePbrIfUnused(VulkanContext& ctx);
+    bool EnsureReferencePbrLoaded(rhi::IRhiDevice& device);
+    bool ReleaseReferencePbrIfUnused(rhi::IRhiDevice& device);
     bool IsReferencePbrResident() const { return mPbrModeSets[0].valid; }
     TexLabMemoryBreakdown GetTexLabMemoryBreakdown() const;
 
     // Reloads .mntc / shared NTC decoder weights from disk (used by Hot-Reload button)
-    bool ReloadNtcAssets(VulkanContext& ctx,
+    bool ReloadNtcAssets(rhi::IRhiDevice& device,
                          const NeuralRuntimeManager* runtimeMgr,
                          NeuralJobScheduler* scheduler,
                          int ntcBackendPref,
@@ -122,11 +122,11 @@ public:
 
     void Update(float dt, bool animate);
     void SetDeterministicTime(float timeSec);
-    void Destroy(VulkanContext& ctx);
+    void Destroy(rhi::IRhiDevice& device);
 
     const std::vector<GpuMesh>& GetMeshes() const { return mMeshes; }
     const std::vector<SceneObject>& GetObjects() const { return mObjects; }
-    const std::vector<GpuImage>& GetTextures() const { return mTextures; }
+    const std::vector<rhi::TextureHandle>& GetTextures() const { return mTextures; }
     const PbrTextureArraySet& GetActivePbrArraySet() const;
     const PbrTextureArraySet& GetReferencePbrArraySet() const;
     const std::vector<PbrMaterialMeta>& GetPbrLabMaterials() const { return mPbrLabMaterials; }
@@ -150,19 +150,19 @@ public:
     float GetSuggestedCameraPitch() const { return mCameraPitchDeg; }
 
 private:
-    void CreateDefaultTextures(VulkanContext& ctx);
-    void CreateDummyPbrArraySet(VulkanContext& ctx);
-    void DestroyPbrArraySet(VulkanContext& ctx, PbrTextureArraySet& set);
-    bool EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode);
+    void CreateDefaultTextures(rhi::IRhiDevice& device);
+    void CreateDummyPbrArraySet(rhi::IRhiDevice& device);
+    void DestroyPbrArraySet(rhi::IRhiDevice& device, PbrTextureArraySet& set);
+    bool EnsurePbrModeLoaded(rhi::IRhiDevice& device, TextureCompressionMode mode);
     void LoadPbrLabManifest();
-    void BuildSubPixelStressScene(VulkanContext& ctx);
-    void BuildCornellBoxScene(VulkanContext& ctx);
-    void BuildSponzaAtriumScene(VulkanContext& ctx);
-    void BuildMaterialGalleryScene(VulkanContext& ctx);
-    void BuildTextureCompressionLabScene(VulkanContext& ctx, bool texBudgetMode, bool preloadRawReference);
+    void BuildSubPixelStressScene(rhi::IRhiDevice& device);
+    void BuildCornellBoxScene(rhi::IRhiDevice& device);
+    void BuildSponzaAtriumScene(rhi::IRhiDevice& device);
+    void BuildMaterialGalleryScene(rhi::IRhiDevice& device);
+    void BuildTextureCompressionLabScene(rhi::IRhiDevice& device, bool texBudgetMode, bool preloadRawReference);
     void LogTexLabExecutionTrace() const;
 
-    uint32_t UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices);
+    uint32_t UploadMesh(rhi::IRhiDevice& device, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices);
     void UpdateTransforms(bool savePrev);
 
     std::string mSceneName = "SubPixelStress_NSS";
@@ -170,7 +170,7 @@ private:
     float mLightingProfile = 0.0f;
     std::vector<GpuMesh> mMeshes;
     std::vector<SceneObject> mObjects;
-    std::vector<GpuImage> mTextures;
+    std::vector<rhi::TextureHandle> mTextures;
     PbrTextureArraySet mDummyPbrSet;
     PbrTextureArraySet mPbrModeSets[4]; // 0=Uncompressed, 1=Astc4x4, 2=Astc6x6, 3=Astc8x8 (owned by Scene)
     PbrTextureArraySet mNtcViewSet;     // Non-owning view into mNtcDecoder's physical 2D_ARRAY cache

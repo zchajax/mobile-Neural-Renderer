@@ -16,10 +16,10 @@ public:
                fc.settings->neuralMode != NeuralMode::TemporalUpscale;
     }
 
-    void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
-    void OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
+    bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void Execute(FrameContext& fc) override;
-    void Destroy(VulkanContext& ctx) override;
+    void Destroy(rhi::IRhiDevice& device) override;
 
 private:
     struct PushConstants {
@@ -28,14 +28,12 @@ private:
         glm::vec4 params; // x=historyValid, y=blendMax, z=jitterUv.x, w=jitterUv.y
     };
 
-    void UpdateDescriptors(VulkanContext& ctx, const RenderTargets& targets);
+    void UpdateDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets);
 
-    VkDescriptorSetLayout mDescLayout = VK_NULL_HANDLE;
-    VkDescriptorPool mDescPool = VK_NULL_HANDLE;
+    rhi::BindGroupLayoutHandle mBindLayout;
     // 4 sets: [0..1] = source sceneColor (ping 0/1), [2..3] = source neuralOutput (ping 0/1)
-    VkDescriptorSet mDescSets[4]{};
-    VkPipelineLayout mPipelineLayout = VK_NULL_HANDLE;
-    VkPipeline mPipeline = VK_NULL_HANDLE;
+    rhi::BindGroupHandle mBindGroups[4]{};
+    rhi::PipelineHandle mPipeline;
 };
 
 } // namespace mnr

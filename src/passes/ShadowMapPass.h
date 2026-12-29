@@ -4,7 +4,7 @@
 
 namespace mnr {
 
-// Mobile-friendly D16_UNORM Directional Shadow Map pass (UE5 Mobile / Unity URP style)
+// Mobile-friendly D16_Unorm Directional Shadow Map pass (UE5 Mobile / Unity URP style)
 class ShadowMapPass : public IRenderPass {
 public:
     static constexpr uint32_t kMaxObjects = 2048;
@@ -16,10 +16,10 @@ public:
         return fc.settings && fc.settings->enableShadows;
     }
 
-    void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
-    void OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
+    bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void Execute(FrameContext& fc) override;
-    void Destroy(VulkanContext& ctx) override;
+    void Destroy(rhi::IRhiDevice& device) override;
 
     static void UpdateSceneLighting(const Scene& scene, const RenderSettings& settings, RenderTargets& targets);
 
@@ -31,18 +31,11 @@ private:
         glm::mat4 model;
     };
 
-    void CreateRenderPass(VulkanContext& ctx, const RenderTargets& targets);
-    void CreateFramebuffer(VulkanContext& ctx, const RenderTargets& targets);
-
-    VkRenderPass mRenderPass = VK_NULL_HANDLE;
-    VkFramebuffer mFramebuffer = VK_NULL_HANDLE;
-    VkDescriptorSetLayout mDescLayout = VK_NULL_HANDLE;
-    VkDescriptorPool mDescPool = VK_NULL_HANDLE;
-    VkDescriptorSet mDescSets[kMaxFramesInFlight]{};
-    VkPipelineLayout mPipelineLayout = VK_NULL_HANDLE;
-    VkPipeline mPipeline = VK_NULL_HANDLE;
-    GpuBuffer mUbos[kMaxFramesInFlight]{};
-    GpuBuffer mObjSsbos[kMaxFramesInFlight]{};
+    rhi::BindGroupLayoutHandle mBindLayout;
+    rhi::BindGroupHandle mBindGroups[kMaxFramesInFlight]{};
+    rhi::PipelineHandle mPipeline;
+    rhi::BufferHandle mUbos[kMaxFramesInFlight]{};
+    rhi::BufferHandle mObjSsbos[kMaxFramesInFlight]{};
 };
 
 } // namespace mnr

@@ -11,7 +11,7 @@ namespace mnr {
 // - Dynamically builds 128x128x6 RGBA16F Environment Probe + 6-mip GGX Prefiltered Cubemap ONLY
 //   when scene preset or TOD lighting changes (0.000 ms precompute cost on steady-state frames!)
 // - Injects energy-conserving multi-scattering Specular IBL + Lagarde Specular Occlusion after
-//   NeuralGiPass and before TranslucentPass (~0.08 ms at 4K, pure Vulkan 1.1 mobile compliant!)
+//   NeuralGiPass and before TranslucentPass (~0.08 ms at 4K, pure cross-platform RHI!)
 class IblPass final : public IRenderPass {
 public:
     static constexpr uint32_t kBrdfLutSize = 128;
@@ -21,10 +21,10 @@ public:
     const char* GetName() const override { return "IblPass (Mobile Split-Sum IBL)"; }
     glm::vec4 GetDebugColor() const override { return {0.95f, 0.72f, 0.25f, 1.0f}; }
 
-    void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
-    void OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
+    bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void Execute(FrameContext& fc) override;
-    void Destroy(VulkanContext& ctx) override;
+    void Destroy(rhi::IRhiDevice& device) override;
 
 private:
     struct IblGenUboGpu {
@@ -48,36 +48,32 @@ private:
         glm::vec4 flagsVec;          // x = neuralGiActive, y = giCoupling, z = debugIsolateSpec, w = reserved
     };
 
-    void UpdateApplyDescriptors(VulkanContext& ctx, const RenderTargets& targets);
-    void BakeBrdfLutOnce(VulkanContext& ctx);
+    void UpdateApplyDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets);
+    bool BakeBrdfLutOnce(rhi::IRhiDevice& device);
     void RebuildProbeIfDirty(FrameContext& fc, int lightingProfile, const glm::vec3& probeCenter);
 
     // Precomputed mobile IBL textures
-    GpuImage mBrdfLut;
-    GpuImage mEnvCube;
-    GpuImage mPrefilteredCube;
-    VkImageView mEnvArrayView = VK_NULL_HANDLE;
-    std::array<VkImageView, kPrefilterMips> mPrefilterMipViews{};
+    rhi::TextureHandle mBrdfLut;
+    rhi::TextureHandle mEnvCube;
+    rhi::TextureHandle mPrefilteredCube;
+    rhi::TextureViewHandle mEnvArrayView;
+    std::array<rhi::TextureViewHandle, kPrefilterMips> mPrefilterMipViews{};
 
-    // Compute pipelines & descriptor layouts
-    VkDescriptorSetLayout mGenDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout mPrefilterDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout mApplyDescLayout = VK_NULL_HANDLE;
-    VkDescriptorPool mDescPool = VK_NULL_HANDLE;
+    // Compute pipelines & bind groups
+    rhi::BindGroupLayoutHandle mGenLayout;
+    rhi::BindGroupLayoutHandle mPrefilterLayout;
+    rhi::BindGroupLayoutHandle mApplyLayout;
 
-    VkDescriptorSet mGenSets[kMaxFramesInFlight]{};
-    std::array<VkDescriptorSet, kPrefilterMips> mPrefilterSets{};
-    VkDescriptorSet mApplySets[kMaxFramesInFlight]{};
+    rhi::BindGroupHandle mGenGroups[kMaxFramesInFlight]{};
+    std::array<rhi::BindGroupHandle, kPrefilterMips> mPrefilterGroups{};
+    rhi::BindGroupHandle mApplyGroups[kMaxFramesInFlight]{};
 
-    VkPipelineLayout mGenPipeLayout = VK_NULL_HANDLE;
-    VkPipelineLayout mPrefilterPipeLayout = VK_NULL_HANDLE;
-    VkPipelineLayout mApplyPipeLayout = VK_NULL_HANDLE;
-    VkPipeline mGenPipeline = VK_NULL_HANDLE;
-    VkPipeline mPrefilterPipeline = VK_NULL_HANDLE;
-    VkPipeline mApplyPipeline = VK_NULL_HANDLE;
+    rhi::PipelineHandle mGenPipeline;
+    rhi::PipelineHandle mPrefilterPipeline;
+    rhi::PipelineHandle mApplyPipeline;
 
-    GpuBuffer mGenUbos[kMaxFramesInFlight]{};
-    GpuBuffer mApplyUbos[kMaxFramesInFlight]{};
+    rhi::BufferHandle mGenUbos[kMaxFramesInFlight]{};
+    rhi::BufferHandle mApplyUbos[kMaxFramesInFlight]{};
 
     // Dirty-tracking state so env cubemap & GGX mips only rebuild when lighting/scene actually changes
     bool mProbeInitialized = false;

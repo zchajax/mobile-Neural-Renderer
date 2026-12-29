@@ -1,28 +1,28 @@
 param(
     [ValidateSet("Release", "Debug")]
     [string]$Config = "Release",
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$WithDirectML
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-# Prefer system CMake >= 3.20; otherwise use local portable CMake in .tools/
+# Ensure CMake, DXC, and SPIRV-Cross are available (reuses system/VULKAN_SDK or bootstraps into .tools/)
+if ($WithDirectML) {
+    & (Join-Path $PSScriptRoot "setup_tools.ps1") -WithDirectML
+} else {
+    & (Join-Path $PSScriptRoot "setup_tools.ps1")
+}
+
 $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
 $portableCmake = Join-Path $Root ".tools\cmake-3.30.5-windows-x86_64\bin\cmake.exe"
 if (-not $cmake -and (Test-Path $portableCmake)) {
     $cmake = $portableCmake
 }
 if (-not $cmake) {
-    $toolsDir = Join-Path $Root ".tools"
-    New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
-    $zip = Join-Path $toolsDir "cmake.zip"
-    Write-Host "[MNR] Downloading portable CMake 3.30.5 into .tools/..."
-    Invoke-WebRequest -Uri "https://github.com/Kitware/CMake/releases/download/v3.30.5/cmake-3.30.5-windows-x86_64.zip" -OutFile $zip -UseBasicParsing
-    Expand-Archive -Path $zip -DestinationPath $toolsDir -Force
-    Remove-Item $zip -Force
-    $cmake = $portableCmake
+    throw "CMake not found after setup_tools.ps1."
 }
 
 $buildDir = Join-Path $Root "build\windows"
@@ -30,7 +30,7 @@ if ($Clean -and (Test-Path $buildDir)) {
     Remove-Item -Recurse -Force $buildDir
 }
 
-Write-Host "[MNR] Configuring Windows Desktop build ($Config) using $cmake..."
+Write-Host "[MNR] Configuring Windows Desktop build ($Config)..."
 & $cmake -S $Root -B $buildDir -A x64
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
 

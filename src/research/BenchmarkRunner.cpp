@@ -51,11 +51,11 @@ std::string EscapeJson(const std::string& s) {
 }
 } // namespace
 
-void BenchmarkRunner::WriteReport(const VulkanContext& ctx, const RenderSettings& settings,
-                                  VkExtent2D renderExtent, VkExtent2D displayExtent,
+void BenchmarkRunner::WriteReport(const rhi::IRhiDevice& device, const RenderSettings& settings,
+                                  rhi::Extent2D renderExtent, rhi::Extent2D displayExtent,
                                   const BenchmarkExecutionEvidence& evidence) {
     // 1. Hardware capabilities JSON
-    FileSystem::WriteText(FileSystem::JoinPath(mOutputDir, "hardware_caps.json"), ctx.GetCaps().ToJson());
+    FileSystem::WriteText(FileSystem::JoinPath(mOutputDir, "hardware_caps.json"), device.GetCaps().ToJson());
 
     // 2. Per-frame CSV (includes warmup flag, real CPU ms, exact per-frame GPU total ms, and NPU infer ms)
     std::ostringstream csv;
@@ -113,8 +113,9 @@ void BenchmarkRunner::WriteReport(const VulkanContext& ctx, const RenderSettings
     const double toMiB = 1.0 / (1024.0 * 1024.0);
     std::ostringstream summary;
     summary << "{\n"
-            << "  \"device\": \"" << EscapeJson(ctx.GetCaps().deviceName) << "\",\n"
-            << "  \"vendor\": \"" << EscapeJson(ctx.GetCaps().vendorName) << "\",\n"
+            << "  \"graphicsBackend\": \"" << rhi::BackendTypeName(device.GetBackend()) << "\",\n"
+            << "  \"device\": \"" << EscapeJson(device.GetCaps().deviceName) << "\",\n"
+            << "  \"vendor\": \"" << EscapeJson(device.GetCaps().vendorName) << "\",\n"
             << "  \"scene\": \"" << EscapeJson(evidence.sceneName) << "\",\n"
             << "  \"frames\": " << mSamples.size() << ",\n"
             << "  \"warmupFrames\": " << mWarmupFrames << ",\n"
@@ -131,8 +132,11 @@ void BenchmarkRunner::WriteReport(const VulkanContext& ctx, const RenderSettings
             << "  \"executionEvidence\": {\n"
             << "    \"gi\": {\n"
             << "      \"active\": " << (evidence.giActive ? "true" : "false") << ",\n"
+            << "      \"graphicsBackend\": \"" << rhi::BackendTypeName(device.GetBackend()) << "\",\n"
+            << "      \"executor\": \"" << NeuralExecutorName(evidence.giStats.executor) << "\",\n"
+            << "      \"actualHardware\": \"" << NeuralActualHardwareName(evidence.giStats.actualHardware) << "\",\n"
             << "      \"requestedBackend\": \"" << NeuralBackendId(evidence.giStats.requestedBackend) << "\",\n"
-            << "      \"actualBackend\": \"" << NeuralBackendId(evidence.giStats.activeBackend) << "\",\n"
+            << "      \"actualBackend\": \"" << NeuralBackendIdForGraphics(evidence.giStats.activeBackend, device.GetBackend()) << "\",\n"
             << "      \"isHardwareNpu\": " << (evidence.giStats.usingHardwareNpu ? "true" : "false") << ",\n"
             << "      \"isExternalRuntime\": " << (evidence.giStats.usingExternalRuntime ? "true" : "false") << ",\n"
             << "      \"fp16Compute\": " << (evidence.giStats.usingFp16Compute ? "true" : "false") << ",\n"
@@ -159,6 +163,8 @@ void BenchmarkRunner::WriteReport(const VulkanContext& ctx, const RenderSettings
             << "      \"totalResidentTexLabMiB\": " << (evidence.texMem.totalResidentTexLabVramBytes * toMiB) << ",\n"
             << "      \"transientPeakMiB\": " << (evidence.texMem.transientPeakVramBytes * toMiB) << ",\n"
             << "      \"ntcBackend\": \"" << EscapeJson(evidence.ntcStats.activeBackendName) << "\",\n"
+            << "      \"ntcExecutor\": \"" << NeuralExecutorName(evidence.ntcStats.executor) << "\",\n"
+            << "      \"ntcActualHardware\": \"" << NeuralActualHardwareName(evidence.ntcStats.actualHardware) << "\",\n"
             << "      \"ntcBitrateTier\": \"" << NtcBitrateTierId(evidence.ntcStats.bitrateTier) << "\",\n"
             << "      \"ntcHardwareNpu\": " << (evidence.ntcStats.usingHardwareNpu ? "true" : "false") << ",\n"
             << "      \"ntcFast32\": " << (evidence.ntcStats.usingFast32 ? "true" : "false") << ",\n"

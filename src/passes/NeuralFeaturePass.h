@@ -14,87 +14,71 @@ namespace mnr {
 
 // Reusable base IRenderPass for ANY NPU-accelerated + GPU-fallback rendering feature
 // (Neural GI, Neural Denoiser, Neural Upscaler, Neural Relighting, Style Transfer, etc.).
-//
-// Subclasses only implement:
-//   1. ComputeGridExtent()       - desired inference grid resolution (e.g., quarter-res)
-//   2. GetInputChannelCount() / GetOutputChannelCount()
-//   3. GetDesiredBackend() / GetDesiredExecMode() / GetModelPackage()
-//   4. RecordGpuPack()           - pack G-Buffer/scene into NCHW input tensor
-//   5. RecordGpuFallbackInfer()  - Vulkan Compute fallback when no NPU is active
-//   6. RecordGpuApply()          - bilateral upsample / reproject / composite output tensor
-//
-// All tensor allocation, 3-slot async NPU ping-pong scheduling, host sync mode,
-// automatic fallback on failure, and live telemetry are handled here with zero boilerplate!
+// 100% backend-agnostic over rhi::IRhiDevice / ICommandList!
 class NeuralFeaturePass : public IRenderPass {
 public:
     static constexpr uint32_t kSlotCount = 3;
 
-    void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
-    void OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
+    bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void OnPreFrame(FrameContext& fc) override;
     bool NeedsHostSync(const FrameContext& fc) const override;
     void RecordPreHostSync(FrameContext& fc) override;
     void ExecuteHostSync(FrameContext& fc) override;
     void RecordPostHostSync(FrameContext& fc) override;
+    void OnHostSyncFlushFailed(FrameContext& fc) override;
     void Execute(FrameContext& fc) override;
-    void Destroy(VulkanContext& ctx) override;
+    void Destroy(rhi::IRhiDevice& device) override;
 
     // Reload model package / re-evaluate NPU vs GPU Fallback (called on scene/backend switch)
-    void ReloadRuntime(VulkanContext& ctx, const NeuralRuntimeManager* runtimeMgr,
+    void ReloadRuntime(rhi::IRhiDevice& device, const NeuralRuntimeManager* runtimeMgr,
                        NeuralJobScheduler* scheduler, NeuralBackendKind preference);
 
     NeuralFeatureStats GetFeatureStats() const;
 
 protected:
     // Subclass lifecycle & contract hooks
-    virtual void OnFeatureInitialize(VulkanContext& ctx, const RenderTargets& targets) = 0;
-    virtual void OnFeatureResize(VulkanContext& ctx, const RenderTargets& targets) = 0;
-    virtual void OnFeatureDestroy(VulkanContext& ctx) = 0;
+    virtual bool OnFeatureInitialize(rhi::IRhiDevice& device, const RenderTargets& targets) = 0;
+    virtual void OnFeatureResize(rhi::IRhiDevice& device, const RenderTargets& targets) = 0;
+    virtual void OnFeatureDestroy(rhi::IRhiDevice& device) = 0;
     virtual void OnFeaturePreFrame(FrameContext& fc) { (void)fc; }
     virtual uint64_t GetCurrentLightingVersion(const FrameContext& fc) const { (void)fc; return 0; }
-    virtual void OnFeatureModelReloaded(VulkanContext& ctx, const NeuralModelPackage& pkg) { (void)ctx; (void)pkg; }
-    virtual void OnTensorSlotsAllocated(VulkanContext& ctx,
+    virtual void OnFeatureModelReloaded(rhi::IRhiDevice& device, const NeuralModelPackage& pkg) { (void)device; (void)pkg; }
+    virtual void OnTensorSlotsAllocated(rhi::IRhiDevice& device,
                                         const std::array<NeuralTensorBuffer, kSlotCount>& inSlots,
                                         const std::array<NeuralTensorBuffer, kSlotCount>& outSlots) = 0;
 
-    virtual VkExtent2D ComputeGridExtent(const RenderTargets& targets) const = 0;
+    virtual rhi::Extent2D ComputeGridExtent(const RenderTargets& targets) const = 0;
     virtual uint32_t GetInputChannels() const = 0;
     virtual uint32_t GetOutputChannels() const = 0;
     virtual NeuralModelPackage BuildModelPackage(const FrameContext* fc) const = 0;
     virtual NeuralBackendKind GetRequestedBackend(const FrameContext& fc) const = 0;
     virtual NeuralExecMode GetRequestedExecMode(const FrameContext& fc) const = 0;
 
-    virtual void RecordGpuPack(FrameContext& fc, uint32_t slotIdx, const NeuralTensorBuffer& inputTensor, VkExtent2D gridExtent) = 0;
+    virtual void RecordGpuPack(FrameContext& fc, uint32_t slotIdx, const NeuralTensorBuffer& inputTensor, rhi::Extent2D gridExtent) = 0;
     virtual void RecordGpuFallbackInfer(FrameContext& fc, uint32_t slotIdx, const NeuralTensorBuffer& inputTensor,
-                                        const NeuralTensorBuffer& outputTensor, VkExtent2D gridExtent) = 0;
+                                        const NeuralTensorBuffer& outputTensor, rhi::Extent2D gridExtent) = 0;
     virtual void RecordGpuApply(FrameContext& fc, uint32_t slotIdx, const NeuralTensorBuffer& outputTensor,
-                                VkExtent2D gridExtent, const glm::mat4& tensorViewProj) = 0;
+                                rhi::Extent2D gridExtent, const glm::mat4& tensorViewProj) = 0;
 
     // Helper for subclasses needing to invalidate async history on scene switch
-    void ResetAsyncPipeline(NeuralJobScheduler* scheduler, VulkanContext* ctx = nullptr);
+    void ResetAsyncPipeline(NeuralJobScheduler* scheduler, rhi::IRhiDevice* device = nullptr);
 
-    VkExtent2D mGridExtent{64, 36};
+    rhi::Extent2D mGridExtent{64, 36};
     NeuralFeatureStats mStats;
 
 private:
-    void AllocateTensorSlots(VulkanContext& ctx, VkExtent2D gridExtent,
+    bool AllocateTensorSlots(rhi::IRhiDevice& device, rhi::Extent2D gridExtent,
                              const NeuralTensorSpec& inSpec, const NeuralTensorSpec& outSpec);
-    void DestroyTensorSlots(VulkanContext& ctx);
+    void DestroyTensorSlots(rhi::IRhiDevice& device);
     NeuralBufferView MakeBufferView(const NeuralTensorBuffer& slot, uint32_t slotIdx) const;
-    void TryBindZeroCopySlots(VulkanContext& ctx);
-    void FlushTensorForGpu(VulkanContext& ctx, const NeuralTensorBuffer& slot) const;
-    void InvalidateTensorForCpu(VulkanContext& ctx, const NeuralTensorBuffer& slot) const;
-    void ApplyRuntimePackage(VulkanContext& ctx, const NeuralRuntimeManager* runtimeMgr,
+    void TryBindZeroCopySlots(rhi::IRhiDevice& device);
+    void FlushTensorForGpu(rhi::IRhiDevice& device, const NeuralTensorBuffer& slot) const;
+    void InvalidateTensorForCpu(rhi::IRhiDevice& device, const NeuralTensorBuffer& slot) const;
+    void ApplyRuntimePackage(rhi::IRhiDevice& device, const NeuralRuntimeManager* runtimeMgr,
                              NeuralJobScheduler* scheduler, const NeuralModelPackage& pkg,
                              NeuralBackendKind preference, const FrameContext* fc = nullptr);
     void EnsureRuntimeMatchesRequest(FrameContext& fc);
-    void InsertComputeBufferBarrier(VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize size,
-                                    VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
-                                    VkPipelineStageFlags dstStage, VkAccessFlags dstAccess);
-    void ReleaseBufferToExternal(VkCommandBuffer cmd, const NeuralTensorBuffer& slot,
-                                 bool& releasedFlag, VkAccessFlags srcWriteAccess);
-    void AcquireBufferFromExternal(VkCommandBuffer cmd, const NeuralTensorBuffer& slot,
-                                   bool& releasedFlag, VkAccessFlags dstAccess);
 
     std::array<NeuralTensorBuffer, kSlotCount> mInputSlots;
     std::array<NeuralTensorBuffer, kSlotCount> mOutputSlots;
@@ -108,13 +92,12 @@ private:
     NeuralTensorSpec mAllocatedInSpec{};
     NeuralTensorSpec mAllocatedOutSpec{};
     bool mSupportsForeignQueue = false;
-    uint32_t mGraphicsQueueFamily = 0;
     bool mZeroCopySlotsBound = false;
     bool mZeroCopyAllocFailed = false;
 
     std::unique_ptr<INeuralRuntime> mRuntime;
     std::string mLoadedFeatureId;
-    VkExtent2D mLoadedGridExtent{0, 0};
+    rhi::Extent2D mLoadedGridExtent{0, 0};
     NeuralBackendKind mAppliedPreference = NeuralBackendKind::Auto;
     NeuralExecMode mLastExecMode = NeuralExecMode::AsyncPipelined;
     bool mWasEnabledLastFrame = false;

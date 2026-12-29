@@ -1,8 +1,9 @@
 #pragma once
 
 #include "core/Types.h"
-#include "rhi/VulkanResources.h"
+#include "rhi/RhiTypes.h"
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -13,32 +14,28 @@ struct Vertex {
     glm::vec3 normal;
     glm::vec2 uv;
     glm::vec4 color{1.0f};
-    glm::vec2 uv2{-1.0f, -1.0f};       // Non-overlapping Lightmap UV2 in [0,1]^2; (-1,-1) = dynamic/3D probe fallback
+    glm::vec2 uv2{-1.0f, -1.0f};               // Non-overlapping Lightmap UV2 in [0,1]^2; (-1,-1) = dynamic/3D probe fallback
     glm::vec4 tangent{1.0f, 0.0f, 0.0f, 1.0f}; // xyz = object tangent, w = bitangent sign (+1 / -1)
 
-    static VkVertexInputBindingDescription GetBindingDesc() {
-        VkVertexInputBindingDescription b{};
-        b.binding = 0;
-        b.stride = sizeof(Vertex);
-        b.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-        return b;
+    static rhi::VertexBindingDesc GetBindingDesc() {
+        return {0, static_cast<uint32_t>(sizeof(Vertex))};
     }
 
-    static std::vector<VkVertexInputAttributeDescription> GetAttributeDescs() {
+    static std::vector<rhi::VertexAttributeDesc> GetAttributeDescs() {
         return {
-            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, pos)},
-            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
-            {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)},
-            {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, color)},
-            {4, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv2)},
-            {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, tangent)},
+            {0, 0, rhi::Format::R32G32B32_Float,    static_cast<uint32_t>(offsetof(Vertex, pos))},
+            {1, 0, rhi::Format::R32G32B32_Float,    static_cast<uint32_t>(offsetof(Vertex, normal))},
+            {2, 0, rhi::Format::R32G32_Float,       static_cast<uint32_t>(offsetof(Vertex, uv))},
+            {3, 0, rhi::Format::R32G32B32A32_Float, static_cast<uint32_t>(offsetof(Vertex, color))},
+            {4, 0, rhi::Format::R32G32_Float,       static_cast<uint32_t>(offsetof(Vertex, uv2))},
+            {5, 0, rhi::Format::R32G32B32A32_Float, static_cast<uint32_t>(offsetof(Vertex, tangent))},
         };
     }
 };
 
 struct GpuMesh {
-    GpuBuffer vertexBuffer;
-    GpuBuffer indexBuffer;
+    rhi::BufferHandle vertexBuffer;
+    rhi::BufferHandle indexBuffer;
     uint32_t indexCount = 0;
 };
 

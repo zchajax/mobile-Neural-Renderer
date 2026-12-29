@@ -13,13 +13,25 @@
 #include "passes/TaaPass.h"
 #include "passes/TranslucentPass.h"
 #include "research/DatasetDumper.h"
-#include "rhi/VulkanResources.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 
 namespace mnr {
+
+namespace {
+
+std::vector<PassTiming> ToPassTimings(const std::vector<rhi::IRhiDevice::ScopeTiming>& src) {
+    std::vector<PassTiming> out;
+    out.reserve(src.size());
+    for (const auto& s : src) {
+        out.push_back({s.name, s.gpuMs, s.avgGpuMs});
+    }
+    return out;
+}
+
+} // namespace
 
 bool RendererApp::Initialize(const AppConfig& config) {
     mSettings = config.initialSettings;
@@ -54,42 +66,58 @@ bool RendererApp::Initialize(const AppConfig& config) {
     const uint32_t safeHeight = std::max(1u, config.height);
     mPendingExtent = {safeWidth, safeHeight};
 
-    VulkanInitParams vkParams{};
-    vkParams.appName = "MobileNeuralRenderer";
-    vkParams.headless = config.headless;
-    vkParams.extraInstanceExtensions = config.extraInstanceExtensions;
-    vkParams.createSurfaceFn = config.createSurfaceFn;
-
-    if (!mCtx.Initialize(vkParams)) {
+    mDevice = rhi::CreateDevice(config.backend);
+    if (!mDevice) {
+        MNR_LOG_ERROR("Failed to create RHI device for backend %d.", static_cast<int>(config.backend));
         return false;
     }
 
-    VkExtent2D displayExtent{safeWidth, safeHeight};
-    VkFormat outputFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    rhi::DeviceInitParams devParams{};
+    devParams.backend = config.backend;
+    devParams.appName = "MobileNeuralRenderer";
+    devParams.width = safeWidth;
+    devParams.height = safeHeight;
+    devParams.headless = config.headless;
+    devParams.vsync = config.vsync;
+    devParams.nativeWindowHandle = config.nativeWindowHandle;
+    devParams.extraPlatformExtensions = config.extraPlatformExtensions;
+    devParams.createVulkanSurfaceFn = config.createVulkanSurfaceFn;
 
-    if (!config.headless) {
-        if (!mSwapchain.Create(mCtx, safeWidth, safeHeight, mVsync)) {
-            return false;
-        }
-        displayExtent = mSwapchain.GetExtent();
-        outputFormat = mSwapchain.GetFormat();
-        mSwapchainFormat = outputFormat;
-        mSwapchainImageCount = mSwapchain.GetImageCount();
+    if (!mDevice->Initialize(devParams)) {
+        mDevice.reset();
+        return false;
     }
 
-    CreateSyncObjects();
-    mProfiler.Initialize(mCtx);
+    rhi::Extent2D displayExtent = mDevice->GetSwapchainExtent();
+    rhi::Format outputFormat = mDevice->GetSwapchainFormat();
+    mSwapchainFormat = outputFormat;
+    mSwapchainImageCount = mDevice->GetSwapchainImageCount();
 
     // Create shared samplers once
-    mTargets.linearSampler = rhi::CreateSampler(mCtx, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-    mTargets.nearestSampler = rhi::CreateSampler(mCtx, VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-    mTargets.repeatSampler = rhi::CreateSampler(mCtx, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT);
-    mTargets.shadowSampler = rhi::CreateShadowSampler(mCtx);
+    mTargets.linearSampler = mDevice->CreateSampler({
+        rhi::Filter::Linear, rhi::Filter::Linear, rhi::Filter::Linear,
+        rhi::AddressMode::ClampToEdge, rhi::AddressMode::ClampToEdge, rhi::AddressMode::ClampToEdge,
+        false, rhi::CompareOp::LessOrEqual, 1.0f, 12.0f, "LinearClampSampler"
+    });
+    mTargets.nearestSampler = mDevice->CreateSampler({
+        rhi::Filter::Nearest, rhi::Filter::Nearest, rhi::Filter::Nearest,
+        rhi::AddressMode::ClampToEdge, rhi::AddressMode::ClampToEdge, rhi::AddressMode::ClampToEdge,
+        false, rhi::CompareOp::LessOrEqual, 1.0f, 12.0f, "NearestClampSampler"
+    });
+    mTargets.repeatSampler = mDevice->CreateSampler({
+        rhi::Filter::Linear, rhi::Filter::Linear, rhi::Filter::Linear,
+        rhi::AddressMode::Repeat, rhi::AddressMode::Repeat, rhi::AddressMode::Repeat,
+        false, rhi::CompareOp::LessOrEqual, 8.0f, 12.0f, "LinearRepeatSampler"
+    });
+    mTargets.shadowSampler = mDevice->CreateSampler({
+        rhi::Filter::Linear, rhi::Filter::Linear, rhi::Filter::Nearest,
+        rhi::AddressMode::ClampToEdge, rhi::AddressMode::ClampToEdge, rhi::AddressMode::ClampToEdge,
+        true, rhi::CompareOp::LessOrEqual, 1.0f, 0.0f, "ShadowCompareSampler"
+    });
 
     CreateRenderTargets(displayExtent, mAppliedRenderScale);
 
     // Initialize pluggable NPU / ONNX / Fallback runtime manager & async worker thread
-    // BEFORE Scene::LoadPreset so --tex-mode ntc can use Hardware NPU / DirectML on boot!
     mNeuralRuntime.Initialize();
     mNeuralScheduler.Initialize();
 
@@ -100,20 +128,19 @@ bool RendererApp::Initialize(const AppConfig& config) {
         (mSettings.debugView == DebugViewMode::CompressionError) ||
         mSettings.enableLoupe;
 
-    // Load scene (custom glTF or chosen classic benchmark preset)
     if (!config.gltfPath.empty()) {
-        if (mScene.LoadGltf(mCtx, config.gltfPath)) {
+        if (mScene.LoadGltf(*mDevice, config.gltfPath)) {
             mSettings.scenePreset = ScenePreset::CustomGltf;
         } else {
-            mScene.LoadPreset(mCtx, mSettings.scenePreset, mSettings.texBudgetMode,
+            mScene.LoadPreset(*mDevice, mSettings.scenePreset, mSettings.texBudgetMode,
                               mSettings.texCompressionMode, initNeedsTexRef);
         }
     } else {
-        mScene.LoadPreset(mCtx, mSettings.scenePreset, mSettings.texBudgetMode,
+        mScene.LoadPreset(*mDevice, mSettings.scenePreset, mSettings.texBudgetMode,
                           mSettings.texCompressionMode, initNeedsTexRef);
     }
     if (mScene.HasPbrLabMaterials()) {
-        mScene.SwitchPbrCompressionMode(mCtx, mSettings.texCompressionMode,
+        mScene.SwitchPbrCompressionMode(*mDevice, mSettings.texCompressionMode,
                                         &mNeuralRuntime, &mNeuralScheduler,
                                         mSettings.ntcBackendPref, mSettings.ntcTargetMip,
                                         mSettings.useFp16Hint, false, mSettings.ntcInlineFast32,
@@ -129,22 +156,20 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
                       mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
 
-    // Initialize neural weights (.mnrw or analytic bootstrap)
-    mWeights.Initialize(mCtx);
+    mWeights.Initialize(*mDevice);
     if (!config.upscalerWeightsPath.empty()) {
-        mWeights.LoadUpscalerWeights(mCtx, config.upscalerWeightsPath);
+        mWeights.LoadUpscalerWeights(*mDevice, config.upscalerWeightsPath);
     }
     if (!config.inlineMlpWeightsPath.empty()) {
-        mWeights.LoadInlineMlpWeights(mCtx, config.inlineMlpWeightsPath);
+        mWeights.LoadInlineMlpWeights(*mDevice, config.inlineMlpWeightsPath);
     }
 
-    // Build UE RDG-inspired default research pipeline
     mShadowPass = mGraph.AddPass<ShadowMapPass>();
     mGBufferPass = mGraph.AddPass<GBufferPbrPass>();
     mGtaoPass = mGraph.AddPass<GtaoPass>();
     mGiPass = mGraph.AddPass<NeuralGiPass>();
     mGiPass->SetGridScaleMode(mAppliedGiGridScaleMode);
-    mGiPass->SetUseInt8Lightmap(mCtx, mAppliedGiInt8Lightmap);
+    mGiPass->SetUseInt8Lightmap(*mDevice, mAppliedGiInt8Lightmap);
     mIblPass = mGraph.AddPass<IblPass>();
     mTranslucentPass = mGraph.AddPass<TranslucentPass>();
     mUpscalePass = mGraph.AddPass<NeuralUpscalePass>();
@@ -153,100 +178,32 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mBloomPass = mGraph.AddPass<BloomPass>();
     mCompositePass = mGraph.AddPass<CompositePass>();
 
-    mGraph.InitializeAll(mCtx, mTargets, outputFormat);
+    if (!mGraph.InitializeAll(*mDevice, mTargets, outputFormat)) {
+        MNR_LOG_ERROR("RendererApp::Initialize: RenderGraph pass initialization failed; rolling back.");
+        mInitialized = true; // Allow Shutdown() to cleanly unwind partially initialized resources
+        Shutdown();
+        return false;
+    }
 
-    mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
-    mUpscalePass->BindWeightBuffer(mCtx, mWeights.GetUpscalerBuffer());
-    mMlpPass->BindWeightBuffer(mCtx, mWeights.GetInlineMlpBuffer());
+    mGBufferPass->UpdateSceneTextures(*mDevice, mScene, mTargets.repeatSampler);
+    mUpscalePass->BindWeightBuffer(*mDevice, mWeights.GetUpscalerBuffer());
+    mMlpPass->BindWeightBuffer(*mDevice, mWeights.GetInlineMlpBuffer());
 
-    if (config.headless) {
-        mCompositePass->SetOutputViews(mCtx, {mTargets.headlessColor.view}, displayExtent);
-    } else {
-        std::vector<VkImageView> views;
-        for (uint32_t i = 0; i < mSwapchain.GetImageCount(); ++i) {
-            views.push_back(mSwapchain.GetImageView(i));
-        }
-        mCompositePass->SetOutputViews(mCtx, views, displayExtent);
-        mUi.Initialize(mCtx, mCompositePass->GetRenderPass(), mSwapchain.GetImageCount(),
+    if (!config.headless) {
+        mUi.Initialize(*mDevice, outputFormat, mSwapchainImageCount,
                        config.nativeWindowHandle, displayExtent, config.isMobileUi);
     }
 
     mInitialized = true;
-    mTimer.Tick(); // Reset timer baseline after initialization so first benchmark frame excludes startup time
-    MNR_LOG_INFO("MobileNeuralRenderer initialized (%ux%u, renderScale=%.2f, headless=%d)",
-                 displayExtent.width, displayExtent.height, mAppliedRenderScale, config.headless ? 1 : 0);
+    mTimer.Tick();
+    MNR_LOG_INFO("MobileNeuralRenderer initialized (%ux%u, renderScale=%.2f, headless=%d, backend=%s)",
+                 displayExtent.width, displayExtent.height, mAppliedRenderScale,
+                 config.headless ? 1 : 0,
+                 mDevice->GetBackend() == rhi::BackendType::Metal ? "Metal" : "Vulkan");
     return true;
 }
 
-void RendererApp::CreateSyncObjects() {
-    VkCommandPoolCreateInfo pci{};
-    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pci.queueFamilyIndex = mCtx.GetGraphicsQueueFamily();
-    MNR_VK_CHECK(vkCreateCommandPool(mCtx.GetDevice(), &pci, nullptr, &mCmdPool));
-
-    VkCommandBufferAllocateInfo ai{};
-    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = mCmdPool;
-    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = kMaxFramesInFlight;
-    MNR_VK_CHECK(vkAllocateCommandBuffers(mCtx.GetDevice(), &ai, mCmdBuffers));
-
-    VkSemaphoreCreateInfo sci{};
-    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-
-    for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
-        MNR_VK_CHECK(vkCreateSemaphore(mCtx.GetDevice(), &sci, nullptr, &mImageAvailableSems[i]));
-        MNR_VK_CHECK(vkCreateFence(mCtx.GetDevice(), &fci, nullptr, &mInFlightFences[i]));
-    }
-    RecreateRenderFinishedSemaphores();
-    VkFenceCreateInfo syncFci{};
-    syncFci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    MNR_VK_CHECK(vkCreateFence(mCtx.GetDevice(), &syncFci, nullptr, &mHostSyncFence));
-}
-
-void RendererApp::RecreateRenderFinishedSemaphores() {
-    DestroyRenderFinishedSemaphores();
-    if (mCtx.IsHeadless()) return;
-    uint32_t count = std::max<uint32_t>(mSwapchain.GetImageCount(), kMaxFramesInFlight);
-    mRenderFinishedSems.resize(count, VK_NULL_HANDLE);
-    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
-    for (uint32_t i = 0; i < count; ++i) {
-        MNR_VK_CHECK(vkCreateSemaphore(mCtx.GetDevice(), &sci, nullptr, &mRenderFinishedSems[i]));
-    }
-}
-
-void RendererApp::DestroyRenderFinishedSemaphores() {
-    VkDevice dev = mCtx.GetDevice();
-    for (VkSemaphore sem : mRenderFinishedSems) {
-        if (sem != VK_NULL_HANDLE) {
-            vkDestroySemaphore(dev, sem, nullptr);
-        }
-    }
-    mRenderFinishedSems.clear();
-}
-
-void RendererApp::DestroySyncObjects() {
-    VkDevice dev = mCtx.GetDevice();
-    DestroyRenderFinishedSemaphores();
-    if (mHostSyncFence) {
-        vkDestroyFence(dev, mHostSyncFence, nullptr);
-        mHostSyncFence = VK_NULL_HANDLE;
-    }
-    for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
-        if (mImageAvailableSems[i]) vkDestroySemaphore(dev, mImageAvailableSems[i], nullptr);
-        if (mInFlightFences[i]) vkDestroyFence(dev, mInFlightFences[i], nullptr);
-    }
-    if (mCmdPool) {
-        vkDestroyCommandPool(dev, mCmdPool, nullptr);
-        mCmdPool = VK_NULL_HANDLE;
-    }
-}
-
-void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScale) {
+void RendererApp::CreateRenderTargets(rhi::Extent2D displayExtent, float renderScale) {
     DestroyRenderTargets();
 
     displayExtent.width = std::max(1u, displayExtent.width);
@@ -256,83 +213,64 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
     uint32_t rh = std::max(64u, static_cast<uint32_t>(std::round(displayExtent.height * renderScale)));
     mTargets.renderExtent = {rw, rh};
 
-    VkImageUsageFlags colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    VkImageUsageFlags sceneColorUsage = colorUsage | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    VkImageUsageFlags storageUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const rhi::TextureUsage colorUsage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc;
+    const rhi::TextureUsage sceneColorUsage = colorUsage | rhi::TextureUsage::Storage | rhi::TextureUsage::TransferDst;
+    const rhi::TextureUsage storageUsage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
+                                           rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
 
-    mTargets.sceneColor = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, sceneColorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_SceneColor");
-    mTargets.indirectGi = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_IndirectGI");
-    mTargets.albedo = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R8G8B8A8_UNORM, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_Albedo");
-    mTargets.normalRoughness = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_NormalRoughness");
-    mTargets.motionVectors = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_MotionVectorsUv2");
-    mTargets.depth = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_D32_SFLOAT,
-                                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                                        VK_IMAGE_ASPECT_DEPTH_BIT, "RT_Depth");
-    mTargets.aoRaw = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R8_UNORM, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_GtaoRaw");
-    mTargets.aoBuffer = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R8_UNORM, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_GtaoDenoised");
-    mTargets.aoHistory = rhi::CreateImage2D(mCtx, rw, rh, VK_FORMAT_R8_UNORM, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_GtaoHistory");
+    mTargets.sceneColor = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, sceneColorUsage, "RT_SceneColor"});
+    mTargets.indirectGi = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, storageUsage, "RT_IndirectGI"});
+    mTargets.albedo = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R8G8B8A8_Unorm, colorUsage, "RT_Albedo"});
+    mTargets.normalRoughness = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, colorUsage, "RT_NormalRoughness"});
+    mTargets.motionVectors = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, colorUsage, "RT_MotionVectorsUv2"});
+    mTargets.depth = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::D32_Float,
+                                             rhi::TextureUsage::DepthStencil | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc,
+                                             "RT_Depth"});
+    mTargets.aoRaw = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R8_Unorm, storageUsage, "RT_GtaoRaw"});
+    mTargets.aoBuffer = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R8_Unorm, storageUsage, "RT_GtaoDenoised"});
+    mTargets.aoHistory = mDevice->CreateTexture({rw, rh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R8_Unorm, storageUsage, "RT_GtaoHistory"});
 
-    // Mobile Directional Shadow Map (D16_UNORM: half memory & bandwidth on Adreno/Mali/Apple)
     uint32_t shadowRes = static_cast<uint32_t>(std::clamp(mSettings.shadowResolution, 512, 2048));
     mTargets.shadowExtent = {shadowRes, shadowRes};
-    mTargets.shadowMap = rhi::CreateImage2D(mCtx, shadowRes, shadowRes, VK_FORMAT_D16_UNORM,
-                                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                            VK_IMAGE_ASPECT_DEPTH_BIT, "RT_ShadowMap_D16");
+    mTargets.shadowMap = mDevice->CreateTexture({shadowRes, shadowRes, 1, 1, rhi::TextureType::Tex2D, rhi::Format::D16_Unorm,
+                                                 rhi::TextureUsage::DepthStencil | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst,
+                                                 "RT_ShadowMap_D16"});
 
-    // Quarter-res Bloom ping-pong targets
     uint32_t bw = std::max(32u, displayExtent.width / 4);
     uint32_t bh = std::max(32u, displayExtent.height / 4);
     mTargets.bloomExtent = {bw, bh};
-    mTargets.bloomPing = rhi::CreateImage2D(mCtx, bw, bh, VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_BloomPing");
-    mTargets.bloomPong = rhi::CreateImage2D(mCtx, bw, bh, VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage, VK_IMAGE_ASPECT_COLOR_BIT, "RT_BloomPong");
+    mTargets.bloomPing = mDevice->CreateTexture({bw, bh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, storageUsage, "RT_BloomPing"});
+    mTargets.bloomPong = mDevice->CreateTexture({bw, bh, 1, 1, rhi::TextureType::Tex2D, rhi::Format::R16G16B16A16_Float, storageUsage, "RT_BloomPong"});
 
     for (int i = 0; i < 2; ++i) {
-        mTargets.neuralHistory[i] = rhi::CreateImage2D(mCtx, displayExtent.width, displayExtent.height,
-                                                       VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage,
-                                                       VK_IMAGE_ASPECT_COLOR_BIT, i == 0 ? "RT_NeuralHist0" : "RT_NeuralHist1");
+        mTargets.neuralHistory[i] = mDevice->CreateTexture({
+            displayExtent.width, displayExtent.height, 1, 1, rhi::TextureType::Tex2D,
+            rhi::Format::R16G16B16A16_Float, storageUsage, i == 0 ? "RT_NeuralHist0" : "RT_NeuralHist1"
+        });
     }
-    mTargets.neuralOutput = rhi::CreateImage2D(mCtx, displayExtent.width, displayExtent.height,
-                                               VK_FORMAT_R16G16B16A16_SFLOAT, storageUsage,
-                                               VK_IMAGE_ASPECT_COLOR_BIT, "RT_NeuralOutput");
+    mTargets.neuralOutput = mDevice->CreateTexture({
+        displayExtent.width, displayExtent.height, 1, 1, rhi::TextureType::Tex2D,
+        rhi::Format::R16G16B16A16_Float, storageUsage, "RT_NeuralOutput"
+    });
 
-    if (mCtx.IsHeadless()) {
-        mTargets.headlessColor = rhi::CreateImage2D(mCtx, displayExtent.width, displayExtent.height,
-                                                    VK_FORMAT_R8G8B8A8_UNORM, colorUsage,
-                                                    VK_IMAGE_ASPECT_COLOR_BIT, "RT_HeadlessColor");
-    }
+    mTargets.backbufferCopy = mDevice->IsHeadless() ? mDevice->GetHeadlessBackbuffer() : rhi::TextureHandle{};
 
-    // Clear initial history, neuralOutput, bloom & shadowMap so unused passes never read UNDEFINED layouts
-    mCtx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 1.0f}};
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        GpuImage* imgs[6] = {&mTargets.neuralHistory[0], &mTargets.neuralHistory[1], &mTargets.neuralOutput,
-                             &mTargets.bloomPing, &mTargets.bloomPong, &mTargets.indirectGi};
-        for (auto* im : imgs) {
-            rhi::TransitionImage(cmd, *im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-            vkCmdClearColorImage(cmd, im->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
-            rhi::TransitionImage(cmd, *im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 VK_ACCESS_SHADER_READ_BIT);
+    mDevice->ImmediateSubmit([&](rhi::ICommandList& cmd) {
+        rhi::TextureHandle zeroImgs[6] = {
+            mTargets.neuralHistory[0], mTargets.neuralHistory[1], mTargets.neuralOutput,
+            mTargets.bloomPing, mTargets.bloomPong, mTargets.indirectGi
+        };
+        for (auto im : zeroImgs) {
+            cmd.ClearColorTexture(im, {0.0f, 0.0f, 0.0f, 1.0f});
+            cmd.TransitionTexture(im, rhi::ResourceState::ShaderRead);
         }
-        VkClearColorValue white{{1.0f, 1.0f, 1.0f, 1.0f}};
-        GpuImage* aoImgs[3] = {&mTargets.aoRaw, &mTargets.aoBuffer, &mTargets.aoHistory};
-        for (auto* im : aoImgs) {
-            rhi::TransitionImage(cmd, *im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-            vkCmdClearColorImage(cmd, im->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &range);
-            rhi::TransitionImage(cmd, *im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 VK_ACCESS_SHADER_READ_BIT);
+        rhi::TextureHandle aoImgs[3] = {mTargets.aoRaw, mTargets.aoBuffer, mTargets.aoHistory};
+        for (auto im : aoImgs) {
+            cmd.ClearColorTexture(im, {1.0f, 1.0f, 1.0f, 1.0f});
+            cmd.TransitionTexture(im, rhi::ResourceState::ShaderRead);
         }
-        VkClearDepthStencilValue depthClear{1.0f, 0};
-        VkImageSubresourceRange depthRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-        rhi::TransitionImage(cmd, mTargets.shadowMap, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        vkCmdClearDepthStencilImage(cmd, mTargets.shadowMap.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                    &depthClear, 1, &depthRange);
-        rhi::TransitionImage(cmd, mTargets.shadowMap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        cmd.ClearDepthTexture(mTargets.shadowMap, 1.0f);
+        cmd.TransitionTexture(mTargets.shadowMap, rhi::ResourceState::ShaderRead);
     });
 
     mTargets.historyIndex = 0;
@@ -342,22 +280,23 @@ void RendererApp::CreateRenderTargets(VkExtent2D displayExtent, float renderScal
 }
 
 void RendererApp::DestroyRenderTargets() {
-    rhi::DestroyImage(mCtx, mTargets.sceneColor);
-    rhi::DestroyImage(mCtx, mTargets.indirectGi);
-    rhi::DestroyImage(mCtx, mTargets.albedo);
-    rhi::DestroyImage(mCtx, mTargets.normalRoughness);
-    rhi::DestroyImage(mCtx, mTargets.motionVectors);
-    rhi::DestroyImage(mCtx, mTargets.depth);
-    rhi::DestroyImage(mCtx, mTargets.aoRaw);
-    rhi::DestroyImage(mCtx, mTargets.aoBuffer);
-    rhi::DestroyImage(mCtx, mTargets.aoHistory);
-    rhi::DestroyImage(mCtx, mTargets.shadowMap);
-    rhi::DestroyImage(mCtx, mTargets.bloomPing);
-    rhi::DestroyImage(mCtx, mTargets.bloomPong);
-    rhi::DestroyImage(mCtx, mTargets.neuralHistory[0]);
-    rhi::DestroyImage(mCtx, mTargets.neuralHistory[1]);
-    rhi::DestroyImage(mCtx, mTargets.neuralOutput);
-    rhi::DestroyImage(mCtx, mTargets.headlessColor);
+    if (!mDevice) return;
+    mDevice->DestroyTexture(mTargets.sceneColor);
+    mDevice->DestroyTexture(mTargets.indirectGi);
+    mDevice->DestroyTexture(mTargets.albedo);
+    mDevice->DestroyTexture(mTargets.normalRoughness);
+    mDevice->DestroyTexture(mTargets.motionVectors);
+    mDevice->DestroyTexture(mTargets.depth);
+    mDevice->DestroyTexture(mTargets.aoRaw);
+    mDevice->DestroyTexture(mTargets.aoBuffer);
+    mDevice->DestroyTexture(mTargets.aoHistory);
+    mDevice->DestroyTexture(mTargets.shadowMap);
+    mDevice->DestroyTexture(mTargets.bloomPing);
+    mDevice->DestroyTexture(mTargets.bloomPong);
+    mDevice->DestroyTexture(mTargets.neuralHistory[0]);
+    mDevice->DestroyTexture(mTargets.neuralHistory[1]);
+    mDevice->DestroyTexture(mTargets.neuralOutput);
+    mTargets.backbufferCopy = {};
 }
 
 void RendererApp::OnWindowResized(uint32_t width, uint32_t height) {
@@ -366,7 +305,11 @@ void RendererApp::OnWindowResized(uint32_t width, uint32_t height) {
     mPendingResize = true;
 }
 
-void RendererApp::HandlePendingResizeOrScaleChange() {
+bool RendererApp::HandlePendingResizeOrScaleChange() {
+    if (mDevice->NeedsSwapchainRecreate()) {
+        mPendingResize = true;
+    }
+
     float desiredScale = std::clamp(mSettings.renderScale, 0.25f, 1.0f);
     bool scaleChanged = std::abs(desiredScale - mAppliedRenderScale) > 0.005f;
     bool shadowChanged = mSettings.requestShadowResize;
@@ -378,45 +321,41 @@ void RendererApp::HandlePendingResizeOrScaleChange() {
 
     if (giInt8Changed) {
         mNeuralScheduler.FlushAll();
-        mGiPass->SetUseInt8Lightmap(mCtx, mSettings.giUseInt8Lightmap);
+        mGiPass->SetUseInt8Lightmap(*mDevice, mSettings.giUseInt8Lightmap);
         mAppliedGiInt8Lightmap = mSettings.giUseInt8Lightmap;
     }
 
     if (!mPendingResize && !scaleChanged && !shadowChanged) {
         if (giGridChanged) {
             mNeuralScheduler.FlushAll();
-            mCtx.WaitIdle();
+            mDevice->WaitIdle();
             mGiPass->SetGridScaleMode(desiredGiGrid);
-            VkFormat outFmt = mCtx.IsHeadless() ? VK_FORMAT_R8G8B8A8_UNORM : mSwapchain.GetFormat();
-            mGiPass->OnResize(mCtx, mTargets, outFmt);
+            mGiPass->OnResize(*mDevice, mTargets, mDevice->GetSwapchainFormat());
             mAppliedGiGridScaleMode = desiredGiGrid;
             mTargets.historyValid = false;
         }
-        return;
+        return true;
     }
-    if (mPendingExtent.width == 0 || mPendingExtent.height == 0) return;
+    if (mPendingExtent.width == 0 || mPendingExtent.height == 0) {
+        if (shadowChanged) mSettings.requestShadowResize = true;
+        return !mPendingResize;
+    }
 
     mNeuralScheduler.FlushAll();
-    mCtx.WaitIdle();
+    mDevice->WaitIdle();
 
-    VkExtent2D displayExtent = mTargets.displayExtent;
-    VkFormat outFmt = VK_FORMAT_R8G8B8A8_UNORM;
-
-    if (!mCtx.IsHeadless()) {
-        if (mPendingResize) {
-            if (!mSwapchain.Create(mCtx, mPendingExtent.width, mPendingExtent.height, mVsync)) {
-                if (shadowChanged) {
-                    mSettings.requestShadowResize = true;
-                }
-                return;
-            }
-            RecreateRenderFinishedSemaphores();
+    if (mPendingResize) {
+        const rhi::FrameStatus rs = mDevice->ResizeSwapchain(mPendingExtent.width, mPendingExtent.height);
+        if (rs != rhi::FrameStatus::Ready) {
+            if (shadowChanged) mSettings.requestShadowResize = true;
+            mPendingResize = true; // Keep resize pending & skip frame until swapchain succeeds
+            return false;
         }
-        displayExtent = mSwapchain.GetExtent();
-        outFmt = mSwapchain.GetFormat();
-    } else if (mPendingResize) {
-        displayExtent = mPendingExtent;
     }
+
+    rhi::Extent2D displayExtent = mDevice->GetSwapchainExtent();
+    rhi::Format outFmt = mDevice->GetSwapchainFormat();
+    uint32_t imgCount = mDevice->GetSwapchainImageCount();
 
     mAppliedRenderScale = desiredScale;
     if (giGridChanged) {
@@ -426,25 +365,16 @@ void RendererApp::HandlePendingResizeOrScaleChange() {
 
     CreateRenderTargets(displayExtent, mAppliedRenderScale);
     mCamera.SetAspect(static_cast<float>(displayExtent.width) / static_cast<float>(displayExtent.height));
-    mGraph.ResizeAll(mCtx, mTargets, outFmt);
+    mGraph.ResizeAll(*mDevice, mTargets, outFmt);
 
-    if (mCtx.IsHeadless()) {
-        mCompositePass->SetOutputViews(mCtx, {mTargets.headlessColor.view}, displayExtent);
-    } else {
-        std::vector<VkImageView> views;
-        for (uint32_t i = 0; i < mSwapchain.GetImageCount(); ++i) {
-            views.push_back(mSwapchain.GetImageView(i));
-        }
-        mCompositePass->SetOutputViews(mCtx, views, displayExtent);
-        if (outFmt != mSwapchainFormat || mSwapchain.GetImageCount() != mSwapchainImageCount) {
-            mUi.Shutdown(mCtx);
-            mUi.Initialize(mCtx, mCompositePass->GetRenderPass(), mSwapchain.GetImageCount(),
-                           mNativeWindowHandle, displayExtent, mIsMobileUi);
-            mSwapchainFormat = outFmt;
-            mSwapchainImageCount = mSwapchain.GetImageCount();
-        }
+    if (!mDevice->IsHeadless() && (outFmt != mSwapchainFormat || imgCount != mSwapchainImageCount)) {
+        mUi.Shutdown(*mDevice);
+        mUi.Initialize(*mDevice, outFmt, imgCount, mNativeWindowHandle, displayExtent, mIsMobileUi);
+        mSwapchainFormat = outFmt;
+        mSwapchainImageCount = imgCount;
     }
     mPendingResize = false;
+    return true;
 }
 
 void RendererApp::RenderFrame() {
@@ -458,22 +388,19 @@ void RendererApp::RenderFrame() {
                mSettings.enableLoupe;
     };
 
-    // Handle one-shot research triggers
     if (mSettings.requestSceneSwitch) {
         mSettings.requestSceneSwitch = false;
         mNeuralScheduler.FlushAll();
-        mCtx.WaitIdle();
+        mDevice->WaitIdle();
         const bool needRef = needTexRawCompareRef();
-        mScene.LoadPreset(mCtx, mSettings.scenePreset, mSettings.texBudgetMode,
+        mScene.LoadPreset(*mDevice, mSettings.scenePreset, mSettings.texBudgetMode,
                           mSettings.texCompressionMode, needRef);
         if (mScene.HasPbrLabMaterials()) {
-            // Interactive switch into Texture Compression Lab defaults to crisp 1.00x native resolution
-            // so 0.50x bilinear blur never masks pixel-level ASTC / NTC compression differences.
-            if (!mCtx.IsHeadless() && mSettings.renderScale < 0.99f) {
+            if (!mDevice->IsHeadless() && mSettings.renderScale < 0.99f) {
                 mSettings.renderScale = 1.0f;
                 mSettings.qualityPreset = MobileQualityPreset::Custom;
             }
-            mScene.SwitchPbrCompressionMode(mCtx, mSettings.texCompressionMode,
+            mScene.SwitchPbrCompressionMode(*mDevice, mSettings.texCompressionMode,
                                             &mNeuralRuntime, &mNeuralScheduler,
                                             mSettings.ntcBackendPref, mSettings.ntcTargetMip,
                                             mSettings.useFp16Hint, false, mSettings.ntcInlineFast32,
@@ -489,7 +416,7 @@ void RendererApp::RenderFrame() {
             mLastUseFp16Hint = mSettings.useFp16Hint;
         }
         ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
-        mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
+        mGBufferPass->UpdateSceneTextures(*mDevice, mScene, mTargets.repeatSampler);
         mCamera.SetTarget(mScene.GetSuggestedCameraTarget(), mScene.GetSuggestedCameraDistance(),
                           mScene.GetSuggestedCameraYaw(), mScene.GetSuggestedCameraPitch());
         mTargets.historyValid = false;
@@ -525,19 +452,17 @@ void RendererApp::RenderFrame() {
         mLastUseFp16Hint = mSettings.useFp16Hint;
         if (mScene.HasPbrLabMaterials()) {
             mNeuralScheduler.FlushAll();
-            mCtx.WaitIdle();
+            mDevice->WaitIdle();
             const bool needRef = needTexRawCompareRef();
             const bool switchedOk = mScene.SwitchPbrCompressionMode(
-                mCtx, mSettings.texCompressionMode,
+                *mDevice, mSettings.texCompressionMode,
                 &mNeuralRuntime, &mNeuralScheduler,
                 mSettings.ntcBackendPref, mSettings.ntcTargetMip,
                 mSettings.useFp16Hint, forceRedecode, mSettings.ntcInlineFast32,
                 mSettings.texBudgetMode, needRef, mSettings.ntcBitrateTier);
-            // Unconditionally sync UI + Scene + GBufferPbrPass descriptors even on fallback so
-            // destroyed NTC cache VkImageViews can NEVER remain bound in GBufferPbrPass!
             mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
             mLastTexCompressionMode = mSettings.texCompressionMode;
-            mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
+            mGBufferPass->UpdateSceneTextures(*mDevice, mScene, mTargets.repeatSampler);
             mTargets.historyValid = false;
             mTargets.aoHistoryValid = false;
             if (switchedOk) {
@@ -595,21 +520,20 @@ void RendererApp::RenderFrame() {
         }
     }
 
-    // Dynamic lazy-load / auto-release of 192 MiB Raw A/B reference when Split/Loupe/Heatmap toggles in Budget Mode
     if (mScene.HasPbrLabMaterials()) {
         const bool needRef = needTexRawCompareRef();
         if (needRef && !mScene.IsReferencePbrResident()) {
             mNeuralScheduler.FlushAll();
-            mCtx.WaitIdle();
-            if (mScene.EnsureReferencePbrLoaded(mCtx)) {
-                mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
+            mDevice->WaitIdle();
+            if (mScene.EnsureReferencePbrLoaded(*mDevice)) {
+                mGBufferPass->UpdateSceneTextures(*mDevice, mScene, mTargets.repeatSampler);
             }
         } else if (mSettings.texBudgetMode && !needRef && mScene.IsReferencePbrResident() &&
                    mScene.GetActiveTexCompressionMode() != TextureCompressionMode::Uncompressed) {
             mNeuralScheduler.FlushAll();
-            mCtx.WaitIdle();
-            if (mScene.ReleaseReferencePbrIfUnused(mCtx)) {
-                mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
+            mDevice->WaitIdle();
+            if (mScene.ReleaseReferencePbrIfUnused(*mDevice)) {
+                mGBufferPass->UpdateSceneTextures(*mDevice, mScene, mTargets.repeatSampler);
             }
         }
     }
@@ -622,21 +546,21 @@ void RendererApp::RenderFrame() {
     if (mSettings.requestWeightReload) {
         mSettings.requestWeightReload = false;
         mNeuralScheduler.FlushAll();
-        mCtx.WaitIdle();
-        mWeights.Reload(mCtx);
+        mDevice->WaitIdle();
+        mWeights.Reload(*mDevice);
         if (mGiPass) {
-            mGiPass->ReloadRuntime(mCtx, &mNeuralRuntime, &mNeuralScheduler,
+            mGiPass->ReloadRuntime(*mDevice, &mNeuralRuntime, &mNeuralScheduler,
                                    BackendPrefIndexToKind(mSettings.giBackendPref));
         }
         if (mScene.HasPbrLabMaterials()) {
-            mScene.ReloadNtcAssets(mCtx, &mNeuralRuntime, &mNeuralScheduler,
+            mScene.ReloadNtcAssets(*mDevice, &mNeuralRuntime, &mNeuralScheduler,
                                    mSettings.ntcBackendPref, mSettings.ntcTargetMip,
                                    mSettings.useFp16Hint, mSettings.ntcInlineFast32,
                                    mSettings.texBudgetMode, needTexRawCompareRef(),
                                    mSettings.ntcBitrateTier);
             mSettings.texCompressionMode = mScene.GetActiveTexCompressionMode();
             mLastTexCompressionMode = mSettings.texCompressionMode;
-            mGBufferPass->UpdateSceneTextures(mCtx, mScene, mTargets.repeatSampler);
+            mGBufferPass->UpdateSceneTextures(*mDevice, mScene, mTargets.repeatSampler);
             mTargets.historyValid = false;
             mTargets.aoHistoryValid = false;
         }
@@ -655,17 +579,31 @@ void RendererApp::RenderFrame() {
         mTargets.aoHistoryValid = false;
     }
 
-    HandlePendingResizeOrScaleChange();
+    if (!HandlePendingResizeOrScaleChange()) {
+        return;
+    }
 
-    const uint32_t fi = mFrameIndex;
-    MNR_VK_CHECK(vkWaitForFences(mCtx.GetDevice(), 1, &mInFlightFences[fi], VK_TRUE, UINT64_MAX));
+    uint32_t fi = 0;
+    uint32_t backbufferIndex = 0;
+    rhi::TextureHandle backbufferTex;
+    rhi::ICommandList* cmd = nullptr;
+    const rhi::FrameStatus beginStatus = mDevice->BeginFrame(fi, backbufferIndex, backbufferTex, cmd);
+    if (beginStatus != rhi::FrameStatus::Ready) {
+        if (beginStatus == rhi::FrameStatus::Retry || beginStatus == rhi::FrameStatus::SurfaceLost ||
+            mDevice->NeedsSwapchainRecreate()) {
+            mPendingResize = true;
+        } else {
+            MNR_LOG_ERROR("RendererApp::RenderFrame: BeginFrame failed with fatal/device-lost status (%u)",
+                          static_cast<unsigned>(beginStatus));
+        }
+        return;
+    }
+    if (mDevice->IsHeadless()) {
+        mTargets.backbufferCopy = backbufferTex;
+    }
 
-    // Resolve GPU timestamps from previous cycle of this frame slot
-    mProfiler.Resolve(mCtx, fi);
-
-    // Always measure real wall-clock frame duration; keep fixed sim step in headless mode for determinism
     const float realDtSec = mTimer.Tick();
-    const float dt = mCtx.IsHeadless() ? (1.0f / 60.0f) : realDtSec;
+    const float dt = mDevice->IsHeadless() ? (1.0f / 60.0f) : realDtSec;
     if (mBenchmark.IsActive()) {
         mCamera.SetDeterministicFrame(mBenchmark.GetCurrentFrame(), mBenchmark.GetTotalFrames());
         mScene.SetDeterministicTime(static_cast<float>(mBenchmark.GetCurrentFrame()) * (1.0f / 60.0f));
@@ -673,14 +611,12 @@ void RendererApp::RenderFrame() {
         if (mSettings.autoOrbitCamera) {
             mCamera.UpdateAutoOrbit(dt);
         }
-        // Apply mobile virtual joystick movement smoothly every frame
         if (mJoystickVis.active && glm::length(mJoystickAxis) > 0.05f) {
             mCamera.MoveWalk(mJoystickAxis.y, mJoystickAxis.x, 0.0f, dt);
         }
         mScene.Update(dt, mSettings.animateScene);
     }
 
-    // Advance Time-Of-Day clock smoothly when Auto Time is active, then update sun/sky/shadow matrix
     if (mSettings.enableTod && mSettings.todAutoAdvance) {
         mSettings.todHour += mSettings.todSpeed * dt;
         if (mSettings.todHour > 20.0f) {
@@ -690,9 +626,6 @@ void RendererApp::RenderFrame() {
     mSettings.todHour = std::clamp(mSettings.todHour, 5.0f, 20.0f);
     ShadowMapPass::UpdateSceneLighting(mScene, mSettings, mTargets);
 
-    // Suppress Halton(2,3) sub-pixel camera jitter on non-temporally-resolved debug views
-    // (Indirect GI, Ambient Occlusion, raw G-Buffer) so debug inspection never flickers at 60Hz,
-    // while keeping jitter active for Final Composite / Split Compare / Error Heatmap (UE5 standard).
     const bool viewUsesTemporalResolve =
         (mSettings.debugView == DebugViewMode::FinalComposite) ||
         (mSettings.debugView == DebugViewMode::SplitCompare) ||
@@ -706,33 +639,18 @@ void RendererApp::RenderFrame() {
     }
     mCamera.PrepareFrame(mFrameNumber, mTargets.renderExtent, useJitter);
 
-    uint32_t imageIndex = 0;
-    if (!mCtx.IsHeadless()) {
-        VkResult acq = vkAcquireNextImageKHR(mCtx.GetDevice(), mSwapchain.GetHandle(), UINT64_MAX,
-                                             mImageAvailableSems[fi], VK_NULL_HANDLE, &imageIndex);
-        if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
-            mPendingResize = true;
-            return;
-        }
-        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
-            MNR_VK_CHECK(acq);
-        }
-    }
+    const auto passTimings = ToPassTimings(mDevice->GetLastGpuTimings());
 
-    MNR_VK_CHECK(vkResetFences(mCtx.GetDevice(), 1, &mInFlightFences[fi]));
-    MNR_VK_CHECK(vkResetCommandBuffer(mCmdBuffers[fi], 0));
-
-    // Build ImGui frame before command recording
-    if (!mCtx.IsHeadless()) {
+    if (!mDevice->IsHeadless()) {
         UiTelemetry tel{};
         tel.fps = mTimer.GetFps();
         tel.cpuFrameMs = mTimer.GetAvgFrameMs();
-        tel.gpuTotalMs = mProfiler.GetTotalGpuMs();
+        tel.gpuTotalMs = mDevice->GetTotalGpuMs();
         tel.renderExtent = mTargets.renderExtent;
         tel.displayExtent = mTargets.displayExtent;
         tel.sceneName = mScene.GetName();
         tel.statusBanner = mStatusBanner;
-        tel.passTimings = mProfiler.GetTimings();
+        tel.passTimings = passTimings;
         tel.joystick = mJoystickVis;
         tel.joystick.showRestingPad = mIsMobileUi && (mSettings.cameraMode == CameraMode::UEFreeFly);
         if (mGiPass) {
@@ -760,7 +678,6 @@ void RendererApp::RenderFrame() {
             tel.texLab.ntcStats = ntcStats;
             tel.texLab.materials.reserve(metas.size());
 
-            // Exact per-path & per-tier quality label & measurement status
             const NtcBitrateTier activeTier = ntcStats.valid ? ntcStats.bitrateTier : mSettings.ntcBitrateTier;
             auto tierIdxForMat = [&](size_t matIdx) -> int {
                 if (activeTier == NtcBitrateTier::High) return 1;
@@ -788,7 +705,7 @@ void RendererApp::RenderFrame() {
             } else if (mode == TextureCompressionMode::NtcTranscode) {
                 char lbuf[80];
                 std::snprintf(lbuf, sizeof(lbuf), "Transcode %s [%s] Mip%d",
-                              mCtx.GetCaps().supportsEtc2 ? "ETC2/EAC" : "BC1/BC5",
+                              mDevice->GetCaps().supportsEtc2 ? "ETC2/EAC" : "BC1/BC5",
                               NtcBitrateTierId(activeTier), ntcMip);
                 tel.texLab.metricsLabel = lbuf;
                 tel.texLab.metricsMeasured = false;
@@ -892,7 +809,6 @@ void RendererApp::RenderFrame() {
                     tel.texLab.astc10NorAngDeg = static_cast<float>(sumA10Nor * invN);
                     tel.texLab.astc10OrmPsnrDb = static_cast<float>(sumA10Orm * invN);
                 }
-                // Include amortized shared decoder weights in NTC effective bpp (matches manifest summary!)
                 const bool isAnyNtc = (mode == TextureCompressionMode::NtcStreaming ||
                                        mode == TextureCompressionMode::NtcTranscode ||
                                        mode == TextureCompressionMode::NtcInline);
@@ -907,19 +823,18 @@ void RendererApp::RenderFrame() {
         }
         tel.runtimeProbes = mNeuralRuntime.GetProbeReport();
 
-        mUi.BeginFrame(mTargets.displayExtent, dt);
-        mUi.BuildResearchPanel(mCtx, mSettings, mWeights, tel);
+        mUi.BeginFrame(*mDevice, mTargets.displayExtent, dt);
+        mUi.BuildResearchPanel(*mDevice, mSettings, mWeights, tel);
     }
 
-    VkCommandBuffer cmd = mCmdBuffers[fi];
-
     FrameContext fc{};
-    fc.ctx = &mCtx;
+    fc.device = mDevice.get();
     fc.cmd = cmd;
     fc.frameIndex = fi;
     fc.frameNumber = mFrameNumber;
-    fc.swapchainImageIndex = imageIndex;
-    fc.outputFormat = mCtx.IsHeadless() ? mTargets.headlessColor.format : mSwapchain.GetFormat();
+    fc.backbufferIndex = backbufferIndex;
+    fc.backbufferTexture = backbufferTex;
+    fc.outputFormat = mDevice->GetSwapchainFormat();
     fc.targets = &mTargets;
     fc.scene = &mScene;
     fc.camera = &mCamera;
@@ -927,56 +842,25 @@ void RendererApp::RenderFrame() {
     fc.weights = &mWeights;
     fc.neuralRuntime = &mNeuralRuntime;
     fc.neuralScheduler = &mNeuralScheduler;
-    if (!mCtx.IsHeadless()) {
-        fc.swapchainImage = mSwapchain.GetImage(imageIndex);
-        fc.swapchainImageView = mSwapchain.GetImageView(imageIndex);
-        fc.drawUiFn = [this](VkCommandBuffer c) { mUi.EndFrameAndRender(c); };
+    if (!mDevice->IsHeadless()) {
+        fc.drawUiFn = [this](rhi::ICommandList& c) { mUi.EndFrameAndRender(c); };
     }
-
-    // Trigger pre-frame async NPU scheduling after vkWaitForFences(fi) & before recording cmd
-    mGraph.PreFrameAll(fc);
-
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    MNR_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
-
-    mProfiler.BeginFrame(cmd, fi);
-
-    // Optional mid-frame host-sync split callback (ONLY invoked if a pass requests SyncZeroFrame NPU mode)
-    fc.flushAndRestartCmdFn = [this, cmd, bi]() {
-        MNR_VK_CHECK(vkEndCommandBuffer(cmd));
-        MNR_VK_CHECK(vkResetFences(mCtx.GetDevice(), 1, &mHostSyncFence));
-        VkSubmitInfo preSi{};
-        preSi.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        preSi.commandBufferCount = 1;
-        preSi.pCommandBuffers = &cmd;
-        MNR_VK_CHECK(vkQueueSubmit(mCtx.GetGraphicsQueue(), 1, &preSi, mHostSyncFence));
-        MNR_VK_CHECK(vkWaitForFences(mCtx.GetDevice(), 1, &mHostSyncFence, VK_TRUE, UINT64_MAX));
-        MNR_VK_CHECK(vkResetCommandBuffer(cmd, 0));
-        MNR_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+    fc.flushAndRestartCmdFn = [this, cmd]() -> bool {
+        return mDevice->FlushAndRestartCommandList(cmd);
     };
 
-    // Clear stale indirectGi once whenever NeuralGiPass becomes inactive (e.g. switching from Sponza -> Studio NSS
-    // or toggling GI Mode to Off/Ambient) so Indirect GI debug view never displays a frozen previous-scene frame.
+    mGraph.PreFrameAll(fc);
+    cmd->ResetTimestamps(fi);
+
     const bool giActive = mGiPass && mGiPass->IsEnabled(fc);
     if (giActive) {
         mIndirectGiHasData = true;
     } else if (mIndirectGiHasData) {
-        rhi::TransitionImage(cmd, mTargets.indirectGi, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 1.0f}};
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cmd, mTargets.indirectGi.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
-        rhi::TransitionImage(cmd, mTargets.indirectGi, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             VK_ACCESS_SHADER_READ_BIT);
+        cmd->ClearColorTexture(mTargets.indirectGi, {0.0f, 0.0f, 0.0f, 1.0f});
+        cmd->TransitionTexture(mTargets.indirectGi, rhi::ResourceState::ShaderRead);
         mIndirectGiHasData = false;
     }
 
-    // In Texture Compression Lab, when Split / Loupe / ErrorHeatmap compares Uncompressed vs Compressed,
-    // snapshot full Lit+Shadow+GTAO+IBL Uncompressed Reference into unused targets.indirectGi first so
-    // CompositePass can render both exact full-screen A/B wipe AND twin same-pixel 4x-8x Loupe!
     const bool needTexCompareRef =
         mScene.HasPbrLabMaterials() &&
         mScene.IsReferencePbrResident() &&
@@ -985,92 +869,40 @@ void RendererApp::RenderFrame() {
          (mSettings.debugView == DebugViewMode::ErrorHeatmap) ||
          mSettings.enableLoupe);
     if (needTexCompareRef) {
-        if (mShadowPass && mShadowPass->IsEnabled(fc)) {
-            mShadowPass->Execute(fc);
-        }
-        if (mGBufferPass) {
-            mGBufferPass->ExecuteWithMode(fc, true);
-        }
-        if (mGtaoPass && mGtaoPass->IsEnabled(fc)) {
-            mGtaoPass->Execute(fc);
-        }
-        if (mIblPass && mIblPass->IsEnabled(fc)) {
-            mIblPass->Execute(fc);
-        }
-        rhi::TransitionImage(cmd, mTargets.sceneColor, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        rhi::TransitionImage(cmd, mTargets.indirectGi, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        VkImageCopy cp{};
-        cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        cp.extent = {mTargets.renderExtent.width, mTargets.renderExtent.height, 1};
-        vkCmdCopyImage(cmd, mTargets.sceneColor.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       mTargets.indirectGi.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
-        rhi::TransitionImage(cmd, mTargets.sceneColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-        rhi::TransitionImage(cmd, mTargets.indirectGi, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_ACCESS_SHADER_READ_BIT);
+        if (mShadowPass && mShadowPass->IsEnabled(fc)) mShadowPass->Execute(fc);
+        if (mGBufferPass) mGBufferPass->ExecuteWithMode(fc, true);
+        if (mGtaoPass && mGtaoPass->IsEnabled(fc)) mGtaoPass->Execute(fc);
+        if (mIblPass && mIblPass->IsEnabled(fc)) mIblPass->Execute(fc);
+        cmd->CopyTexture(mTargets.sceneColor, mTargets.indirectGi, mTargets.renderExtent);
+        cmd->TransitionTexture(mTargets.sceneColor, rhi::ResourceState::ShaderRead);
+        cmd->TransitionTexture(mTargets.indirectGi, rhi::ResourceState::ShaderRead);
     }
 
-    mGraph.ExecuteAll(fc, mProfiler);
-
-    MNR_VK_CHECK(vkEndCommandBuffer(cmd));
-
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-
-    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    if (!mCtx.IsHeadless()) {
-        si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &mImageAvailableSems[fi];
-        si.pWaitDstStageMask = &waitStage;
-        si.signalSemaphoreCount = 1;
-        si.pSignalSemaphores = &mRenderFinishedSems[imageIndex];
-    }
-
-    MNR_VK_CHECK(vkQueueSubmit(mCtx.GetGraphicsQueue(), 1, &si, mInFlightFences[fi]));
-
-    if (!mCtx.IsHeadless()) {
-        VkSwapchainKHR sc = mSwapchain.GetHandle();
-        VkPresentInfoKHR pi{};
-        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        pi.waitSemaphoreCount = 1;
-        pi.pWaitSemaphores = &mRenderFinishedSems[imageIndex];
-        pi.swapchainCount = 1;
-        pi.pSwapchains = &sc;
-        pi.pImageIndices = &imageIndex;
-
-        VkResult pres = vkQueuePresentKHR(mCtx.GetGraphicsQueue(), &pi);
-#if defined(MNR_PLATFORM_ANDROID)
-        // On Android landscape mode with IDENTITY preTransform, SurfaceFlinger intentionally
-        // returns VK_SUBOPTIMAL_KHR every frame while rotating in the compositor.
-        // Only recreate on VK_ERROR_OUT_OF_DATE_KHR (or APP_CMD_WINDOW_RESIZED).
-        if (pres == VK_ERROR_OUT_OF_DATE_KHR) {
+    if (!mGraph.ExecuteAll(fc)) {
+        MNR_LOG_ERROR("RendererApp::RenderFrame: RenderGraph aborted mid-frame; cleaning up frame state");
+        mDevice->AbortFrame(fi);
+        if (mDevice->NeedsSwapchainRecreate()) {
             mPendingResize = true;
         }
-#else
-        if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
-            mPendingResize = true;
-        }
-#endif
-    } else {
-        // In headless mode wait immediately so readbacks/benchmarks are deterministic
-        MNR_VK_CHECK(vkWaitForFences(mCtx.GetDevice(), 1, &mInFlightFences[fi], VK_TRUE, UINT64_MAX));
-        mProfiler.Resolve(mCtx, fi);
+        return;
     }
 
-    // Flip temporal ping-pong slot AFTER frame submission
+    const rhi::FrameStatus endStatus = mDevice->EndFrameAndPresent(fi, backbufferIndex);
+    if (endStatus == rhi::FrameStatus::Retry || endStatus == rhi::FrameStatus::SurfaceLost ||
+        mDevice->NeedsSwapchainRecreate()) {
+        mPendingResize = true;
+    } else if (endStatus != rhi::FrameStatus::Ready) {
+        MNR_LOG_ERROR("RendererApp::RenderFrame: EndFrameAndPresent failed with status (%u)",
+                      static_cast<unsigned>(endStatus));
+    }
+
     mTargets.historyIndex = 1 - mTargets.historyIndex;
 
     if (mBenchmark.IsActive()) {
         const NeuralFeatureStats giSt = (mGiPass && giActive) ? mGiPass->GetFeatureStats() : NeuralFeatureStats{};
         const float npuMs = giActive ? giSt.lastInferMs : 0.0f;
-        mBenchmark.RecordFrame(realDtSec * 1000.0f, mProfiler.GetLastFrameGpuMs(), npuMs, mProfiler.GetTimings());
+        mBenchmark.RecordFrame(realDtSec * 1000.0f, mDevice->GetLastFrameGpuMs(), npuMs,
+                               ToPassTimings(mDevice->GetLastGpuTimings()));
         if (mBenchmark.IsFinished()) {
             BenchmarkExecutionEvidence ev{};
             ev.sceneName = mScene.GetName();
@@ -1080,7 +912,7 @@ void RendererApp::RenderFrame() {
             ev.texMode = mScene.GetActiveTexCompressionMode();
             ev.ntcStats = mScene.GetNtcDecodeStats();
             ev.texMem = mScene.GetTexLabMemoryBreakdown();
-            mBenchmark.WriteReport(mCtx, mSettings, mTargets.renderExtent, mTargets.displayExtent, ev);
+            mBenchmark.WriteReport(*mDevice, mSettings, mTargets.renderExtent, mTargets.displayExtent, ev);
         }
     }
 
@@ -1106,7 +938,7 @@ void RendererApp::RenderFrame() {
 #if defined(MNR_MOBILE)
     if (mFrameNumber > 0 && (mFrameNumber % 120) == 0) {
         std::string passSummary;
-        for (const auto& pt : mProfiler.GetTimings()) {
+        for (const auto& pt : mDevice->GetLastGpuTimings()) {
             char buf[96];
             std::snprintf(buf, sizeof(buf), " | %s=%.2fms", pt.name.c_str(), pt.gpuMs);
             passSummary += buf;
@@ -1147,12 +979,11 @@ void RendererApp::RenderFrame() {
                      giBackendStr.c_str(), (giActive && giSt.usingHardwareNpu) ? 1 : 0,
                      giActive ? giSt.avgInferMs : 0.0f,
                      mSettings.gtaoHalfRes ? "half" : "full",
-                     mTimer.GetFps(), mTimer.GetAvgFrameMs(), mProfiler.GetTotalGpuMs(),
+                     mTimer.GetFps(), mTimer.GetAvgFrameMs(), mDevice->GetTotalGpuMs(),
                      passSummary.c_str(), texSummary.c_str());
     }
 #endif
 
-    mFrameIndex = (mFrameIndex + 1) % kMaxFramesInFlight;
     ++mFrameNumber;
 }
 
@@ -1165,7 +996,6 @@ void RendererApp::SetVirtualJoystick(bool active, glm::vec2 originPx, glm::vec2 
 }
 
 void RendererApp::HandleMobileLookDrag(float deltaX, float deltaY) {
-    // Consistent UE look convention: drag right -> turn right (+dx), drag down -> look down (-dy)
     if (mSettings.cameraMode == CameraMode::UEFreeFly) {
         mCamera.RotateLook(deltaX * 0.18f, -deltaY * 0.15f);
     } else {
@@ -1185,35 +1015,31 @@ void RendererApp::StartBenchmark(uint32_t frames, const std::string& outputDir) 
 }
 
 bool RendererApp::DumpDataset(const std::string& outputDir) {
-    return DatasetDumper::DumpFrameBundle(mCtx, mTargets, mCamera, mSettings, mFrameNumber, outputDir);
+    return DatasetDumper::DumpFrameBundle(*mDevice, mTargets, mCamera, mSettings, mFrameNumber, outputDir);
 }
 
 bool RendererApp::SaveScreenshot(const std::string& pngPath) {
-    return DatasetDumper::SaveScreenshotPng(mCtx, mTargets, mSettings, pngPath);
+    return DatasetDumper::SaveScreenshotPng(*mDevice, mTargets, mSettings, pngPath);
 }
 
 void RendererApp::Shutdown() {
     if (!mInitialized) return;
     mNeuralScheduler.Shutdown();
-    mCtx.WaitIdle();
-    mUi.Shutdown(mCtx);
-    mGraph.DestroyAll(mCtx);
-    mScene.Destroy(mCtx);
+    if (mDevice) mDevice->WaitIdle();
+    mUi.Shutdown(*mDevice);
+    mGraph.DestroyAll(*mDevice);
+    mScene.Destroy(*mDevice);
     mNeuralRuntime.Shutdown();
-    mWeights.Destroy(mCtx);
+    mWeights.Destroy(*mDevice);
     DestroyRenderTargets();
 
-    VkDevice dev = mCtx.GetDevice();
-    if (mTargets.linearSampler) vkDestroySampler(dev, mTargets.linearSampler, nullptr);
-    if (mTargets.nearestSampler) vkDestroySampler(dev, mTargets.nearestSampler, nullptr);
-    if (mTargets.repeatSampler) vkDestroySampler(dev, mTargets.repeatSampler, nullptr);
-    if (mTargets.shadowSampler) vkDestroySampler(dev, mTargets.shadowSampler, nullptr);
-    mTargets.linearSampler = mTargets.nearestSampler = mTargets.repeatSampler = mTargets.shadowSampler = VK_NULL_HANDLE;
+    mDevice->DestroySampler(mTargets.linearSampler);
+    mDevice->DestroySampler(mTargets.nearestSampler);
+    mDevice->DestroySampler(mTargets.repeatSampler);
+    mDevice->DestroySampler(mTargets.shadowSampler);
 
-    mProfiler.Destroy(mCtx);
-    DestroySyncObjects();
-    mSwapchain.Destroy(mCtx);
-    mCtx.Shutdown();
+    mDevice->Shutdown();
+    mDevice.reset();
     mInitialized = false;
 }
 

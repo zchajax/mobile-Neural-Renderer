@@ -210,7 +210,7 @@ struct AppleCoreMlAneRuntime::Impl {
     std::string activeDeviceDetail;
 
     void RefreshDetailLocked() {
-        std::string d = std::string("Apple CoreML ANE (") +
+        std::string d = std::string("Apple CoreML [MLComputeUnitsAll: ANE/GPU/CPU] (") +
                         (inUseFp16 ? "FP16" : "FP32") + "->" + (outUseFp16 ? "FP16" : "FP32") + " NCHW" +
                         (zeroCopyBound
                              ? (outputBackingHonored ? ", Zero-Copy OutputBacking" : ", Zero-Copy Input")
@@ -262,9 +262,9 @@ std::string AppleCoreMlAneRuntime::GetUnavailableReason() const {
 
 std::string AppleCoreMlAneRuntime::GetAvailableDetail() const {
     if (@available(iOS 16.0, *)) {
-        return "CoreML ANE (iOS 16+ FP16 Zero-Copy OutputBackings ready)";
+        return "CoreML (MLComputeUnitsAll, iOS 16+ FP16 Zero-Copy OutputBackings ready)";
     }
-    return "CoreML ANE (iOS 15 FP32 Unified Memory ready)";
+    return "CoreML (MLComputeUnitsAll, iOS 15 FP32 Unified Memory ready)";
 }
 
 std::string AppleCoreMlAneRuntime::GetActiveDeviceDetail() const {

@@ -7,11 +7,10 @@ set(CMAKE_OBJCXX_STANDARD 17)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_EXTENSIONS OFF)
 
-# Usage on macOS with Xcode & LunarG Vulkan SDK (MoltenVK):
+# Usage on macOS with Xcode (100% Native Apple Metal 2.4+ RHI — ZERO MoltenVK / Vulkan SDK required!):
 #   cmake -S ios -B build/ios -G Xcode \
 #         -DCMAKE_SYSTEM_NAME=iOS \
-#         -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-#         -DMOLTENVK_XCFRAMEWORK=/path/to/MoltenVK.xcframework
+#         -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
 
 set(MNR_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 set(IOS TRUE)
@@ -40,20 +39,14 @@ target_link_libraries(MobileNeuralRendererIOS PRIVATE
     "-framework CoreVideo"
 )
 
-if(DEFINED MOLTENVK_XCFRAMEWORK AND EXISTS "${MOLTENVK_XCFRAMEWORK}")
-    target_link_libraries(MobileNeuralRendererIOS PRIVATE "${MOLTENVK_XCFRAMEWORK}")
-else()
-    message(WARNING "MOLTENVK_XCFRAMEWORK not set. Link MoltenVK.xcframework from LunarG Vulkan SDK for macOS/iOS in Xcode.")
-endif()
-
 add_custom_command(TARGET MobileNeuralRendererIOS POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/shaders"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/shaders_msl"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_CURRENT_BINARY_DIR}/mnr_root/shaders_spv"
-        "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/shaders"
+        "${CMAKE_BINARY_DIR}/shaders_msl"
+        "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/shaders_msl"
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/assets"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${MNR_ROOT}/assets"
         "$<TARGET_BUNDLE_DIR:MobileNeuralRendererIOS>/assets"
-    COMMENT "Bundling compiled SPIR-V shaders and neural assets into iOS app bundle"
+    COMMENT "Bundling native MSL 2.4 shaders and neural assets into iOS app bundle"
 )

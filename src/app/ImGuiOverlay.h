@@ -4,7 +4,7 @@
 #include "neural/INeuralRuntime.h"
 #include "neural/NeuralBackend.h"
 #include "neural/NtcDecoder.h"
-#include "rhi/VulkanContext.h"
+#include "rhi/Rhi.h"
 #include "scene/Scene.h"
 #include <string>
 #include <vector>
@@ -65,8 +65,8 @@ struct UiTelemetry {
     float fps = 0.0f;
     float cpuFrameMs = 0.0f;
     float gpuTotalMs = 0.0f;
-    VkExtent2D renderExtent{0, 0};
-    VkExtent2D displayExtent{0, 0};
+    rhi::Extent2D renderExtent{0, 0};
+    rhi::Extent2D displayExtent{0, 0};
     std::string sceneName;
     std::string statusBanner;
     std::vector<PassTiming> passTimings;
@@ -83,14 +83,14 @@ struct UiTelemetry {
 
 class ImGuiOverlay {
 public:
-    bool Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint32_t imageCount,
-                    void* nativeWindowHandle, VkExtent2D displayExtent, bool isMobileUi = false);
-    void Shutdown(VulkanContext& ctx);
+    bool Initialize(rhi::IRhiDevice& device, rhi::Format outputFormat, uint32_t imageCount,
+                    void* nativeWindowHandle, rhi::Extent2D displayExtent, bool isMobileUi = false);
+    void Shutdown(rhi::IRhiDevice& device);
 
-    void BeginFrame(VkExtent2D displayExtent, float dt);
-    void BuildResearchPanel(const VulkanContext& ctx, RenderSettings& settings,
+    void BeginFrame(rhi::IRhiDevice& device, rhi::Extent2D displayExtent, float dt);
+    void BuildResearchPanel(const rhi::IRhiDevice& device, RenderSettings& settings,
                             const NeuralWeightBank& weights, const UiTelemetry& telemetry);
-    void EndFrameAndRender(VkCommandBuffer cmd);
+    void EndFrameAndRender(rhi::ICommandList& cmd);
 
     // Direct pointer forwarding for iOS (or custom touch platforms without built-in ImGui backend)
     void InjectTouchPointer(float x, float y, bool down);
@@ -117,7 +117,6 @@ private:
     bool mDrawerOpen = true; // Starts open on Desktop, collapsed on Mobile (opened via compact top HUD bar)
     bool mRequestClearFocus = false;
     float mUiScale = 1.0f;
-    VkDescriptorPool mPool = VK_NULL_HANDLE;
     std::vector<UiRect> mWindowRects;
 };
 

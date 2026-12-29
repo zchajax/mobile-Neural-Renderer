@@ -133,12 +133,16 @@ void NeuralRuntimeManager::Initialize() {
         mProbes.push_back(e);
         MNR_LOG_INFO("  %-32s : %s (%s)", e.name.c_str(), e.available ? "AVAILABLE" : "unavailable", e.detail.c_str());
     }
-    // Always register universal Vulkan Compute fallback
+    // Always register universal GPU Compute fallback (Vulkan on Win/Android, Metal on iOS)
     mProbes.push_back({
         NeuralBackendKind::VulkanComputeFallback,
         NeuralBackendName(NeuralBackendKind::VulkanComputeFallback),
         true,
+#if defined(MNR_PLATFORM_IOS)
+        "Universal Metal 2.4 Compute Fallback"
+#else
         "Universal Vulkan 1.1 Compute Fallback"
+#endif
     });
     MNR_LOG_INFO("  %-32s : AVAILABLE (Universal Fallback)", NeuralBackendName(NeuralBackendKind::VulkanComputeFallback));
     MNR_LOG_INFO("============================================================");
@@ -215,8 +219,8 @@ std::unique_ptr<INeuralRuntime> NeuralRuntimeManager::CreateRuntimeForPackage(
     }
 
     outFallbackReason = lastErr.empty()
-                            ? "No hardware NPU runtime available -> Vulkan Compute Fallback"
-                            : (lastErr + " -> Vulkan Compute Fallback");
+                            ? "No external neural runtime available -> GPU Compute Fallback"
+                            : (lastErr + " -> GPU Compute Fallback");
     MNR_LOG_INFO("Neural feature '%s' using GPU fallback (%s)", pkg.featureId.c_str(), outFallbackReason.c_str());
     return nullptr;
 }

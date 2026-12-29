@@ -36,7 +36,12 @@ GpuBuffer CreateBuffer(VulkanContext& ctx, VkDeviceSize size, VkBufferUsageFlags
     }
 
     VmaAllocationInfo allocInfo{};
-    MNR_VK_CHECK(vmaCreateBuffer(ctx.GetAllocator(), &bci, &aci, &buf.handle, &buf.allocation, &allocInfo));
+    VkResult rc = vmaCreateBuffer(ctx.GetAllocator(), &bci, &aci, &buf.handle, &buf.allocation, &allocInfo);
+    if (rc != VK_SUCCESS) {
+        MNR_LOG_ERROR("CreateBuffer(%s, %llu B) failed: %s",
+                      debugName ? debugName : "?", static_cast<unsigned long long>(size), VkResultToString(rc));
+        return GpuBuffer{};
+    }
     if (persistentlyMapped) {
         buf.mapped = allocInfo.pMappedData;
     }
@@ -48,25 +53,40 @@ GpuBuffer CreateBuffer(VulkanContext& ctx, VkDeviceSize size, VkBufferUsageFlags
 
 GpuBuffer CreateDeviceBufferWithData(VulkanContext& ctx, const void* data, VkDeviceSize size,
                                      VkBufferUsageFlags usage, const char* debugName) {
+    if (!data || size == 0) return GpuBuffer{};
     GpuBuffer staging = CreateBuffer(ctx, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                      VMA_MEMORY_USAGE_CPU_ONLY, true, "StagingUpload");
+    if (!staging.IsValid() || !staging.mapped) {
+        DestroyBuffer(ctx, staging);
+        return GpuBuffer{};
+    }
     std::memcpy(staging.mapped, data, static_cast<size_t>(size));
     vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, size);
 
     GpuBuffer deviceBuf = CreateBuffer(ctx, size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                        VMA_MEMORY_USAGE_GPU_ONLY, false, debugName);
+    if (!deviceBuf.IsValid()) {
+        DestroyBuffer(ctx, staging);
+        return GpuBuffer{};
+    }
 
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+    const bool ok = ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
         VkBufferCopy copy{};
         copy.size = size;
         vkCmdCopyBuffer(cmd, staging.handle, deviceBuf.handle, 1, &copy);
     });
 
     DestroyBuffer(ctx, staging);
+    if (!ok) {
+        MNR_LOG_ERROR("CreateDeviceBufferWithData(%s): GPU upload submission failed", debugName ? debugName : "?");
+        DestroyBuffer(ctx, deviceBuf);
+        return GpuBuffer{};
+    }
     return deviceBuf;
 }
 
 void UpdateBuffer(VulkanContext& ctx, GpuBuffer& dst, const void* data, VkDeviceSize size) {
+    if (!dst.IsValid() || !data || size == 0) return;
     if (dst.mapped) {
         std::memcpy(dst.mapped, data, static_cast<size_t>(size));
         if (dst.allocation != VK_NULL_HANDLE) {
@@ -76,14 +96,20 @@ void UpdateBuffer(VulkanContext& ctx, GpuBuffer& dst, const void* data, VkDevice
     }
     GpuBuffer staging = CreateBuffer(ctx, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                      VMA_MEMORY_USAGE_CPU_ONLY, true, "StagingUpdate");
+    if (!staging.IsValid() || !staging.mapped) {
+        DestroyBuffer(ctx, staging);
+        return;
+    }
     std::memcpy(staging.mapped, data, static_cast<size_t>(size));
     vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, size);
 
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        VkBufferCopy copy{};
-        copy.size = size;
-        vkCmdCopyBuffer(cmd, staging.handle, dst.handle, 1, &copy);
-    });
+    if (!ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+            VkBufferCopy copy{};
+            copy.size = size;
+            vkCmdCopyBuffer(cmd, staging.handle, dst.handle, 1, &copy);
+        })) {
+        MNR_LOG_ERROR("UpdateBuffer: GPU upload submission failed");
+    }
 
     DestroyBuffer(ctx, staging);
 }
@@ -319,251 +345,11 @@ void ReleaseExternalAhbHandle(void*& ahbHandle) {
 #endif
 }
 
-#if !defined(MNR_PLATFORM_IOS)
-bool CreateExternalIosSurfaceBuffer(VulkanContext& ctx, VkDeviceSize byteSize, VkBufferUsageFlags usage,
-                                    GpuBuffer& outBuf, void** outIoSurfaceHandle, const char* debugName) {
-    (void)ctx; (void)byteSize; (void)usage; (void)debugName;
-    outBuf = GpuBuffer{};
-    if (outIoSurfaceHandle) *outIoSurfaceHandle = nullptr;
-    return false;
-}
+namespace {
 
-void ReleaseExternalIosSurfaceHandle(void*& ioSurfaceHandle) {
-    ioSurfaceHandle = nullptr;
-}
-#endif
-
-GpuImage CreateImage2D(VulkanContext& ctx, uint32_t width, uint32_t height, VkFormat format,
-                       VkImageUsageFlags usage, VkImageAspectFlags aspect, const char* debugName) {
-    GpuImage img{};
-    img.format = format;
-    img.extent = {width, height};
-    img.aspect = aspect;
-    img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = format;
-    ici.extent = {width, height, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = usage;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    VmaAllocationCreateInfo aci{};
-    aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-
-    MNR_VK_CHECK(vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &img.handle, &img.allocation, nullptr));
-
-    VkImageViewCreateInfo iv{};
-    iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    iv.image = img.handle;
-    iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    iv.format = format;
-    iv.subresourceRange.aspectMask = aspect;
-    iv.subresourceRange.baseMipLevel = 0;
-    iv.subresourceRange.levelCount = 1;
-    iv.subresourceRange.baseArrayLayer = 0;
-    iv.subresourceRange.layerCount = 1;
-    MNR_VK_CHECK(vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &img.view));
-
-    if (debugName) {
-        ctx.SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(img.handle), debugName);
-    }
-    return img;
-}
-
-GpuImage CreateCubemap(VulkanContext& ctx, uint32_t size, uint32_t mipLevels, VkFormat format,
-                       VkImageUsageFlags usage, const char* debugName) {
-    GpuImage img{};
-    img.format = format;
-    img.extent = {size, size};
-    img.mipLevels = std::max(1u, mipLevels);
-    img.arrayLayers = 6;
-    img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = format;
-    ici.extent = {size, size, 1};
-    ici.mipLevels = img.mipLevels;
-    ici.arrayLayers = 6;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = usage;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    VmaAllocationCreateInfo aci{};
-    aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    MNR_VK_CHECK(vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &img.handle, &img.allocation, nullptr));
-
-    VkImageViewCreateInfo iv{};
-    iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    iv.image = img.handle;
-    iv.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-    iv.format = format;
-    iv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    iv.subresourceRange.baseMipLevel = 0;
-    iv.subresourceRange.levelCount = img.mipLevels;
-    iv.subresourceRange.baseArrayLayer = 0;
-    iv.subresourceRange.layerCount = 6;
-    MNR_VK_CHECK(vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &img.view));
-
-    if (debugName) {
-        ctx.SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(img.handle), debugName);
-    }
-    return img;
-}
-
-GpuImage CreateTexture2DFromRGBA8(VulkanContext& ctx, const uint8_t* pixels, uint32_t width, uint32_t height,
-                                  bool srgb, const char* debugName) {
-    VkFormat fmt = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-
-    // Check linear blit support for GPU mipmap generation (mandatory in Vulkan 1.1 for RGBA8, checked defensively)
-    VkFormatProperties fmtProps{};
-    vkGetPhysicalDeviceFormatProperties(ctx.GetPhysicalDevice(), fmt, &fmtProps);
-    bool canBlitMips = (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
-                       (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
-                       (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
-
-    uint32_t mipLevels = 1;
-    if (canBlitMips && width > 1 && height > 1) {
-        mipLevels = static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(std::max(width, height))))) + 1;
-    }
-
-    GpuImage img{};
-    img.format = fmt;
-    img.extent = {width, height};
-    img.mipLevels = mipLevels;
-    img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = fmt;
-    ici.extent = {width, height, 1};
-    ici.mipLevels = mipLevels;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    VmaAllocationCreateInfo aci{};
-    aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    MNR_VK_CHECK(vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &img.handle, &img.allocation, nullptr));
-
-    VkImageViewCreateInfo iv{};
-    iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    iv.image = img.handle;
-    iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    iv.format = fmt;
-    iv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    iv.subresourceRange.baseMipLevel = 0;
-    iv.subresourceRange.levelCount = mipLevels;
-    iv.subresourceRange.baseArrayLayer = 0;
-    iv.subresourceRange.layerCount = 1;
-    MNR_VK_CHECK(vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &img.view));
-
-    if (debugName) {
-        ctx.SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(img.handle), debugName);
-    }
-
-    VkDeviceSize byteSize = static_cast<VkDeviceSize>(width) * height * 4;
-    GpuBuffer staging = CreateBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                     VMA_MEMORY_USAGE_CPU_ONLY, true, "TexStaging");
-    std::memcpy(staging.mapped, pixels, static_cast<size_t>(byteSize));
-    vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, byteSize);
-
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        // Transition all mip levels to TRANSFER_DST_OPTIMAL
-        VkImageMemoryBarrier barrier{};
-        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.image = img.handle;
-        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, 1};
-        barrier.srcAccessMask = 0;
-        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &barrier);
-
-        VkBufferImageCopy region{};
-        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        region.imageSubresource.mipLevel = 0;
-        region.imageSubresource.layerCount = 1;
-        region.imageExtent = {width, height, 1};
-        vkCmdCopyBufferToImage(cmd, staging.handle, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-        int32_t mipW = static_cast<int32_t>(width);
-        int32_t mipH = static_cast<int32_t>(height);
-
-        for (uint32_t i = 1; i < mipLevels; ++i) {
-            // Transition mip (i-1) from TRANSFER_DST to TRANSFER_SRC
-            barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 1, 0, 1};
-            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &barrier);
-
-            int32_t nextW = std::max(1, mipW / 2);
-            int32_t nextH = std::max(1, mipH / 2);
-
-            VkImageBlit blit{};
-            blit.srcOffsets[0] = {0, 0, 0};
-            blit.srcOffsets[1] = {mipW, mipH, 1};
-            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1};
-            blit.dstOffsets[0] = {0, 0, 0};
-            blit.dstOffsets[1] = {nextW, nextH, 1};
-            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
-            vkCmdBlitImage(cmd, img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-
-            // Transition mip (i-1) to SHADER_READ_ONLY_OPTIMAL
-            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &barrier);
-
-            mipW = nextW;
-            mipH = nextH;
-        }
-
-        // Transition final mip level from TRANSFER_DST to SHADER_READ_ONLY_OPTIMAL
-        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mipLevels - 1, 1, 0, 1};
-        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &barrier);
-    });
-
-    img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    DestroyBuffer(ctx, staging);
-    return img;
-}
-
-GpuImage CreateTexture2DArrayFromRGBA8(VulkanContext& ctx, const std::vector<const uint8_t*>& layerPixels,
-                                       uint32_t width, uint32_t height, bool srgb, const char* debugName) {
+GpuImage CreateMipmappedRgba8Image(VulkanContext& ctx, const std::vector<const uint8_t*>& layerPixels,
+                                   uint32_t width, uint32_t height, bool isArray, bool srgb,
+                                   const char* debugName) {
     GpuImage img{};
     if (layerPixels.empty() || width == 0 || height == 0) return img;
 
@@ -575,11 +361,9 @@ GpuImage CreateTexture2DArrayFromRGBA8(VulkanContext& ctx, const std::vector<con
     const bool canBlitMips = (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
                              (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                              (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
-
-    uint32_t mipLevels = 1;
-    if (canBlitMips && width > 1 && height > 1) {
-        mipLevels = static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(std::max(width, height))))) + 1;
-    }
+    const uint32_t mipLevels = (canBlitMips && width > 1 && height > 1)
+                                   ? (static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(std::max(width, height))))) + 1u)
+                                   : 1u;
 
     img.format = fmt;
     img.extent = {width, height};
@@ -603,16 +387,24 @@ GpuImage CreateTexture2DArrayFromRGBA8(VulkanContext& ctx, const std::vector<con
 
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    MNR_VK_CHECK(vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &img.handle, &img.allocation, nullptr));
+    VkResult imgRc = vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &img.handle, &img.allocation, nullptr);
+    if (imgRc != VK_SUCCESS) {
+        MNR_LOG_ERROR("CreateMipmappedRgba8Image(%s): vmaCreateImage failed (%s)", debugName ? debugName : "?", VkResultToString(imgRc));
+        return GpuImage{};
+    }
 
     VkImageViewCreateInfo iv{};
     iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     iv.image = img.handle;
-    iv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    iv.viewType = isArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     iv.format = fmt;
     iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, layers};
-    MNR_VK_CHECK(vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &img.view));
-
+    VkResult viewRc = vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &img.view);
+    if (viewRc != VK_SUCCESS) {
+        MNR_LOG_ERROR("CreateMipmappedRgba8Image(%s): vkCreateImageView failed (%s)", debugName ? debugName : "?", VkResultToString(viewRc));
+        DestroyImage(ctx, img);
+        return GpuImage{};
+    }
     if (debugName) {
         ctx.SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(img.handle), debugName);
     }
@@ -620,32 +412,35 @@ GpuImage CreateTexture2DArrayFromRGBA8(VulkanContext& ctx, const std::vector<con
     const VkDeviceSize layerBytes = static_cast<VkDeviceSize>(width) * height * 4;
     const VkDeviceSize totalBytes = layerBytes * layers;
     GpuBuffer staging = CreateBuffer(ctx, totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                     VMA_MEMORY_USAGE_CPU_ONLY, true, "TexArrayStaging");
+                                     VMA_MEMORY_USAGE_CPU_ONLY, true, isArray ? "TexArrayStaging" : "TexStaging");
+    if (!staging.IsValid() || !staging.mapped) {
+        DestroyBuffer(ctx, staging);
+        DestroyImage(ctx, img);
+        return GpuImage{};
+    }
     auto* dstPtr = static_cast<uint8_t*>(staging.mapped);
     for (uint32_t l = 0; l < layers; ++l) {
         std::memcpy(dstPtr + layerBytes * l, layerPixels[l], static_cast<size_t>(layerBytes));
     }
     vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, totalBytes);
 
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        VkImageMemoryBarrier barrier{};
-        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.image = img.handle;
-        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, layers};
-        barrier.srcAccessMask = 0;
-        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &barrier);
+    const bool uploadOk = ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+        TransitionRawImage(cmd, img.handle, VK_IMAGE_ASPECT_COLOR_BIT,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                           mipLevels, layers);
 
         VkBufferImageCopy region{};
-        region.bufferOffset = 0;
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
         region.imageExtent = {width, height, 1};
         vkCmdCopyBufferToImage(cmd, staging.handle, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+        VkImageMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = img.handle;
 
         int32_t mipW = static_cast<int32_t>(width);
         int32_t mipH = static_cast<int32_t>(height);
@@ -658,14 +453,11 @@ GpuImage CreateTexture2DArrayFromRGBA8(VulkanContext& ctx, const std::vector<con
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, nullptr, 0, nullptr, 1, &barrier);
 
-            int32_t nextW = std::max(1, mipW / 2);
-            int32_t nextH = std::max(1, mipH / 2);
-
+            const int32_t nextW = std::max(1, mipW / 2);
+            const int32_t nextH = std::max(1, mipH / 2);
             VkImageBlit blit{};
-            blit.srcOffsets[0] = {0, 0, 0};
             blit.srcOffsets[1] = {mipW, mipH, 1};
             blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 0, layers};
-            blit.dstOffsets[0] = {0, 0, 0};
             blit.dstOffsets[1] = {nextW, nextH, 1};
             blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
             vkCmdBlitImage(cmd, img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -693,182 +485,73 @@ GpuImage CreateTexture2DArrayFromRGBA8(VulkanContext& ctx, const std::vector<con
                              0, 0, nullptr, 0, nullptr, 1, &barrier);
     });
 
-    img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     DestroyBuffer(ctx, staging);
+    if (!uploadOk) {
+        MNR_LOG_ERROR("CreateMipmappedRgba8Image(%s): GPU upload/mipmap submission failed", debugName ? debugName : "?");
+        DestroyImage(ctx, img);
+        return GpuImage{};
+    }
+    img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     return img;
 }
 
-GpuImage CreateTexture2DArrayFromAstc(VulkanContext& ctx,
-                                      const std::vector<std::vector<AstcMipLevelData>>& layerMips,
-                                      uint32_t width, uint32_t height, uint32_t blockW, uint32_t blockH,
-                                      bool srgb, const char* debugName) {
-    GpuImage img{};
-    if (!ctx.GetCaps().supportsAstcLdr || layerMips.empty() || layerMips[0].empty()) return img;
-
-    VkFormat fmt = VK_FORMAT_UNDEFINED;
-    if (blockW == 4 && blockH == 4) {
-        fmt = srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
-    } else if (blockW == 6 && blockH == 6) {
-        fmt = srgb ? VK_FORMAT_ASTC_6x6_SRGB_BLOCK : VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
-    } else if (blockW == 8 && blockH == 8) {
-        fmt = srgb ? VK_FORMAT_ASTC_8x8_SRGB_BLOCK : VK_FORMAT_ASTC_8x8_UNORM_BLOCK;
-    } else {
-        return img;
+void UploadImage2DFromBytes(VulkanContext& ctx, GpuImage& dst, const void* bytes, VkDeviceSize byteSize,
+                            const char* debugName) {
+    if (!dst.IsValid() || !bytes || byteSize == 0) return;
+    GpuBuffer staging = CreateBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                     VMA_MEMORY_USAGE_CPU_ONLY, true, debugName);
+    if (!staging.IsValid() || !staging.mapped) {
+        DestroyBuffer(ctx, staging);
+        return;
     }
+    std::memcpy(staging.mapped, bytes, static_cast<size_t>(byteSize));
+    vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, byteSize);
 
-    const uint32_t layers = static_cast<uint32_t>(layerMips.size());
-    const uint32_t mipLevels = static_cast<uint32_t>(layerMips[0].size());
+    if (!ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+            TransitionImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
-    VkDeviceSize totalBytes = 0;
-    for (uint32_t l = 0; l < layers; ++l) {
-        if (layerMips[l].size() != mipLevels) return img;
-        for (uint32_t m = 0; m < mipLevels; ++m) {
-            totalBytes = (totalBytes + 15u) & ~static_cast<VkDeviceSize>(15u);
-            totalBytes += layerMips[l][m].byteSize;
-        }
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {dst.extent.width, dst.extent.height, 1};
+            vkCmdCopyBufferToImage(cmd, staging.handle, dst.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+            TransitionImage(cmd, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            VK_ACCESS_SHADER_READ_BIT);
+        })) {
+        MNR_LOG_ERROR("UploadImage2DFromBytes(%s): GPU upload submission failed", debugName ? debugName : "?");
     }
-    if (totalBytes == 0) return img;
-
-    img.format = fmt;
-    img.extent = {width, height};
-    img.mipLevels = mipLevels;
-    img.arrayLayers = layers;
-    img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = fmt;
-    ici.extent = {width, height, 1};
-    ici.mipLevels = mipLevels;
-    ici.arrayLayers = layers;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    VmaAllocationCreateInfo aci{};
-    aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    MNR_VK_CHECK(vmaCreateImage(ctx.GetAllocator(), &ici, &aci, &img.handle, &img.allocation, nullptr));
-
-    VkImageViewCreateInfo iv{};
-    iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    iv.image = img.handle;
-    iv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    iv.format = fmt;
-    iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, layers};
-    MNR_VK_CHECK(vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &img.view));
-
-    if (debugName) {
-        ctx.SetObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(img.handle), debugName);
-    }
-
-    GpuBuffer staging = CreateBuffer(ctx, totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                     VMA_MEMORY_USAGE_CPU_ONLY, true, "AstcArrayStaging");
-    auto* dstPtr = static_cast<uint8_t*>(staging.mapped);
-    std::vector<VkBufferImageCopy> copies;
-    copies.reserve(static_cast<size_t>(layers) * mipLevels);
-    VkDeviceSize offset = 0;
-    for (uint32_t l = 0; l < layers; ++l) {
-        for (uint32_t m = 0; m < mipLevels; ++m) {
-            offset = (offset + 15u) & ~static_cast<VkDeviceSize>(15u);
-            const auto& md = layerMips[l][m];
-            std::memcpy(dstPtr + offset, md.bytes, md.byteSize);
-            VkBufferImageCopy c{};
-            c.bufferOffset = offset;
-            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, l, 1};
-            c.imageExtent = {std::max(1u, md.width), std::max(1u, md.height), 1};
-            copies.push_back(c);
-            offset += md.byteSize;
-        }
-    }
-    vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, totalBytes);
-
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        TransitionRawImage(cmd, img.handle, VK_IMAGE_ASPECT_COLOR_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           mipLevels, layers);
-        vkCmdCopyBufferToImage(cmd, staging.handle, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               static_cast<uint32_t>(copies.size()), copies.data());
-        TransitionRawImage(cmd, img.handle, VK_IMAGE_ASPECT_COLOR_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_ACCESS_SHADER_READ_BIT,
-                           mipLevels, layers);
-    });
-
-    img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     DestroyBuffer(ctx, staging);
-    return img;
+}
+
+} // namespace
+
+GpuImage CreateTexture2DFromRGBA8(VulkanContext& ctx, const uint8_t* pixels, uint32_t width, uint32_t height,
+                                  bool srgb, const char* debugName) {
+    if (!pixels) return GpuImage{};
+    return CreateMipmappedRgba8Image(ctx, {pixels}, width, height, false, srgb, debugName);
+}
+
+GpuImage CreateTexture2DArrayFromRGBA8(VulkanContext& ctx, const std::vector<const uint8_t*>& layerPixels,
+                                       uint32_t width, uint32_t height, bool srgb, const char* debugName) {
+    return CreateMipmappedRgba8Image(ctx, layerPixels, width, height, true, srgb, debugName);
 }
 
 void UploadImage2DRGBA16F(VulkanContext& ctx, GpuImage& dst, const float* rgbaFloats) {
     if (!dst.IsValid() || !rgbaFloats) return;
-    const uint32_t w = dst.extent.width;
-    const uint32_t h = dst.extent.height;
-    const size_t numFloats = static_cast<size_t>(w) * h * 4;
-    const VkDeviceSize byteSize = numFloats * sizeof(uint16_t);
-
-    GpuBuffer staging = CreateBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                     VMA_MEMORY_USAGE_CPU_ONLY, true, "TriPlaneStaging16F");
-    auto* halfDst = static_cast<uint16_t*>(staging.mapped);
+    const size_t numFloats = static_cast<size_t>(dst.extent.width) * dst.extent.height * 4;
+    std::vector<uint16_t> halfData(numFloats);
     for (size_t i = 0; i < numFloats; ++i) {
-        halfDst[i] = glm::packHalf1x16(rgbaFloats[i]);
+        halfData[i] = glm::packHalf1x16(rgbaFloats[i]);
     }
-    vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, byteSize);
-
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        TransitionImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-
-        VkBufferImageCopy region{};
-        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        region.imageSubresource.mipLevel = 0;
-        region.imageSubresource.layerCount = 1;
-        region.imageExtent = {w, h, 1};
-        vkCmdCopyBufferToImage(cmd, staging.handle, dst.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-        TransitionImage(cmd, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                        VK_ACCESS_SHADER_READ_BIT);
-    });
-
-    DestroyBuffer(ctx, staging);
+    UploadImage2DFromBytes(ctx, dst, halfData.data(), numFloats * sizeof(uint16_t), "TriPlaneStaging16F");
 }
 
 void UploadImage2DRGBA8(VulkanContext& ctx, GpuImage& dst, const uint8_t* rgbaBytes) {
     if (!dst.IsValid() || !rgbaBytes) return;
-    const uint32_t w = dst.extent.width;
-    const uint32_t h = dst.extent.height;
-    const VkDeviceSize byteSize = static_cast<VkDeviceSize>(w) * h * 4;
-
-    GpuBuffer staging = CreateBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                     VMA_MEMORY_USAGE_CPU_ONLY, true, "LightmapStaging8U");
-    std::memcpy(staging.mapped, rgbaBytes, static_cast<size_t>(byteSize));
-    vmaFlushAllocation(ctx.GetAllocator(), staging.allocation, 0, byteSize);
-
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
-        TransitionImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-
-        VkBufferImageCopy region{};
-        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        region.imageSubresource.mipLevel = 0;
-        region.imageSubresource.layerCount = 1;
-        region.imageExtent = {w, h, 1};
-        vkCmdCopyBufferToImage(cmd, staging.handle, dst.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-        TransitionImage(cmd, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                        VK_ACCESS_SHADER_READ_BIT);
-    });
-
-    DestroyBuffer(ctx, staging);
+    const VkDeviceSize byteSize = static_cast<VkDeviceSize>(dst.extent.width) * dst.extent.height * 4;
+    UploadImage2DFromBytes(ctx, dst, rgbaBytes, byteSize, "LightmapStaging8U");
 }
 
 void DestroyImage(VulkanContext& ctx, GpuImage& img) {
@@ -942,59 +625,19 @@ void TransitionImage(VkCommandBuffer cmd, GpuImage& img, VkImageLayout newLayout
     img.layout = newLayout;
 }
 
-VkSampler CreateSampler(VulkanContext& ctx, VkFilter filter, VkSamplerAddressMode addressMode) {
-    VkPhysicalDeviceFeatures feats{};
-    vkGetPhysicalDeviceFeatures(ctx.GetPhysicalDevice(), &feats);
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(ctx.GetPhysicalDevice(), &props);
-
-    VkSamplerCreateInfo sci{};
-    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sci.magFilter = filter;
-    sci.minFilter = filter;
-    sci.mipmapMode = (filter == VK_FILTER_LINEAR) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    sci.addressModeU = addressMode;
-    sci.addressModeV = addressMode;
-    sci.addressModeW = addressMode;
-    sci.maxLod = VK_LOD_CLAMP_NONE;
-    if (filter == VK_FILTER_LINEAR && addressMode == VK_SAMPLER_ADDRESS_MODE_REPEAT && feats.samplerAnisotropy) {
-        sci.anisotropyEnable = VK_TRUE;
-        sci.maxAnisotropy = std::min(8.0f, props.limits.maxSamplerAnisotropy);
-    }
-
-    VkSampler sampler = VK_NULL_HANDLE;
-    MNR_VK_CHECK(vkCreateSampler(ctx.GetDevice(), &sci, nullptr, &sampler));
-    return sampler;
-}
-
-VkSampler CreateShadowSampler(VulkanContext& ctx) {
-    VkSamplerCreateInfo sci{};
-    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sci.magFilter = VK_FILTER_LINEAR;
-    sci.minFilter = VK_FILTER_LINEAR;
-    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.compareEnable = VK_TRUE;
-    sci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
-    sci.maxLod = 1.0f;
-
-    VkSampler sampler = VK_NULL_HANDLE;
-    MNR_VK_CHECK(vkCreateSampler(ctx.GetDevice(), &sci, nullptr, &sampler));
-    return sampler;
-}
-
 bool ReadbackImageRaw(VulkanContext& ctx, GpuImage& img, uint32_t bytesPerPixel, std::vector<uint8_t>& outBytes) {
+    outBytes.clear();
     if (!img.IsValid()) return false;
     VkDeviceSize totalBytes = static_cast<VkDeviceSize>(img.extent.width) * img.extent.height * bytesPerPixel;
-    outBytes.resize(static_cast<size_t>(totalBytes));
-
     GpuBuffer staging = CreateBuffer(ctx, totalBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                      VMA_MEMORY_USAGE_GPU_TO_CPU, true, "ReadbackStaging");
+    if (!staging.IsValid() || !staging.mapped) {
+        DestroyBuffer(ctx, staging);
+        return false;
+    }
 
     VkImageLayout prevLayout = img.layout;
-    ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
+    const bool ok = ctx.ImmediateSubmit([&](VkCommandBuffer cmd) {
         TransitionImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 
@@ -1011,6 +654,13 @@ bool ReadbackImageRaw(VulkanContext& ctx, GpuImage& img, uint32_t bytesPerPixel,
         }
     });
 
+    if (!ok) {
+        MNR_LOG_ERROR("ReadbackImageRaw: GPU readback submission failed");
+        DestroyBuffer(ctx, staging);
+        return false;
+    }
+
+    outBytes.resize(static_cast<size_t>(totalBytes));
     vmaInvalidateAllocation(ctx.GetAllocator(), staging.allocation, 0, totalBytes);
     std::memcpy(outBytes.data(), staging.mapped, static_cast<size_t>(totalBytes));
     DestroyBuffer(ctx, staging);

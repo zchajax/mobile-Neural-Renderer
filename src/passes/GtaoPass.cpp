@@ -1,6 +1,5 @@
 #include "passes/GtaoPass.h"
 #include "passes/NeuralGiPass.h"
-#include "rhi/VulkanPipeline.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
@@ -9,109 +8,79 @@
 
 namespace mnr {
 
-void GtaoPass::Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat /*outputFormat*/) {
-    VkDevice dev = ctx.GetDevice();
-
-    // Stage 1 (gtao.comp): UBO(0), Depth(1), NormalRoughness(2), RawAoOut(3), SceneColorEmissive(4)
-    {
-        VkDescriptorSetLayoutBinding b[5]{};
-        b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[4] = {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, b};
-        MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mGtaoDescLayout));
-    }
-
-    // Stage 2 (gtao_denoise.comp): UBO(0), RawAo(1), Depth(2), NormalRoughness(3), Albedo(4), AoOut(5), SceneColorRW(6), AoHistory(7), MotionVectors(8)
-    {
-        VkDescriptorSetLayoutBinding b[9]{};
-        b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[4] = {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[5] = {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[6] = {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[7] = {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        b[8] = {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 9, b};
-        MNR_VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &mDenoiseDescLayout));
-    }
-
-    VkDescriptorPoolSize sizes[3] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxFramesInFlight * 2},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFramesInFlight * 9},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxFramesInFlight * 3}
+bool GtaoPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
+    rhi::BindGroupLayoutDesc gBgl{};
+    gBgl.debugName = "GtaoBGL";
+    gBgl.entries = {
+        {0, rhi::BindingType::UniformBuffer,  1, rhi::ShaderStage::Compute},
+        {1, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
+        {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
+        {3, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute},
+        {4, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
     };
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = kMaxFramesInFlight * 2;
-    dpci.poolSizeCount = 3;
-    dpci.pPoolSizes = sizes;
-    MNR_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &mDescPool));
+    mGtaoBindLayout = device.CreateBindGroupLayout(gBgl);
 
-    VkDescriptorSetLayout gtaoLayouts[kMaxFramesInFlight] = {mGtaoDescLayout, mGtaoDescLayout};
-    VkDescriptorSetLayout denLayouts[kMaxFramesInFlight] = {mDenoiseDescLayout, mDenoiseDescLayout};
-    VkDescriptorSetAllocateInfo ai1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, mDescPool, kMaxFramesInFlight, gtaoLayouts};
-    VkDescriptorSetAllocateInfo ai2{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, mDescPool, kMaxFramesInFlight, denLayouts};
-    MNR_VK_CHECK(vkAllocateDescriptorSets(dev, &ai1, mGtaoSets));
-    MNR_VK_CHECK(vkAllocateDescriptorSets(dev, &ai2, mDenoiseSets));
+    rhi::BindGroupLayoutDesc dBgl{};
+    dBgl.debugName = "GtaoDenoiseBGL";
+    dBgl.entries = {
+        {0, rhi::BindingType::UniformBuffer,  1, rhi::ShaderStage::Compute},
+        {1, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
+        {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
+        {3, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
+        {4, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
+        {5, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute},
+        {6, rhi::BindingType::StorageTexture, 1, rhi::ShaderStage::Compute},
+        {7, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
+        {8, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Compute},
+        {9, rhi::BindingType::Sampler,        1, rhi::ShaderStage::Compute},
+    };
+    mDenoiseBindLayout = device.CreateBindGroupLayout(dBgl);
 
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        mUbos[f] = rhi::CreateBuffer(ctx, sizeof(GtaoUboGpu),
-                                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                     VMA_MEMORY_USAGE_CPU_TO_GPU, true, "GtaoUBO");
+        mUbos[f] = device.CreateBuffer({sizeof(GtaoUboGpu), rhi::BufferUsage::Uniform,
+                                        rhi::MemoryUsage::CpuToGpu, true, "GtaoUBO"});
+        mGtaoGroups[f] = device.CreateBindGroup({mGtaoBindLayout, {}, "GtaoBG"});
+        mDenoiseGroups[f] = device.CreateBindGroup({mDenoiseBindLayout, {}, "GtaoDenoiseBG"});
     }
 
-    mGtaoPipeLayout = rhi::CreatePipelineLayout(ctx, {mGtaoDescLayout}, {});
-    mDenoisePipeLayout = rhi::CreatePipelineLayout(ctx, {mDenoiseDescLayout}, {});
-    mGtaoPipeline = rhi::CreateComputePipeline(ctx, "shaders/gtao.comp.spv", mGtaoPipeLayout);
-    mDenoisePipeline = rhi::CreateComputePipeline(ctx, "shaders/gtao_denoise.comp.spv", mDenoisePipeLayout);
+    mGtaoPipeline = device.CreateComputePipeline({"gtao.comp", {mGtaoBindLayout}, 0, "GtaoPipe"});
+    mDenoisePipeline = device.CreateComputePipeline({"gtao_denoise.comp", {mDenoiseBindLayout}, 0, "GtaoDenoisePipe"});
+    if (!mGtaoPipeline.IsValid() || !mDenoisePipeline.IsValid()) {
+        return false;
+    }
 
-    UpdateDescriptors(ctx, targets);
+    UpdateDescriptors(device, targets);
+    return true;
 }
 
-void GtaoPass::UpdateDescriptors(VulkanContext& ctx, const RenderTargets& targets) {
-    VkDevice dev = ctx.GetDevice();
-    VkDescriptorImageInfo depthInfo{targets.nearestSampler, targets.depth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo normInfo{targets.nearestSampler, targets.normalRoughness.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo albInfo{targets.nearestSampler, targets.albedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo sceneColorSample{targets.nearestSampler, targets.sceneColor.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo rawAoSample{targets.nearestSampler, targets.aoRaw.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo histAoSample{targets.linearSampler, targets.aoHistory.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo motionInfo{targets.nearestSampler, targets.motionVectors.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo rawAoStore{VK_NULL_HANDLE, targets.aoRaw.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo aoStore{VK_NULL_HANDLE, targets.aoBuffer.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo sceneColorRw{VK_NULL_HANDLE, targets.sceneColor.view, VK_IMAGE_LAYOUT_GENERAL};
-
+void GtaoPass::UpdateDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets) {
+    using E = rhi::BindGroupEntry;
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        VkDescriptorBufferInfo uboInfo{mUbos[f].handle, 0, sizeof(GtaoUboGpu)};
-        VkWriteDescriptorSet w[14]{};
-        // Stage 1: gtao.comp
-        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGtaoSets[f], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
-        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGtaoSets[f], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
-        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGtaoSets[f], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
-        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGtaoSets[f], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawAoStore, nullptr, nullptr};
-        w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mGtaoSets[f], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &sceneColorSample, nullptr, nullptr};
-        // Stage 2: gtao_denoise.comp
-        w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDenoiseSets[f], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
-        w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDenoiseSets[f], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &rawAoSample, nullptr, nullptr};
-        w[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDenoiseSets[f], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr};
-        w[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDenoiseSets[f], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
-        w[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDenoiseSets[f], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &albInfo, nullptr, nullptr};
-        w[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDenoiseSets[f], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &aoStore, nullptr, nullptr};
-        w[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDenoiseSets[f], 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneColorRw, nullptr, nullptr};
-        w[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDenoiseSets[f], 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &histAoSample, nullptr, nullptr};
-        w[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mDenoiseSets[f], 8, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &motionInfo, nullptr, nullptr};
-        vkUpdateDescriptorSets(dev, 14, w, 0, nullptr);
+        device.UpdateBindGroup(mGtaoGroups[f], {
+            E::Uniform(0, mUbos[f], sizeof(GtaoUboGpu)),
+            E::Texture(1, targets.depth),
+            E::Texture(2, targets.normalRoughness),
+            E::StorageTex(3, targets.aoRaw),
+            E::Texture(4, targets.sceneColor),
+        });
+        device.UpdateBindGroup(mDenoiseGroups[f], {
+            E::Uniform(0, mUbos[f], sizeof(GtaoUboGpu)),
+            E::Texture(1, targets.aoRaw),
+            E::Texture(2, targets.depth),
+            E::Texture(3, targets.normalRoughness),
+            E::Texture(4, targets.albedo),
+            E::StorageTex(5, targets.aoBuffer),
+            E::StorageTex(6, targets.sceneColor),
+            E::Texture(7, targets.aoHistory),
+            E::Texture(8, targets.motionVectors),
+            E::Sampler(9, targets.linearSampler),
+        });
     }
 }
 
-void GtaoPass::OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat /*outputFormat*/) {
+void GtaoPass::OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
     mPrevJitterUv = {0.0f, 0.0f};
-    UpdateDescriptors(ctx, targets);
+    UpdateDescriptors(device, targets);
 }
 
 void GtaoPass::Execute(FrameContext& fc) {
@@ -120,15 +89,8 @@ void GtaoPass::Execute(FrameContext& fc) {
 
     if (!enabled) {
         targets.aoHistoryValid = false;
-        // Fast clear aoBuffer = 1.0 (white / no occlusion) so NeuralGiPass & DebugView always read valid AO
-        rhi::TransitionImage(fc.cmd, targets.aoBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        VkClearColorValue white{{1.0f, 1.0f, 1.0f, 1.0f}};
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(fc.cmd, targets.aoBuffer.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &range);
-        rhi::TransitionImage(fc.cmd, targets.aoBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             VK_ACCESS_SHADER_READ_BIT);
+        fc.cmd->ClearColorTexture(targets.aoBuffer, {1.0f, 1.0f, 1.0f, 1.0f});
+        fc.cmd->TransitionTexture(targets.aoBuffer, rhi::ResourceState::ShaderRead);
         return;
     }
 
@@ -143,9 +105,6 @@ void GtaoPass::Execute(FrameContext& fc) {
     const bool histValid = targets.aoHistoryValid;
     const glm::vec2 jitterDelta = histValid ? (currJitterUv - mPrevJitterUv) : glm::vec2(0.0f);
 
-    // When NeuralGiPass runs on Cornell/Sponza, NeuralGiPass applies physically exact Multi-Bounce AO
-    // exclusively to Indirect GI (zero darkening of direct sunlight!). On Studio/AnalyticAmbient scenes,
-    // gtao_denoise applies a gentle crevice modulation directly to sceneColor.
     const bool neuralGiActive = fc.settings && fc.scene &&
                                 (fc.settings->giMode == GiMode::NeuralGi) &&
                                 NeuralGiPass::SceneHasGiModel(fc.scene->GetPreset());
@@ -154,9 +113,6 @@ void GtaoPass::Execute(FrameContext& fc) {
     const uint32_t rawW = halfRes ? std::max(1u, (rw + 1u) / 2u) : rw;
     const uint32_t rawH = halfRes ? std::max(1u, (rh + 1u) / 2u) : rh;
 
-    // Fast 3-ALU Reversed-Z Vulkan unproject (eliminates mat4*vec4 inside the 16-tap GTAO loop!):
-    //   depth = -p[2][2] + p[3][2] / z   => z  = p[3][2] / (depth + p[2][2])
-    //   ndc.x =  p[0][0] * (vx/z) - p[2][0] => vx = ((uv.x*2 - 1) + p[2][0]) / p[0][0] * z
     GtaoUboGpu ubo{};
     ubo.view = view;
     ubo.projUnproj = {
@@ -183,68 +139,44 @@ void GtaoPass::Execute(FrameContext& fc) {
         1.0f / static_cast<float>(rawW),
         1.0f / static_cast<float>(rawH)
     };
-    rhi::UpdateBuffer(*fc.ctx, mUbos[fi], &ubo, sizeof(ubo));
+    fc.device->UpdateBuffer(mUbos[fi], &ubo, sizeof(ubo));
 
-    // Stage 1: Horizon-based GTAO -> targets.aoRaw (full-res or mobile 1/4-pixel half-res!)
-    rhi::TransitionImage(fc.cmd, targets.aoRaw, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    // Stage 1: Horizon-based GTAO -> targets.aoRaw
+    fc.cmd->TransitionTexture(targets.aoRaw, rhi::ResourceState::StorageReadWrite);
+    fc.cmd->BindComputePipeline(mGtaoPipeline);
+    fc.cmd->BindGroup(0, mGtaoGroups[fi]);
+    fc.cmd->Dispatch((rawW + 7) / 8, (rawH + 7) / 8, 1);
 
-    vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mGtaoPipeline);
-    vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mGtaoPipeLayout, 0, 1, &mGtaoSets[fi], 0, nullptr);
-    vkCmdDispatch(fc.cmd, (rawW + 7) / 8, (rawH + 7) / 8, 1);
+    // Stage 2: Edge-aware 5x5 bilateral + temporal denoise -> targets.aoBuffer
+    fc.cmd->TransitionTexture(targets.aoRaw, rhi::ResourceState::ShaderRead);
+    fc.cmd->TransitionTexture(targets.aoHistory, rhi::ResourceState::ShaderRead);
+    fc.cmd->TransitionTexture(targets.aoBuffer, rhi::ResourceState::StorageReadWrite);
+    fc.cmd->TransitionTexture(targets.sceneColor, rhi::ResourceState::StorageReadWrite);
 
-    // Stage 2: Edge-aware 5x5 bilateral + temporal reprojection denoise -> targets.aoBuffer
-    rhi::TransitionImage(fc.cmd, targets.aoRaw, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    rhi::TransitionImage(fc.cmd, targets.aoHistory, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    rhi::TransitionImage(fc.cmd, targets.aoBuffer, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-    // gtao_denoise.comp statically binds uSceneColor as STORAGE_IMAGE (GENERAL); transition
-    // unconditionally to satisfy Vulkan 1.1 VUID-vkCmdDispatch-None-09600 on all mobile drivers.
-    rhi::TransitionImage(fc.cmd, targets.sceneColor, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    fc.cmd->BindComputePipeline(mDenoisePipeline);
+    fc.cmd->BindGroup(0, mDenoiseGroups[fi]);
+    fc.cmd->Dispatch((rw + 7) / 8, (rh + 7) / 8, 1);
 
-    vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mDenoisePipeline);
-    vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mDenoisePipeLayout, 0, 1, &mDenoiseSets[fi], 0, nullptr);
-    vkCmdDispatch(fc.cmd, (rw + 7) / 8, (rh + 7) / 8, 1);
-
-    // Persist denoised AO into 1-byte/px aoHistory for next frame's zero-flicker temporal reprojection
-    rhi::TransitionImage(fc.cmd, targets.aoBuffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    rhi::TransitionImage(fc.cmd, targets.aoHistory, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    VkImageCopy copyRegion{};
-    copyRegion.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copyRegion.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copyRegion.extent = {rw, rh, 1};
-    vkCmdCopyImage(fc.cmd, targets.aoBuffer.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   targets.aoHistory.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
-
-    rhi::TransitionImage(fc.cmd, targets.aoHistory, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    rhi::TransitionImage(fc.cmd, targets.aoBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                         VK_ACCESS_SHADER_READ_BIT);
-    rhi::TransitionImage(fc.cmd, targets.sceneColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    // Persist denoised AO into aoHistory
+    fc.cmd->CopyTexture(targets.aoBuffer, targets.aoHistory, {rw, rh});
+    fc.cmd->TransitionTexture(targets.aoHistory, rhi::ResourceState::ShaderRead);
+    fc.cmd->TransitionTexture(targets.aoBuffer, rhi::ResourceState::ShaderRead);
+    fc.cmd->TransitionTexture(targets.sceneColor, rhi::ResourceState::ShaderRead);
 
     mPrevJitterUv = currJitterUv;
     targets.aoHistoryValid = true;
 }
 
-void GtaoPass::Destroy(VulkanContext& ctx) {
-    VkDevice dev = ctx.GetDevice();
-    if (mGtaoPipeline) { vkDestroyPipeline(dev, mGtaoPipeline, nullptr); mGtaoPipeline = VK_NULL_HANDLE; }
-    if (mDenoisePipeline) { vkDestroyPipeline(dev, mDenoisePipeline, nullptr); mDenoisePipeline = VK_NULL_HANDLE; }
-    if (mGtaoPipeLayout) { vkDestroyPipelineLayout(dev, mGtaoPipeLayout, nullptr); mGtaoPipeLayout = VK_NULL_HANDLE; }
-    if (mDenoisePipeLayout) { vkDestroyPipelineLayout(dev, mDenoisePipeLayout, nullptr); mDenoisePipeLayout = VK_NULL_HANDLE; }
-    if (mDescPool) { vkDestroyDescriptorPool(dev, mDescPool, nullptr); mDescPool = VK_NULL_HANDLE; }
-    if (mGtaoDescLayout) { vkDestroyDescriptorSetLayout(dev, mGtaoDescLayout, nullptr); mGtaoDescLayout = VK_NULL_HANDLE; }
-    if (mDenoiseDescLayout) { vkDestroyDescriptorSetLayout(dev, mDenoiseDescLayout, nullptr); mDenoiseDescLayout = VK_NULL_HANDLE; }
-    for (auto& u : mUbos) rhi::DestroyBuffer(ctx, u);
+void GtaoPass::Destroy(rhi::IRhiDevice& device) {
+    device.DestroyPipeline(mGtaoPipeline);
+    device.DestroyPipeline(mDenoisePipeline);
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        device.DestroyBindGroup(mGtaoGroups[f]);
+        device.DestroyBindGroup(mDenoiseGroups[f]);
+        device.DestroyBuffer(mUbos[f]);
+    }
+    device.DestroyBindGroupLayout(mGtaoBindLayout);
+    device.DestroyBindGroupLayout(mDenoiseBindLayout);
 }
 
 } // namespace mnr

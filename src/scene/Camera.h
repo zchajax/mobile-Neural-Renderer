@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Types.h"
+#include "rhi/RhiTypes.h"
 
 namespace mnr {
 
@@ -34,7 +35,7 @@ public:
     void SetDeterministicFrame(uint32_t frameIdx, uint32_t totalFrames);
 
     // Must be called once per rendered frame before building UBO
-    void PrepareFrame(uint64_t frameNumber, VkExtent2D renderExtent, bool enableJitter);
+    void PrepareFrame(uint64_t frameNumber, rhi::Extent2D renderExtent, bool enableJitter);
 
     glm::vec3 GetForward() const;
     glm::vec3 GetRight() const;

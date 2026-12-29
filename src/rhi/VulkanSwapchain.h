@@ -7,7 +7,8 @@ namespace mnr {
 
 class VulkanSwapchain {
 public:
-    bool Create(VulkanContext& ctx, uint32_t requestedWidth, uint32_t requestedHeight, bool vsync = true);
+    bool Create(VulkanContext& ctx, uint32_t requestedWidth, uint32_t requestedHeight,
+                bool vsync = true, VkResult* outResult = nullptr);
     void Destroy(VulkanContext& ctx);
 
     VkSwapchainKHR GetHandle() const { return mSwapchain; }

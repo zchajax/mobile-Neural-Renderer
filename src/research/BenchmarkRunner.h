@@ -3,7 +3,7 @@
 #include "core/Types.h"
 #include "neural/NeuralBackend.h"
 #include "neural/NtcDecoder.h"
-#include "rhi/VulkanContext.h"
+#include "rhi/Rhi.h"
 #include "scene/Scene.h"
 #include <string>
 #include <vector>
@@ -39,8 +39,8 @@ public:
     uint32_t GetTotalFrames() const { return mTotalFrames; }
 
     void RecordFrame(float cpuMs, float gpuTotalMs, float npuInferMs, const std::vector<PassTiming>& passes);
-    void WriteReport(const VulkanContext& ctx, const RenderSettings& settings,
-                     VkExtent2D renderExtent, VkExtent2D displayExtent,
+    void WriteReport(const rhi::IRhiDevice& device, const RenderSettings& settings,
+                     rhi::Extent2D renderExtent, rhi::Extent2D displayExtent,
                      const BenchmarkExecutionEvidence& evidence = {});
 
 private:

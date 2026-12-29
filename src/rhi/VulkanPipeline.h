@@ -8,7 +8,7 @@ namespace mnr::rhi {
 
 VkShaderModule LoadShaderModule(VulkanContext& ctx, const std::string& spvPath);
 
-struct GraphicsPipelineDesc {
+struct VkGraphicsPipelineDesc {
     std::string vertSpvPath;
     std::string fragSpvPath;
     VkRenderPass renderPass = VK_NULL_HANDLE;
@@ -24,7 +24,7 @@ struct GraphicsPipelineDesc {
     std::vector<VkVertexInputAttributeDescription> vertexAttributes;
 };
 
-VkPipeline CreateGraphicsPipeline(VulkanContext& ctx, const GraphicsPipelineDesc& desc);
+VkPipeline CreateGraphicsPipeline(VulkanContext& ctx, const VkGraphicsPipelineDesc& desc);
 
 VkPipeline CreateComputePipeline(VulkanContext& ctx, const std::string& compSpvPath,
                                  VkPipelineLayout layout);

@@ -18,7 +18,9 @@ public:
     ~AppleCoreMlAneRuntime() override;
 
     NeuralBackendKind GetKind() const override { return NeuralBackendKind::AppleCoreMlAne; }
-    const char* GetName() const override { return "Apple CoreML (ANE)"; }
+    // CoreML MLComputeUnitsAll schedules dynamically across ANE/GPU/CPU without runtime placement proof
+    NeuralActualHardware GetActualHardware() const override { return NeuralActualHardware::Unknown; }
+    const char* GetName() const override { return "Apple CoreML"; }
     bool IsAvailable() const override;
     std::string GetUnavailableReason() const override;
     std::string GetAvailableDetail() const override;

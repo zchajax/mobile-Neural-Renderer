@@ -13,12 +13,12 @@ public:
         return fc.settings && fc.settings->neuralMode == NeuralMode::TemporalUpscale;
     }
 
-    void Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
-    void OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat outputFormat) override;
+    bool Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
+    void OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format outputFormat) override;
     void Execute(FrameContext& fc) override;
-    void Destroy(VulkanContext& ctx) override;
+    void Destroy(rhi::IRhiDevice& device) override;
 
-    void BindWeightBuffer(VulkanContext& ctx, const GpuBuffer& weightBuf);
+    void BindWeightBuffer(rhi::IRhiDevice& device, rhi::BufferHandle weightBuf);
 
 private:
     struct PushConstants {
@@ -28,14 +28,12 @@ private:
         glm::vec4 jitterYPad; // x=jitterY
     };
 
-    void UpdateTargetDescriptors(VulkanContext& ctx, const RenderTargets& targets);
+    void UpdateTargetDescriptors(rhi::IRhiDevice& device, const RenderTargets& targets);
 
-    VkDescriptorSetLayout mDescLayout = VK_NULL_HANDLE;
-    VkDescriptorPool mDescPool = VK_NULL_HANDLE;
-    VkDescriptorSet mDescSets[2]{}; // [0]: reads hist[1], writes hist[0]; [1]: reads hist[0], writes hist[1]
-    VkPipelineLayout mPipelineLayout = VK_NULL_HANDLE;
-    VkPipeline mPipeline = VK_NULL_HANDLE;
-    VkPipeline mPipelineFp16 = VK_NULL_HANDLE;
+    rhi::BindGroupLayoutHandle mBindLayout;
+    rhi::BindGroupHandle mBindGroups[2]{};
+    rhi::PipelineHandle mPipeline;
+    rhi::PipelineHandle mPipelineFp16;
 };
 
 } // namespace mnr

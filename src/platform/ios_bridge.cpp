@@ -4,8 +4,11 @@
 #include "core/Log.h"
 
 #include <algorithm>
+#include <string>
 
 namespace {
+std::string gLastInitError;
+
 struct IosHostState {
     mnr::RendererApp app;
     uint32_t width = 1920;
@@ -26,6 +29,7 @@ extern "C" {
 
 void* mnr_ios_create(void* caMetalLayer, uint32_t width, uint32_t height,
                      const char* bundleResourceDir, const char* documentsDir) {
+    gLastInitError.clear();
     if (bundleResourceDir) mnr::FileSystem::SetBaseDir(bundleResourceDir);
     if (documentsDir) mnr::FileSystem::SetWritableDir(documentsDir);
 
@@ -34,35 +38,25 @@ void* mnr_ios_create(void* caMetalLayer, uint32_t width, uint32_t height,
     st->height = height;
 
     mnr::AppConfig cfg{};
+    cfg.backend = mnr::rhi::BackendType::Metal;
     cfg.width = width;
     cfg.height = height;
     cfg.isMobileUi = true;
-    cfg.extraInstanceExtensions = {
-        VK_KHR_SURFACE_EXTENSION_NAME,
-        VK_EXT_METAL_SURFACE_EXTENSION_NAME
-    };
-    cfg.createSurfaceFn = [caMetalLayer](VkInstance inst) -> VkSurfaceKHR {
-#if defined(VK_USE_PLATFORM_METAL_EXT)
-        auto pfnCreateMetalSurface = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(
-            vkGetInstanceProcAddr(inst, "vkCreateMetalSurfaceEXT"));
-        if (!pfnCreateMetalSurface) return VK_NULL_HANDLE;
-        VkMetalSurfaceCreateInfoEXT ci{};
-        ci.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
-        ci.pLayer = caMetalLayer;
-        VkSurfaceKHR surf = VK_NULL_HANDLE;
-        if (pfnCreateMetalSurface(inst, &ci, nullptr, &surf) != VK_SUCCESS) return VK_NULL_HANDLE;
-        return surf;
-#else
-        (void)inst; (void)caMetalLayer;
-        return VK_NULL_HANDLE;
-#endif
-    };
+    cfg.nativeWindowHandle = caMetalLayer;
 
     if (!st->app.Initialize(cfg)) {
+        gLastInitError =
+            "Mobile Neural Renderer requires Apple Metal Tier-2 Argument Buffers "
+            "(iOS 15+ / A11 Bionic or newer) and valid bundled MSL shaders.";
+        MNR_LOG_ERROR("mnr_ios_create failed: %s", gLastInitError.c_str());
         delete st;
         return nullptr;
     }
     return st;
+}
+
+const char* mnr_ios_get_last_init_error(void) {
+    return gLastInitError.empty() ? "Renderer initialization failed." : gLastInitError.c_str();
 }
 
 void mnr_ios_resize(void* handle, uint32_t width, uint32_t height) {

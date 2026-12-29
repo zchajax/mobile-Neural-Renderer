@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/Types.h"
+#include "rhi/RhiTypes.h"
+#include "rhi/VulkanCommon.h"
 
 #include <vk_mem_alloc.h>
 #include <functional>
@@ -9,43 +11,7 @@
 
 namespace mnr {
 
-struct HardwareCapabilities {
-    std::string deviceName;
-    std::string vendorName;
-    uint32_t vendorId = 0;
-    uint32_t deviceId = 0;
-    uint32_t apiVersion = 0;
-    uint32_t driverVersion = 0;
-
-    bool isMobileTileBased = false;
-    bool supportsPortabilitySubset = false;
-    bool supportsFloat16 = false;
-    bool supportsInt8 = false;
-    bool supportsStorage16Bit = false;
-    bool supportsStorage8Bit = false;
-    bool supportsSubgroupArithmetic = false;
-    bool supportsSubgroupShuffle = false;
-    bool supportsCooperativeMatrix = false;
-    bool supportsCooperativeVector = false;
-    bool supportsArmTensors = false;
-    bool supportsArmDataGraph = false;
-    bool supportsAndroidHardwareBuffer = false;
-    bool supportsExternalMemoryForeign = false;
-    bool supportsExternalMemoryHost = false;
-    bool supportsAstcLdr = false;
-    bool supportsEtc2 = false;
-    bool supportsBc = false;
-    bool supportsStorageImageExtendedFormats = false;
-    bool supportsTimestampQueries = false;
-
-    uint32_t subgroupSize = 32;
-    uint32_t maxComputeSharedMemorySize = 16384;
-    uint32_t maxComputeWorkGroupInvocations = 128;
-    float timestampPeriodNs = 1.0f;
-
-    std::string ToJson() const;
-    void LogSummary() const;
-};
+using HardwareCapabilities = rhi::HardwareCapabilities;
 
 struct VulkanInitParams {
     std::string appName = "MobileNeuralRenderer";
@@ -68,8 +34,8 @@ public:
     void Shutdown();
     void WaitIdle() const;
 
-    // Immediate one-shot command submission (staging uploads, layout transitions, readbacks)
-    void ImmediateSubmit(const std::function<void(VkCommandBuffer)>& fn) const;
+    // Immediate one-shot command submission (staging uploads, layout transitions, readbacks); returns false on GPU error
+    bool ImmediateSubmit(const std::function<void(VkCommandBuffer)>& fn) const;
 
     // RenderDoc / Nsight / Snapdragon Profiler debug markers
     void BeginDebugLabel(VkCommandBuffer cmd, const char* label, const glm::vec4& color = {0.2f, 0.7f, 0.9f, 1.0f}) const;
@@ -90,9 +56,6 @@ public:
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID GetPfnGetAhbProperties() const { return mPfnGetAhbProperties; }
     PFN_vkGetMemoryAndroidHardwareBufferANDROID GetPfnGetMemoryAhb() const { return mPfnGetMemoryAhb; }
-#endif
-#if defined(MNR_PLATFORM_IOS)
-    PFN_vkGetMemoryHostPointerPropertiesEXT GetPfnGetMemoryHostPointerProperties() const { return mPfnGetMemoryHostPointerProperties; }
 #endif
 
     // Recreate surface on Android resume (APP_CMD_INIT_WINDOW)
@@ -127,9 +90,6 @@ private:
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID mPfnGetAhbProperties = nullptr;
     PFN_vkGetMemoryAndroidHardwareBufferANDROID mPfnGetMemoryAhb = nullptr;
-#endif
-#if defined(MNR_PLATFORM_IOS)
-    PFN_vkGetMemoryHostPointerPropertiesEXT mPfnGetMemoryHostPointerProperties = nullptr;
 #endif
     HardwareCapabilities mCaps;
 };

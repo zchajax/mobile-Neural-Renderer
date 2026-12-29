@@ -1,6 +1,5 @@
 #include "passes/GBufferPbrPass.h"
 #include "core/FileSystem.h"
-#include "rhi/VulkanPipeline.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
@@ -10,315 +9,159 @@
 
 namespace mnr {
 
-void GBufferPbrPass::CreateRenderPass(VulkanContext& ctx, const RenderTargets& targets) {
-    VkAttachmentDescription atts[5]{};
-    VkFormat colorFmts[4] = {
-        targets.sceneColor.format,
-        targets.albedo.format,
-        targets.normalRoughness.format,
-        targets.motionVectors.format
-    };
-
-    for (int i = 0; i < 4; ++i) {
-        atts[i].format = colorFmts[i];
-        atts[i].samples = VK_SAMPLE_COUNT_1_BIT;
-        atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        atts[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        atts[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        atts[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        atts[i].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+bool GBufferPbrPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
+    {
+        rhi::BindGroupLayoutDesc d{};
+        d.debugName = "GBufferPbrSet0Layout";
+        d.entries.push_back({0, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStage::AllGraphics});
+        d.entries.push_back({1, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStage::AllGraphics});
+        d.entries.push_back({2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Fragment});
+        // Multi-channel PBR texture arrays (bindings 3..5 = Active mode, 6..8 = Reference Ground Truth)
+        for (uint32_t b = 3; b <= 8; ++b) {
+            d.entries.push_back({b, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Fragment, rhi::TextureType::Tex2DArray});
+        }
+        d.entries.push_back({9,  rhi::BindingType::Sampler, 1, rhi::ShaderStage::Fragment});
+        d.entries.push_back({10, rhi::BindingType::Sampler, 1, rhi::ShaderStage::Fragment});
+        // Descriptor array placed LAST (binding 11 -> Metal Argument Buffer [[id(11..19)]]) to avoid ID overlap
+        d.entries.push_back({11, rhi::BindingType::SampledTexture, Scene::kMaxTextures, rhi::ShaderStage::Fragment});
+        mLayout = device.CreateBindGroupLayout(d);
     }
 
-    atts[4].format = targets.depth.format;
-    atts[4].samples = VK_SAMPLE_COUNT_1_BIT;
-    atts[4].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    atts[4].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    atts[4].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    atts[4].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    atts[4].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    atts[4].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-    VkAttachmentReference colorRefs[4]{};
-    for (int i = 0; i < 4; ++i) {
-        colorRefs[i] = {static_cast<uint32_t>(i), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    // Dedicated contiguous Set 0 layout for NTC-Inline (bindings 0..8, zero sparse Metal [[id(N)]] gaps)
+    {
+        rhi::BindGroupLayoutDesc d{};
+        d.debugName = "GBufferNtcInlineSet0Layout";
+        d.entries.push_back({0, rhi::BindingType::UniformBuffer,  1, rhi::ShaderStage::AllGraphics});
+        d.entries.push_back({1, rhi::BindingType::StorageBuffer,  1, rhi::ShaderStage::AllGraphics});
+        d.entries.push_back({2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Fragment});
+        for (uint32_t b = 3; b <= 5; ++b) {
+            d.entries.push_back({b, rhi::BindingType::SampledTexture, 1, rhi::ShaderStage::Fragment, rhi::TextureType::Tex2DArray});
+        }
+        d.entries.push_back({6, rhi::BindingType::Sampler,        1, rhi::ShaderStage::Fragment});
+        d.entries.push_back({7, rhi::BindingType::Sampler,        1, rhi::ShaderStage::Fragment});
+        d.entries.push_back({8, rhi::BindingType::SampledTexture, Scene::kMaxTextures, rhi::ShaderStage::Fragment});
+        mNtcInlineSet0Layout = device.CreateBindGroupLayout(d);
     }
-    VkAttachmentReference depthRef{4, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-
-    VkSubpassDescription subpass{};
-    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.colorAttachmentCount = 4;
-    subpass.pColorAttachments = colorRefs;
-    subpass.pDepthStencilAttachment = &depthRef;
-
-    VkSubpassDependency deps[2]{};
-    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-    deps[0].dstSubpass = 0;
-    deps[0].srcStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-
-    deps[1].srcSubpass = 0;
-    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    deps[1].dstStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-
-    VkRenderPassCreateInfo rpci{};
-    rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    rpci.attachmentCount = 5;
-    rpci.pAttachments = atts;
-    rpci.subpassCount = 1;
-    rpci.pSubpasses = &subpass;
-    rpci.dependencyCount = 2;
-    rpci.pDependencies = deps;
-
-    MNR_VK_CHECK(vkCreateRenderPass(ctx.GetDevice(), &rpci, nullptr, &mRenderPass));
-}
-
-void GBufferPbrPass::CreateFramebuffer(VulkanContext& ctx, const RenderTargets& targets) {
-    if (mFramebuffer != VK_NULL_HANDLE) {
-        vkDestroyFramebuffer(ctx.GetDevice(), mFramebuffer, nullptr);
-        mFramebuffer = VK_NULL_HANDLE;
-    }
-
-    VkImageView views[5] = {
-        targets.sceneColor.view,
-        targets.albedo.view,
-        targets.normalRoughness.view,
-        targets.motionVectors.view,
-        targets.depth.view
-    };
-
-    VkFramebufferCreateInfo fbci{};
-    fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fbci.renderPass = mRenderPass;
-    fbci.attachmentCount = 5;
-    fbci.pAttachments = views;
-    fbci.width = targets.renderExtent.width;
-    fbci.height = targets.renderExtent.height;
-    fbci.layers = 1;
-    MNR_VK_CHECK(vkCreateFramebuffer(ctx.GetDevice(), &fbci, nullptr, &mFramebuffer));
-}
-
-void GBufferPbrPass::Initialize(VulkanContext& ctx, const RenderTargets& targets, VkFormat /*outputFormat*/) {
-    CreateRenderPass(ctx, targets);
-    CreateFramebuffer(ctx, targets);
-
-    VkDescriptorSetLayoutBinding bindings[10]{};
-    bindings[0].binding = 0;
-    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    bindings[0].descriptorCount = 1;
-    bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-
-    bindings[1].binding = 1;
-    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bindings[1].descriptorCount = Scene::kMaxTextures;
-    bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-
-    bindings[2].binding = 2;
-    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    bindings[2].descriptorCount = 1;
-    bindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-
-    bindings[3].binding = 3;
-    bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bindings[3].descriptorCount = 1;
-    bindings[3].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-
-    // Multi-channel PBR texture arrays (bindings 4..6 = Active mode, 7..9 = Reference Ground Truth)
-    for (uint32_t b = 4; b <= 9; ++b) {
-        bindings[b].binding = b;
-        bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        bindings[b].descriptorCount = 1;
-        bindings[b].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    }
-
-    VkDescriptorSetLayoutCreateInfo dsl{};
-    dsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dsl.bindingCount = 10;
-    dsl.pBindings = bindings;
-    MNR_VK_CHECK(vkCreateDescriptorSetLayout(ctx.GetDevice(), &dsl, nullptr, &mDescLayout));
 
     // Set 1 layout for Zero-Cache NTC-Inline fragment decoder (0 extra samplers — stays at Vulkan 1.1 16-sampler floor!)
-    VkDescriptorSetLayoutBinding ntcB[3]{};
-    for (uint32_t i = 0; i < 3; ++i) {
-        ntcB[i].binding = i;
-        ntcB[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        ntcB[i].descriptorCount = 1;
-        ntcB[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    }
-    VkDescriptorSetLayoutCreateInfo ntcDsl{};
-    ntcDsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    ntcDsl.bindingCount = 3;
-    ntcDsl.pBindings = ntcB;
-    MNR_VK_CHECK(vkCreateDescriptorSetLayout(ctx.GetDevice(), &ntcDsl, nullptr, &mNtcInlineDescLayout));
-
-    VkDescriptorPoolSize sizes[3] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxFramesInFlight},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFramesInFlight * (Scene::kMaxTextures + 7)},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxFramesInFlight + 6}
-    };
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = kMaxFramesInFlight + 2;
-    dpci.poolSizeCount = 3;
-    dpci.pPoolSizes = sizes;
-    MNR_VK_CHECK(vkCreateDescriptorPool(ctx.GetDevice(), &dpci, nullptr, &mDescPool));
-
-    VkDescriptorSetLayout layouts[kMaxFramesInFlight] = {mDescLayout, mDescLayout};
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool = mDescPool;
-    dsai.descriptorSetCount = kMaxFramesInFlight;
-    dsai.pSetLayouts = layouts;
-    MNR_VK_CHECK(vkAllocateDescriptorSets(ctx.GetDevice(), &dsai, mDescSets));
-
-    VkDescriptorSetLayout ntcLayouts[2] = {mNtcInlineDescLayout, mNtcInlineDescLayout};
-    VkDescriptorSet ntcSets[2]{};
-    VkDescriptorSetAllocateInfo ntcAi{};
-    ntcAi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    ntcAi.descriptorPool = mDescPool;
-    ntcAi.descriptorSetCount = 2;
-    ntcAi.pSetLayouts = ntcLayouts;
-    MNR_VK_CHECK(vkAllocateDescriptorSets(ctx.GetDevice(), &ntcAi, ntcSets));
-    mNtcInlineDescSetQuality = ntcSets[0];
-    mNtcInlineDescSetFast32 = ntcSets[1];
+    mNtcInlineLayout = device.CreateBindGroupLayout({
+        {
+            {0, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStage::Fragment},
+            {1, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStage::Fragment},
+            {2, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStage::Fragment},
+        },
+        "GBufferNtcInlineSet1Layout"
+    });
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
-        mFrameUbos[i] = rhi::CreateBuffer(ctx, sizeof(FrameUniformsGpu),
-                                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                          VMA_MEMORY_USAGE_CPU_TO_GPU, true, "FrameUBO");
-        mObjectSsbos[i] = rhi::CreateBuffer(ctx, sizeof(ObjectGpuData) * kMaxObjects,
-                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                            VMA_MEMORY_USAGE_CPU_TO_GPU, true, "ObjectSSBO");
-
-        VkDescriptorBufferInfo biUbo{mFrameUbos[i].handle, 0, sizeof(FrameUniformsGpu)};
-        VkDescriptorBufferInfo biSsbo{mObjectSsbos[i].handle, 0, sizeof(ObjectGpuData) * kMaxObjects};
-
-        VkWriteDescriptorSet writes[2]{};
-        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[0].dstSet = mDescSets[i];
-        writes[0].dstBinding = 0;
-        writes[0].descriptorCount = 1;
-        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        writes[0].pBufferInfo = &biUbo;
-
-        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[1].dstSet = mDescSets[i];
-        writes[1].dstBinding = 2;
-        writes[1].descriptorCount = 1;
-        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[1].pBufferInfo = &biSsbo;
-
-        vkUpdateDescriptorSets(ctx.GetDevice(), 2, writes, 0, nullptr);
+        mFrameUbos[i] = device.CreateBuffer({
+            sizeof(FrameUniformsGpu), rhi::BufferUsage::Uniform, rhi::MemoryUsage::CpuToGpu, true, "FrameUBO"
+        });
+        mObjectSsbos[i] = device.CreateBuffer({
+            sizeof(ObjectGpuData) * kMaxObjects, rhi::BufferUsage::Storage, rhi::MemoryUsage::CpuToGpu, true, "ObjectSSBO"
+        });
+        using E = rhi::BindGroupEntry;
+        const std::vector<E> commonBufs = {
+            E::Uniform(0, mFrameUbos[i], sizeof(FrameUniformsGpu)),
+            E::StorageBuf(1, mObjectSsbos[i], sizeof(ObjectGpuData) * kMaxObjects),
+        };
+        mGroups[i] = device.CreateBindGroup({mLayout, commonBufs, "GBufferSet0Group"});
+        mNtcInlineSet0Groups[i] = device.CreateBindGroup({mNtcInlineSet0Layout, commonBufs, "GBufferNtcInlineSet0Group"});
     }
 
-    VkPushConstantRange pcr{};
-    pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-    pcr.offset = 0;
-    pcr.size = sizeof(uint32_t) * 2; // { objectIndex, forceRef }
-    mPipelineLayout = rhi::CreatePipelineLayout(ctx, {mDescLayout}, {pcr});
-    mNtcInlinePipelineLayout = rhi::CreatePipelineLayout(ctx, {mDescLayout, mNtcInlineDescLayout}, {pcr});
+    mNtcInlineGroupQuality = device.CreateBindGroup({mNtcInlineLayout, {}, "GBufferNtcInlineQualityGroup"});
+    mNtcInlineGroupFast32 = device.CreateBindGroup({mNtcInlineLayout, {}, "GBufferNtcInlineFast32Group"});
 
     rhi::GraphicsPipelineDesc pd{};
-    pd.vertSpvPath = "shaders/gbuffer_pbr.vert.spv";
-    pd.fragSpvPath = "shaders/gbuffer_pbr.frag.spv";
-    pd.renderPass = mRenderPass;
-    pd.layout = mPipelineLayout;
-    pd.colorAttachmentCount = 4;
+    pd.vertShader = "gbuffer_pbr.vert";
+    pd.fragShader = "gbuffer_pbr.frag";
+    pd.colorFormats = {
+        device.GetTextureDesc(targets.sceneColor).format,
+        device.GetTextureDesc(targets.albedo).format,
+        device.GetTextureDesc(targets.normalRoughness).format,
+        device.GetTextureDesc(targets.motionVectors).format,
+    };
+    pd.depthFormat = device.GetTextureDesc(targets.depth).format;
     pd.depthTest = true;
     pd.depthWrite = true;
-    pd.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL; // Reversed-Z
+    pd.depthCompare = rhi::CompareOp::GreaterOrEqual; // Reversed-Z
     pd.vertexBindings = {Vertex::GetBindingDesc()};
     pd.vertexAttributes = Vertex::GetAttributeDescs();
-    mPipeline = rhi::CreateGraphicsPipeline(ctx, pd);
+    pd.bindGroupLayouts = {mLayout};
+    pd.pushConstantSize = sizeof(uint32_t) * 2; // { objectIndex, forceRef }
+    pd.pushConstantStages = rhi::ShaderStage::AllGraphics;
+    pd.debugName = "GBufferPbrPipe";
+    mPipeline = device.CreateGraphicsPipeline(pd);
+    if (!mPipeline.IsValid()) {
+        return false;
+    }
 
-    std::vector<uint8_t> spvProbe;
     rhi::GraphicsPipelineDesc ntcPd = pd;
-    ntcPd.layout = mNtcInlinePipelineLayout;
-    if (FileSystem::ReadBinary("shaders/gbuffer_pbr_ntc_inline.frag.spv", spvProbe)) {
-        ntcPd.fragSpvPath = "shaders/gbuffer_pbr_ntc_inline.frag.spv";
-        mNtcInlineFp32Pipeline = rhi::CreateGraphicsPipeline(ctx, ntcPd);
+    ntcPd.bindGroupLayouts = {mNtcInlineSet0Layout, mNtcInlineLayout};
+    ntcPd.fragShader = "gbuffer_pbr_ntc_inline.frag";
+    ntcPd.debugName = "GBufferNtcInlineFp32Pipe";
+    mNtcInlineFp32Pipeline = device.CreateGraphicsPipeline(ntcPd);
+
+    if (device.GetCaps().supportsFloat16) {
+        ntcPd.fragShader = "gbuffer_pbr_ntc_inline_fp16.frag";
+        ntcPd.debugName = "GBufferNtcInlineFp16Pipe";
+        mNtcInlineFp16Pipeline = device.CreateGraphicsPipeline(ntcPd);
+
+        ntcPd.fragShader = "gbuffer_pbr_ntc_inline_fast32_fp16.frag";
+        ntcPd.debugName = "GBufferNtcInlineFast32Fp16Pipe";
+        mNtcInlineFast32Fp16Pipeline = device.CreateGraphicsPipeline(ntcPd);
     }
-    if (ctx.GetCaps().supportsFloat16 &&
-        FileSystem::ReadBinary("shaders/gbuffer_pbr_ntc_inline_fp16.frag.spv", spvProbe)) {
-        ntcPd.fragSpvPath = "shaders/gbuffer_pbr_ntc_inline_fp16.frag.spv";
-        mNtcInlineFp16Pipeline = rhi::CreateGraphicsPipeline(ctx, ntcPd);
-    }
-    if (ctx.GetCaps().supportsFloat16 &&
-        FileSystem::ReadBinary("shaders/gbuffer_pbr_ntc_inline_fast32_fp16.frag.spv", spvProbe)) {
-        ntcPd.fragSpvPath = "shaders/gbuffer_pbr_ntc_inline_fast32_fp16.frag.spv";
-        mNtcInlineFast32Fp16Pipeline = rhi::CreateGraphicsPipeline(ctx, ntcPd);
-    }
-    UpdateShadowDescriptor(ctx, targets);
+
+    UpdateShadowDescriptor(device, targets);
+    return true;
 }
 
-void GBufferPbrPass::UpdateShadowDescriptor(VulkanContext& ctx, const RenderTargets& targets) {
-    if (!targets.shadowMap.IsValid() || !targets.shadowSampler) return;
-    VkDescriptorImageInfo shadowInfo{
-        targets.shadowSampler,
-        targets.shadowMap.view,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-    };
+void GBufferPbrPass::UpdateShadowDescriptor(rhi::IRhiDevice& device, const RenderTargets& targets) {
+    if (!targets.shadowMap.IsValid() || !targets.shadowSampler.IsValid()) return;
+    using E = rhi::BindGroupEntry;
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        VkWriteDescriptorSet w{};
-        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w.dstSet = mDescSets[f];
-        w.dstBinding = 3;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w.pImageInfo = &shadowInfo;
-        vkUpdateDescriptorSets(ctx.GetDevice(), 1, &w, 0, nullptr);
+        device.UpdateBindGroup(mGroups[f], {
+            E::Texture(2, targets.shadowMap),
+            E::Sampler(10, targets.shadowSampler),
+        });
+        device.UpdateBindGroup(mNtcInlineSet0Groups[f], {
+            E::Texture(2, targets.shadowMap),
+            E::Sampler(7, targets.shadowSampler),
+        });
     }
 }
 
-void GBufferPbrPass::UpdateSceneTextures(VulkanContext& ctx, const Scene& scene, VkSampler repeatSampler) {
+void GBufferPbrPass::UpdateSceneTextures(rhi::IRhiDevice& device, const Scene& scene, rhi::SamplerHandle repeatSampler) {
     const auto& textures = scene.GetTextures();
     if (textures.empty()) return;
 
-    VkDescriptorImageInfo imgInfos[Scene::kMaxTextures]{};
-    for (uint32_t i = 0; i < Scene::kMaxTextures; ++i) {
-        uint32_t src = (i < textures.size()) ? i : 0;
-        imgInfos[i].sampler = repeatSampler;
-        imgInfos[i].imageView = textures[src].view;
-        imgInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    }
-
     const auto& activePbr = scene.GetActivePbrArraySet();
     const auto& refPbr = scene.GetReferencePbrArraySet();
-    VkDescriptorImageInfo pbrInfos[6]{};
-    pbrInfos[0] = {repeatSampler, activePbr.albedoArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    pbrInfos[1] = {repeatSampler, activePbr.normalArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    pbrInfos[2] = {repeatSampler, activePbr.ormArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    pbrInfos[3] = {repeatSampler, refPbr.albedoArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    pbrInfos[4] = {repeatSampler, refPbr.normalArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    pbrInfos[5] = {repeatSampler, refPbr.ormArray.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+    using E = rhi::BindGroupEntry;
+    std::vector<E> entries;
+    entries.reserve(Scene::kMaxTextures + 7);
+    std::vector<E> ntcEntries;
+    ntcEntries.reserve(Scene::kMaxTextures + 4);
+    for (uint32_t i = 0; i < Scene::kMaxTextures; ++i) {
+        const rhi::TextureHandle tex = textures[(i < textures.size()) ? i : 0];
+        entries.push_back(E::Texture(11, tex, i));
+        ntcEntries.push_back(E::Texture(8, tex, i));
+    }
+    if (activePbr.valid && refPbr.valid) {
+        const rhi::TextureHandle pbrTexs[6] = {
+            activePbr.albedoArray, activePbr.normalArray, activePbr.ormArray,
+            refPbr.albedoArray, refPbr.normalArray, refPbr.ormArray
+        };
+        for (uint32_t k = 0; k < 6; ++k) entries.push_back(E::Texture(3u + k, pbrTexs[k]));
+        for (uint32_t k = 0; k < 3; ++k) ntcEntries.push_back(E::Texture(3u + k, pbrTexs[3u + k]));
+    }
+    entries.push_back(E::Sampler(9, repeatSampler));
+    ntcEntries.push_back(E::Sampler(6, repeatSampler));
 
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
-        VkWriteDescriptorSet writes[7]{};
-        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[0].dstSet = mDescSets[f];
-        writes[0].dstBinding = 1;
-        writes[0].descriptorCount = Scene::kMaxTextures;
-        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[0].pImageInfo = imgInfos;
-
-        uint32_t writeCount = 1;
-        if (activePbr.valid && refPbr.valid) {
-            for (uint32_t k = 0; k < 6; ++k) {
-                writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[writeCount].dstSet = mDescSets[f];
-                writes[writeCount].dstBinding = 4 + k;
-                writes[writeCount].descriptorCount = 1;
-                writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                writes[writeCount].pImageInfo = &pbrInfos[k];
-                ++writeCount;
-            }
-        }
-        vkUpdateDescriptorSets(ctx.GetDevice(), writeCount, writes, 0, nullptr);
+        device.UpdateBindGroup(mGroups[f], entries);
+        device.UpdateBindGroup(mNtcInlineSet0Groups[f], ntcEntries);
     }
 
     // Bind Zero-Cache NTC-Inline Set 1 buffers whenever NtcDecoder is initialized
@@ -327,33 +170,26 @@ void GBufferPbrPass::UpdateSceneTextures(VulkanContext& ctx, const Scene& scene,
     const NtcDecoder& dec = scene.GetNtcDecoder();
     if (dec.IsInitialized() && dec.GetAllLatentsBuffer().IsValid() &&
         dec.GetSharedWeightsBuffer().IsValid() && dec.GetMatMetaBuffer().IsValid()) {
-        VkDescriptorBufferInfo biLat{dec.GetAllLatentsBuffer().handle, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo biW64{dec.GetSharedWeightsBuffer().handle, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo biMeta{dec.GetMatMetaBuffer().handle, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet qw[3] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetQuality, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biLat, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetQuality, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biW64, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetQuality, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biMeta, nullptr},
-        };
-        vkUpdateDescriptorSets(ctx.GetDevice(), 3, qw, 0, nullptr);
+        device.UpdateBindGroup(mNtcInlineGroupQuality, {
+            E::StorageBuf(0, dec.GetAllLatentsBuffer()),
+            E::StorageBuf(1, dec.GetSharedWeightsBuffer()),
+            E::StorageBuf(2, dec.GetMatMetaBuffer()),
+        });
         mNtcInlineQualityBound = true;
 
         if (dec.HasFastWeights()) {
-            VkDescriptorBufferInfo biW32{dec.GetFastWeightsBuffer().handle, 0, VK_WHOLE_SIZE};
-            VkWriteDescriptorSet fw[3] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetFast32, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biLat, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetFast32, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biW32, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mNtcInlineDescSetFast32, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &biMeta, nullptr},
-            };
-            vkUpdateDescriptorSets(ctx.GetDevice(), 3, fw, 0, nullptr);
+            device.UpdateBindGroup(mNtcInlineGroupFast32, {
+                E::StorageBuf(0, dec.GetAllLatentsBuffer()),
+                E::StorageBuf(1, dec.GetFastWeightsBuffer()),
+                E::StorageBuf(2, dec.GetMatMetaBuffer()),
+            });
             mNtcInlineFast32Bound = true;
         }
     }
 }
 
-void GBufferPbrPass::OnResize(VulkanContext& ctx, const RenderTargets& targets, VkFormat /*outputFormat*/) {
-    CreateFramebuffer(ctx, targets);
-    UpdateShadowDescriptor(ctx, targets);
+void GBufferPbrPass::OnResize(rhi::IRhiDevice& device, const RenderTargets& targets, rhi::Format /*outputFormat*/) {
+    UpdateShadowDescriptor(device, targets);
 }
 
 void GBufferPbrPass::Execute(FrameContext& fc) {
@@ -395,7 +231,6 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
         if (fc.settings->giMode == GiMode::Off) {
             ambientScale = 0.0f;
         } else if (fc.settings->giMode == GiMode::NeuralGi && fc.scene) {
-            // Scenes with dedicated trained Neural GI models drop flat analytic ambient cleanly
             const ScenePreset sp = fc.scene->GetPreset();
             if (sp == ScenePreset::CornellBox_GI || sp == ScenePreset::SponzaAtrium_MultiLight) {
                 ambientScale = 0.0f;
@@ -420,12 +255,13 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
         fc.settings ? fc.settings->splitPosition : 0.5f,
         texErrActive ? 1.0f : 0.0f,
         fc.settings ? fc.settings->normalMapStrength : 1.0f);
-    rhi::UpdateBuffer(*fc.ctx, mFrameUbos[fi], &ubo, sizeof(ubo));
+    fc.device->UpdateBuffer(mFrameUbos[fi], &ubo, sizeof(ubo));
 
     // Upload per-object transform & material SSBO
     const auto& objs = fc.scene->GetObjects();
     uint32_t objCount = static_cast<uint32_t>(std::min<size_t>(objs.size(), kMaxObjects));
-    auto* dstObjs = static_cast<ObjectGpuData*>(mObjectSsbos[fi].mapped);
+    auto* dstObjs = static_cast<ObjectGpuData*>(fc.device->GetBufferMappedPtr(mObjectSsbos[fi]));
+    const uint32_t ntcMatCount = static_cast<uint32_t>(std::max<size_t>(fc.scene->GetNtcDecoder().GetMaterialCount(), 1u));
     for (uint32_t i = 0; i < objCount; ++i) {
         dstObjs[i].model = objs[i].model;
         dstObjs[i].prevModel = objs[i].prevModel;
@@ -433,36 +269,39 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
         dstObjs[i].pbrParams = {objs[i].material.roughness, objs[i].material.metallic,
                                 objs[i].material.emissive, static_cast<float>(objs[i].material.textureIndex)};
         dstObjs[i].extraParams = {static_cast<float>(objs[i].material.pbrArrayIndex),
-                                  objs[i].material.normalStrength, 0.0f, 0.0f};
+                                  objs[i].material.normalStrength,
+                                  static_cast<float>(ntcMatCount), 0.0f};
     }
-    vmaFlushAllocation(fc.ctx->GetAllocator(), mObjectSsbos[fi].allocation, 0, sizeof(ObjectGpuData) * objCount);
+    fc.device->FlushMappedBuffer(mObjectSsbos[fi], 0, sizeof(ObjectGpuData) * objCount);
 
-    VkClearValue clears[5]{};
-    clears[0].color = {{targets.skyClearColor.r, targets.skyClearColor.g, targets.skyClearColor.b, 1.0f}};
-    clears[1].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
-    clears[2].color = {{0.0f, 1.0f, 0.0f, 1.0f}};
-    clears[3].color = {{0.0f, 0.0f, -1.0f, -1.0f}}; // xy = motion(0,0), zw = invalid UV2 (-1,-1) for sky
-    clears[4].depthStencil = {0.0f, 0}; // Reversed-Z far = 0.0
+    rhi::RenderPassBeginDesc rp{};
+    rp.extent = targets.renderExtent;
+    rp.debugName = "GBufferPbrPass";
+    rp.colorAttachments = {
+        {targets.sceneColor, {}, rhi::LoadOp::Clear, rhi::StoreOp::Store,
+         {targets.skyClearColor.r, targets.skyClearColor.g, targets.skyClearColor.b, 1.0f},
+         rhi::ResourceState::ShaderRead},
+        {targets.albedo, {}, rhi::LoadOp::Clear, rhi::StoreOp::Store,
+         {0.0f, 0.0f, 0.0f, 0.0f}, rhi::ResourceState::ShaderRead},
+        {targets.normalRoughness, {}, rhi::LoadOp::Clear, rhi::StoreOp::Store,
+         {0.0f, 1.0f, 0.0f, 1.0f}, rhi::ResourceState::ShaderRead},
+        {targets.motionVectors, {}, rhi::LoadOp::Clear, rhi::StoreOp::Store,
+         {0.0f, 0.0f, -1.0f, -1.0f}, rhi::ResourceState::ShaderRead}, // xy=motion, zw=invalid UV2
+    };
+    rp.hasDepth = true;
+    rp.depthAttachment = {
+        targets.depth, {}, rhi::LoadOp::Clear, rhi::StoreOp::Store,
+        0.0f, false, rhi::ResourceState::ShaderRead
+    };
 
-    VkRenderPassBeginInfo rpbi{};
-    rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rpbi.renderPass = mRenderPass;
-    rpbi.framebuffer = mFramebuffer;
-    rpbi.renderArea = {{0, 0}, targets.renderExtent};
-    rpbi.clearValueCount = 5;
-    rpbi.pClearValues = clears;
+    fc.cmd->BeginRenderPass(rp);
+    fc.cmd->SetViewport({0.0f, 0.0f,
+                         static_cast<float>(targets.renderExtent.width),
+                         static_cast<float>(targets.renderExtent.height), 0.0f, 1.0f});
+    fc.cmd->SetScissor({{0, 0}, targets.renderExtent});
 
-    vkCmdBeginRenderPass(fc.cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-
-    VkViewport vp{0.0f, 0.0f, static_cast<float>(targets.renderExtent.width),
-                  static_cast<float>(targets.renderExtent.height), 0.0f, 1.0f};
-    VkRect2D scissor{{0, 0}, targets.renderExtent};
-    vkCmdSetViewport(fc.cmd, 0, 1, &vp);
-    vkCmdSetScissor(fc.cmd, 0, 1, &scissor);
-
-    VkPipeline activePipe = mPipeline;
-    VkPipelineLayout activeLayout = mPipelineLayout;
-    VkDescriptorSet inlineSet = VK_NULL_HANDLE;
+    rhi::PipelineHandle activePipe = mPipeline;
+    rhi::BindGroupHandle inlineGroup;
     const bool wantNtcInline =
         !forceReference && fc.scene && fc.scene->HasPbrLabMaterials() &&
         fc.scene->GetActiveTexCompressionMode() == TextureCompressionMode::NtcInline &&
@@ -471,26 +310,23 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
         const bool allowFp16 = !fc.settings || fc.settings->useFp16Hint;
         const bool wantFast32 = fc.settings && fc.settings->ntcInlineFast32 &&
                                 mNtcInlineFast32Bound && allowFp16 &&
-                                (mNtcInlineFast32Fp16Pipeline != VK_NULL_HANDLE);
+                                mNtcInlineFast32Fp16Pipeline.IsValid();
         if (wantFast32) {
             activePipe = mNtcInlineFast32Fp16Pipeline;
-            activeLayout = mNtcInlinePipelineLayout;
-            inlineSet = mNtcInlineDescSetFast32;
-        } else if (allowFp16 && mNtcInlineFp16Pipeline != VK_NULL_HANDLE) {
+            inlineGroup = mNtcInlineGroupFast32;
+        } else if (allowFp16 && mNtcInlineFp16Pipeline.IsValid()) {
             activePipe = mNtcInlineFp16Pipeline;
-            activeLayout = mNtcInlinePipelineLayout;
-            inlineSet = mNtcInlineDescSetQuality;
-        } else if (mNtcInlineFp32Pipeline != VK_NULL_HANDLE) {
+            inlineGroup = mNtcInlineGroupQuality;
+        } else if (mNtcInlineFp32Pipeline.IsValid()) {
             activePipe = mNtcInlineFp32Pipeline;
-            activeLayout = mNtcInlinePipelineLayout;
-            inlineSet = mNtcInlineDescSetQuality;
+            inlineGroup = mNtcInlineGroupQuality;
         }
     }
 
-    vkCmdBindPipeline(fc.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipe);
-    vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, 0, 1, &mDescSets[fi], 0, nullptr);
-    if (inlineSet != VK_NULL_HANDLE) {
-        vkCmdBindDescriptorSets(fc.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, 1, 1, &inlineSet, 0, nullptr);
+    fc.cmd->BindGraphicsPipeline(activePipe);
+    fc.cmd->BindGroup(0, inlineGroup.IsValid() ? mNtcInlineSet0Groups[fi] : mGroups[fi]);
+    if (inlineGroup.IsValid()) {
+        fc.cmd->BindGroup(1, inlineGroup);
     }
 
     const auto& meshes = fc.scene->GetMeshes();
@@ -502,44 +338,31 @@ void GBufferPbrPass::ExecuteWithMode(FrameContext& fc, bool forceReference) {
         const auto& mesh = meshes[obj.meshIndex];
 
         const uint32_t pushVals[2] = {i, forceReference ? 1u : 0u};
-        vkCmdPushConstants(fc.cmd, activeLayout,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof(pushVals), pushVals);
-
-        VkDeviceSize offset = 0;
-        vkCmdBindVertexBuffers(fc.cmd, 0, 1, &mesh.vertexBuffer.handle, &offset);
-        vkCmdBindIndexBuffer(fc.cmd, mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(fc.cmd, mesh.indexCount, 1, 0, 0, 0);
+        fc.cmd->PushConstants(rhi::ShaderStage::AllGraphics, 0, sizeof(pushVals), pushVals);
+        fc.cmd->BindVertexBuffer(0, mesh.vertexBuffer, 0);
+        fc.cmd->BindIndexBuffer(mesh.indexBuffer, 0, rhi::IndexType::Uint32);
+        fc.cmd->DrawIndexed(mesh.indexCount, 1, 0, 0, 0);
     }
 
-    vkCmdEndRenderPass(fc.cmd);
-
-    targets.sceneColor.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    targets.albedo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    targets.normalRoughness.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    targets.motionVectors.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    targets.depth.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    fc.cmd->EndRenderPass();
 }
 
-void GBufferPbrPass::Destroy(VulkanContext& ctx) {
-    VkDevice dev = ctx.GetDevice();
-    if (mPipeline) { vkDestroyPipeline(dev, mPipeline, nullptr); mPipeline = VK_NULL_HANDLE; }
-    if (mNtcInlineFp32Pipeline) { vkDestroyPipeline(dev, mNtcInlineFp32Pipeline, nullptr); mNtcInlineFp32Pipeline = VK_NULL_HANDLE; }
-    if (mNtcInlineFp16Pipeline) { vkDestroyPipeline(dev, mNtcInlineFp16Pipeline, nullptr); mNtcInlineFp16Pipeline = VK_NULL_HANDLE; }
-    if (mNtcInlineFast32Fp16Pipeline) { vkDestroyPipeline(dev, mNtcInlineFast32Fp16Pipeline, nullptr); mNtcInlineFast32Fp16Pipeline = VK_NULL_HANDLE; }
-    if (mPipelineLayout) { vkDestroyPipelineLayout(dev, mPipelineLayout, nullptr); mPipelineLayout = VK_NULL_HANDLE; }
-    if (mNtcInlinePipelineLayout) { vkDestroyPipelineLayout(dev, mNtcInlinePipelineLayout, nullptr); mNtcInlinePipelineLayout = VK_NULL_HANDLE; }
-    if (mFramebuffer) { vkDestroyFramebuffer(dev, mFramebuffer, nullptr); mFramebuffer = VK_NULL_HANDLE; }
-    if (mRenderPass) { vkDestroyRenderPass(dev, mRenderPass, nullptr); mRenderPass = VK_NULL_HANDLE; }
-    if (mDescPool) { vkDestroyDescriptorPool(dev, mDescPool, nullptr); mDescPool = VK_NULL_HANDLE; }
-    if (mDescLayout) { vkDestroyDescriptorSetLayout(dev, mDescLayout, nullptr); mDescLayout = VK_NULL_HANDLE; }
-    if (mNtcInlineDescLayout) { vkDestroyDescriptorSetLayout(dev, mNtcInlineDescLayout, nullptr); mNtcInlineDescLayout = VK_NULL_HANDLE; }
-    mNtcInlineDescSetQuality = VK_NULL_HANDLE;
-    mNtcInlineDescSetFast32 = VK_NULL_HANDLE;
+void GBufferPbrPass::Destroy(rhi::IRhiDevice& device) {
+    device.DestroyPipeline(mPipeline);
+    device.DestroyPipeline(mNtcInlineFp32Pipeline);
+    device.DestroyPipeline(mNtcInlineFp16Pipeline);
+    device.DestroyPipeline(mNtcInlineFast32Fp16Pipeline);
+    for (auto& g : mGroups) device.DestroyBindGroup(g);
+    for (auto& g : mNtcInlineSet0Groups) device.DestroyBindGroup(g);
+    device.DestroyBindGroup(mNtcInlineGroupQuality);
+    device.DestroyBindGroup(mNtcInlineGroupFast32);
+    device.DestroyBindGroupLayout(mLayout);
+    device.DestroyBindGroupLayout(mNtcInlineSet0Layout);
+    device.DestroyBindGroupLayout(mNtcInlineLayout);
     mNtcInlineQualityBound = false;
     mNtcInlineFast32Bound = false;
-    for (auto& u : mFrameUbos) rhi::DestroyBuffer(ctx, u);
-    for (auto& s : mObjectSsbos) rhi::DestroyBuffer(ctx, s);
+    for (auto& u : mFrameUbos) device.DestroyBuffer(u);
+    for (auto& s : mObjectSsbos) device.DestroyBuffer(s);
 }
 
 } // namespace mnr

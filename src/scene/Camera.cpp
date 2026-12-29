@@ -157,7 +157,7 @@ glm::mat4 Camera::BuildReversedZProj() const {
     return p;
 }
 
-void Camera::PrepareFrame(uint64_t frameNumber, VkExtent2D renderExtent, bool enableJitter) {
+void Camera::PrepareFrame(uint64_t frameNumber, rhi::Extent2D renderExtent, bool enableJitter) {
     mPrevViewProjUnjittered = mFirstFrame ? glm::mat4(1.0f) : mViewProjUnjittered;
 
     mView = glm::lookAt(mPosition, mPosition + GetForward(), glm::vec3(0.0f, 1.0f, 0.0f));

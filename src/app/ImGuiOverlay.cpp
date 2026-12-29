@@ -5,12 +5,8 @@
 
 #if defined(MNR_ENABLE_IMGUI)
 #include <imgui.h>
-#include <imgui_impl_vulkan.h>
 #if defined(MNR_PLATFORM_DESKTOP)
-#include <imgui_impl_glfw.h>
 #include <GLFW/glfw3.h>
-#elif defined(MNR_PLATFORM_ANDROID)
-#include <imgui_impl_android.h>
 #endif
 #endif
 
@@ -21,11 +17,6 @@
 namespace mnr {
 
 #if defined(MNR_ENABLE_IMGUI)
-static PFN_vkVoidFunction VolkImGuiLoader(const char* name, void* userData) {
-    VkInstance instance = static_cast<VkInstance>(userData);
-    return vkGetInstanceProcAddr(instance, name);
-}
-
 #if defined(_WIN32)
 static bool FileExistsSimple(const char* path) {
     FILE* f = std::fopen(path, "rb");
@@ -36,28 +27,16 @@ static bool FileExistsSimple(const char* path) {
 #endif
 #endif
 
-bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint32_t imageCount,
-                              void* nativeWindowHandle, VkExtent2D displayExtent, bool isMobileUi) {
+bool ImGuiOverlay::Initialize(rhi::IRhiDevice& device, rhi::Format outputFormat, uint32_t imageCount,
+                              void* nativeWindowHandle, rhi::Extent2D displayExtent, bool isMobileUi) {
 #if !defined(MNR_ENABLE_IMGUI)
-    (void)ctx; (void)renderPass; (void)imageCount; (void)nativeWindowHandle; (void)displayExtent; (void)isMobileUi;
+    (void)device; (void)outputFormat; (void)imageCount; (void)nativeWindowHandle; (void)displayExtent; (void)isMobileUi;
     return false;
 #else
-    if (ctx.IsHeadless()) return false;
+    if (device.IsHeadless()) return false;
 
     mIsMobileUi = isMobileUi;
-    // Start collapsed on phones so the viewport stays unobstructed; open on desktop preview
     mDrawerOpen = !isMobileUi;
-
-    VkDescriptorPoolSize poolSizes[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64}
-    };
-    VkDescriptorPoolCreateInfo pci{};
-    pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    pci.maxSets = 64;
-    pci.poolSizeCount = 1;
-    pci.pPoolSizes = poolSizes;
-    MNR_VK_CHECK(vkCreateDescriptorPool(ctx.GetDevice(), &pci, nullptr, &mPool));
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -128,60 +107,31 @@ bool ImGuiOverlay::Initialize(VulkanContext& ctx, VkRenderPass renderPass, uint3
     style.Colors[ImGuiCol_TabActive] = ImVec4(0.20f, 0.45f, 0.72f, 1.00f);
     style.ScaleAllSizes(mUiScale);
 
+    if (!device.InitImGuiBackend(outputFormat, imageCount, nativeWindowHandle)) {
+        ImGui::DestroyContext();
+        return false;
+    }
 #if defined(MNR_PLATFORM_DESKTOP)
-    if (nativeWindowHandle) {
-        ImGui_ImplGlfw_InitForVulkan(static_cast<GLFWwindow*>(nativeWindowHandle), true);
-        mHasPlatformBackend = true;
-    }
-#elif defined(MNR_PLATFORM_ANDROID)
-    if (nativeWindowHandle) {
-        ImGui_ImplAndroid_Init(static_cast<ANativeWindow*>(nativeWindowHandle));
-        mHasPlatformBackend = true;
-    }
+    mHasPlatformBackend = (nativeWindowHandle != nullptr);
+#else
+    // On Android/iOS, nativeWindowHandle is ANativeWindow*/CAMetalLayer* (not GLFW), so BeginFrame feeds DisplaySize/DeltaTime
+    mHasPlatformBackend = false;
 #endif
-
-    ImGui_ImplVulkan_LoadFunctions(VolkImGuiLoader, ctx.GetInstance());
-
-    ImGui_ImplVulkan_InitInfo initInfo{};
-    initInfo.Instance = ctx.GetInstance();
-    initInfo.PhysicalDevice = ctx.GetPhysicalDevice();
-    initInfo.Device = ctx.GetDevice();
-    initInfo.QueueFamily = ctx.GetGraphicsQueueFamily();
-    initInfo.Queue = ctx.GetGraphicsQueue();
-    initInfo.DescriptorPool = mPool;
-    initInfo.RenderPass = renderPass;
-    initInfo.MinImageCount = imageCount > 1 ? imageCount : 2;
-    initInfo.ImageCount = imageCount > 1 ? imageCount : 2;
-    initInfo.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-
-    ImGui_ImplVulkan_Init(&initInfo);
     mInitialized = true;
     return true;
 #endif
 }
 
-void ImGuiOverlay::Shutdown(VulkanContext& ctx) {
+void ImGuiOverlay::Shutdown(rhi::IRhiDevice& device) {
 #if defined(MNR_ENABLE_IMGUI)
     if (!mInitialized) return;
-    ctx.WaitIdle();
-    ImGui_ImplVulkan_Shutdown();
-    if (mHasPlatformBackend) {
-#if defined(MNR_PLATFORM_DESKTOP)
-        ImGui_ImplGlfw_Shutdown();
-#elif defined(MNR_PLATFORM_ANDROID)
-        ImGui_ImplAndroid_Shutdown();
-#endif
-    }
+    device.ShutdownImGuiBackend();
     ImGui::DestroyContext();
-    if (mPool != VK_NULL_HANDLE) {
-        vkDestroyDescriptorPool(ctx.GetDevice(), mPool, nullptr);
-        mPool = VK_NULL_HANDLE;
-    }
     mHasPlatformBackend = false;
     mWindowRects.clear();
     mInitialized = false;
 #else
-    (void)ctx;
+    (void)device;
 #endif
 }
 
@@ -196,17 +146,11 @@ void ImGuiOverlay::InjectTouchPointer(float x, float y, bool down) {
 #endif
 }
 
-void ImGuiOverlay::BeginFrame(VkExtent2D displayExtent, float dt) {
+void ImGuiOverlay::BeginFrame(rhi::IRhiDevice& device, rhi::Extent2D displayExtent, float dt) {
 #if defined(MNR_ENABLE_IMGUI)
     if (!mInitialized) return;
-    ImGui_ImplVulkan_NewFrame();
-    if (mHasPlatformBackend) {
-#if defined(MNR_PLATFORM_DESKTOP)
-        ImGui_ImplGlfw_NewFrame();
-#elif defined(MNR_PLATFORM_ANDROID)
-        ImGui_ImplAndroid_NewFrame();
-#endif
-    } else {
+    device.BeginImGuiBackendFrame();
+    if (!mHasPlatformBackend) {
         ImGuiIO& io = ImGui::GetIO();
         io.DisplaySize = ImVec2(static_cast<float>(displayExtent.width), static_cast<float>(displayExtent.height));
         io.DeltaTime = dt > 0.0f ? dt : (1.0f / 60.0f);
@@ -221,7 +165,7 @@ void ImGuiOverlay::BeginFrame(VkExtent2D displayExtent, float dt) {
 #endif
 }
 
-void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& settings,
+void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSettings& settings,
                                       const NeuralWeightBank& weights, const UiTelemetry& t) {
 #if defined(MNR_ENABLE_IMGUI)
     mWindowRects.clear();
@@ -469,7 +413,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                 "ONNX CPU (PC Reference)",
                                 "Qualcomm QNN HTP (Android)",
                                 "MediaTek NeuroPilot (Android)",
-                                "Apple CoreML ANE (iOS)",
+                                "Apple CoreML (iOS)",
                                 "Android NNAPI (Hardware NPU)"
                             };
                             ImGui::Combo("GI Backend", &settings.giBackendPref, backendItems, 8);
@@ -487,7 +431,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                             ImGui::Checkbox("Async Pipelined NPU", &settings.giAsyncPipelined);
                             ImGui::SameLine();
                             ImGui::Checkbox("A/B: Direct vs GI", &settings.giShowBaselineSplit);
-                            if (ctx.GetCaps().supportsFloat16) {
+                            if (device.GetCaps().supportsFloat16) {
                                 ImGui::Checkbox("FP16 GPU Compute (f16vec4)", &settings.useFp16Hint);
                             }
 
@@ -505,7 +449,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                                              ? ImVec4(0.95f, 0.85f, 0.40f, 1.0f)
                                                              : ImVec4(0.45f, 0.80f, 1.00f, 1.0f));
                                 ImGui::TextColored(badgeCol, "Active: %s%s",
-                                                   NeuralBackendName(t.giStats.activeBackend),
+                                                   NeuralBackendNameForGraphics(t.giStats.activeBackend, device.GetBackend()),
                                                    t.giStats.usingHardwareNpu ? " [HW NPU]" : (t.giStats.usingExternalRuntime ? " [Ext RT]" : ""));
                                 if (!t.giStats.activeDeviceDetail.empty()) {
                                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.98f, 0.72f, 1.0f));
@@ -619,7 +563,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                                     settings.requestNtcBenchmark = true;
                                 }
                             } else if (settings.texCompressionMode == TextureCompressionMode::NtcInline) {
-                                const bool fast32Avail = ctx.GetCaps().supportsFloat16 && settings.useFp16Hint &&
+                                const bool fast32Avail = device.GetCaps().supportsFloat16 && settings.useFp16Hint &&
                                                          t.texLab.ntcStats.hasFast32Weights;
                                 if (!fast32Avail) ImGui::BeginDisabled();
                                 ImGui::Checkbox("Fast 32-Wide Mobile MLP (4.67x Fewer MACs)", &settings.ntcInlineFast32);
@@ -871,7 +815,7 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
                     }
 
                     if (ImGui::CollapsingHeader("Hardware & NPU Capabilities")) {
-                        const auto& caps = ctx.GetCaps();
+                        const auto& caps = device.GetCaps();
                         ImGui::TextWrapped("%s [%s]", caps.deviceName.c_str(), caps.vendorName.c_str());
                         ImGui::Text("TBDR=%s | Subgroup=%u", caps.isMobileTileBased ? "YES" : "NO", caps.subgroupSize);
                         ImGui::Text("FP16=%d INT8=%d 16BitBuf=%d", caps.supportsFloat16, caps.supportsInt8, caps.supportsStorage16Bit);
@@ -1004,15 +948,15 @@ void ImGuiOverlay::BuildResearchPanel(const VulkanContext& ctx, RenderSettings& 
         bg->AddCircleFilled(knob, radius * 0.38f, IM_COL32(120, 225, 255, t.joystick.active ? 210 : 120), 28);
     }
 #else
-    (void)ctx; (void)settings; (void)weights; (void)t;
+    (void)device; (void)settings; (void)weights; (void)t; (void)labControls;
 #endif
 }
 
-void ImGuiOverlay::EndFrameAndRender(VkCommandBuffer cmd) {
+void ImGuiOverlay::EndFrameAndRender(rhi::ICommandList& cmd) {
 #if defined(MNR_ENABLE_IMGUI)
     if (!mInitialized) return;
     ImGui::Render();
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+    cmd.RenderImGui();
 #else
     (void)cmd;
 #endif

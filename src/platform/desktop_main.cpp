@@ -452,13 +452,9 @@ int main(int argc, char** argv) {
         uint32_t extCount = 0;
         const char** exts = glfwGetRequiredInstanceExtensions(&extCount);
         for (uint32_t i = 0; i < extCount; ++i) {
-            cfg.extraInstanceExtensions.push_back(exts[i]);
+            cfg.extraPlatformExtensions.push_back(exts[i]);
         }
-        cfg.createSurfaceFn = [window](VkInstance inst) -> VkSurfaceKHR {
-            VkSurfaceKHR surf = VK_NULL_HANDLE;
-            if (glfwCreateWindowSurface(inst, window, nullptr, &surf) != VK_SUCCESS) return VK_NULL_HANDLE;
-            return surf;
-        };
+        cfg.createVulkanSurfaceFn = mnr::rhi::CreateGlfwVulkanSurfaceCallback(window);
         cfg.nativeWindowHandle = window;
     }
 

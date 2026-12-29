@@ -8,13 +8,12 @@
 #include "neural/NeuralWeightBank.h"
 #include "render_graph/RenderGraph.h"
 #include "research/BenchmarkRunner.h"
-#include "rhi/GpuProfiler.h"
-#include "rhi/VulkanContext.h"
-#include "rhi/VulkanSwapchain.h"
+#include "rhi/Rhi.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,6 +32,12 @@ class BloomPass;
 class CompositePass;
 
 struct AppConfig {
+    rhi::BackendType backend =
+#if defined(MNR_PLATFORM_IOS)
+        rhi::BackendType::Metal;
+#else
+        rhi::BackendType::Vulkan;
+#endif
     uint32_t width = 1280;
     uint32_t height = 720;
     bool headless = false;
@@ -42,8 +47,8 @@ struct AppConfig {
     std::string upscalerWeightsPath;
     std::string inlineMlpWeightsPath;
     RenderSettings initialSettings;
-    std::vector<const char*> extraInstanceExtensions;
-    std::function<VkSurfaceKHR(VkInstance)> createSurfaceFn;
+    std::vector<const char*> extraPlatformExtensions;
+    std::function<uint64_t(void*)> createVulkanSurfaceFn;
     void* nativeWindowHandle = nullptr;
 };
 
@@ -53,7 +58,7 @@ public:
 
     bool Initialize(const AppConfig& config);
     void Shutdown();
-    void WaitIdle() { mCtx.WaitIdle(); }
+    void WaitIdle() { if (mDevice) mDevice->WaitIdle(); }
 
     void OnWindowResized(uint32_t width, uint32_t height);
     void RenderFrame();
@@ -74,22 +79,16 @@ public:
     float GetLastDeltaSeconds() const { return mTimer.GetDeltaSeconds(); }
     RenderSettings& GetSettings() { return mSettings; }
     ImGuiOverlay& GetUi() { return mUi; }
-    const VulkanContext& GetContext() const { return mCtx; }
+    const rhi::IRhiDevice& GetDevice() const { return *mDevice; }
     RenderGraph& GetRenderGraph() { return mGraph; }
 
 private:
-    void CreateSyncObjects();
-    void DestroySyncObjects();
-    void RecreateRenderFinishedSemaphores();
-    void DestroyRenderFinishedSemaphores();
-    void CreateRenderTargets(VkExtent2D displayExtent, float renderScale);
+    void CreateRenderTargets(rhi::Extent2D displayExtent, float renderScale);
     void DestroyRenderTargets();
-    void HandlePendingResizeOrScaleChange();
+    bool HandlePendingResizeOrScaleChange();
 
-    VulkanContext mCtx;
-    VulkanSwapchain mSwapchain;
+    std::unique_ptr<rhi::IRhiDevice> mDevice;
     RenderTargets mTargets;
-    GpuProfiler mProfiler;
     Scene mScene;
     Camera mCamera;
     NeuralWeightBank mWeights;
@@ -113,13 +112,6 @@ private:
     BloomPass* mBloomPass = nullptr;
     CompositePass* mCompositePass = nullptr;
 
-    VkCommandPool mCmdPool = VK_NULL_HANDLE;
-    VkCommandBuffer mCmdBuffers[kMaxFramesInFlight]{};
-    VkSemaphore mImageAvailableSems[kMaxFramesInFlight]{};
-    std::vector<VkSemaphore> mRenderFinishedSems; // Indexed by swapchainImageIndex per Vulkan present spec!
-    VkFence mInFlightFences[kMaxFramesInFlight]{};
-    VkFence mHostSyncFence = VK_NULL_HANDLE;
-
     RenderSettings mSettings;
     float mAppliedRenderScale = 0.5f;
     int mAppliedGiGridScaleMode = 0;
@@ -138,13 +130,12 @@ private:
     bool mLastTaaEnabled = false;
     bool mLastViewUsedJitter = false;
     bool mIndirectGiHasData = false;
-    VkExtent2D mPendingExtent{1280, 720};
+    rhi::Extent2D mPendingExtent{1280, 720};
     bool mPendingResize = false;
     bool mVsync = true;
     void* mNativeWindowHandle = nullptr;
-    VkFormat mSwapchainFormat = VK_FORMAT_UNDEFINED;
+    rhi::Format mSwapchainFormat = rhi::Format::Undefined;
     uint32_t mSwapchainImageCount = 0;
-    uint32_t mFrameIndex = 0;
     uint64_t mFrameNumber = 0;
     bool mIsMobileUi = false;
     VirtualJoystickVisual mJoystickVis;

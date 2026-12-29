@@ -5,18 +5,29 @@
 
 namespace mnr {
 
-bool VulkanSwapchain::Create(VulkanContext& ctx, uint32_t requestedWidth, uint32_t requestedHeight, bool vsync) {
+bool VulkanSwapchain::Create(VulkanContext& ctx, uint32_t requestedWidth, uint32_t requestedHeight,
+                             bool vsync, VkResult* outResult) {
+    if (outResult) *outResult = VK_SUCCESS;
     VkPhysicalDevice phys = ctx.GetPhysicalDevice();
     VkSurfaceKHR surface = ctx.GetSurface();
-    if (surface == VK_NULL_HANDLE) return false;
+    if (surface == VK_NULL_HANDLE) {
+        if (outResult) *outResult = VK_ERROR_SURFACE_LOST_KHR;
+        return false;
+    }
 
     VkSurfaceCapabilitiesKHR caps{};
-    MNR_VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps));
+    VkResult capsRc = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps);
+    if (capsRc != VK_SUCCESS) {
+        MNR_LOG_ERROR("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: %s", VkResultToString(capsRc));
+        if (outResult) *outResult = capsRc;
+        return false;
+    }
 
     uint32_t fmtCount = 0;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, nullptr);
-    if (fmtCount == 0) {
-        MNR_LOG_ERROR("vkGetPhysicalDeviceSurfaceFormatsKHR returned 0 formats");
+    VkResult fmtRc = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, nullptr);
+    if (fmtRc != VK_SUCCESS || fmtCount == 0) {
+        MNR_LOG_ERROR("vkGetPhysicalDeviceSurfaceFormatsKHR failed or returned 0 formats (%s)", VkResultToString(fmtRc));
+        if (outResult) *outResult = (fmtRc != VK_SUCCESS) ? fmtRc : VK_ERROR_INITIALIZATION_FAILED;
         return false;
     }
     std::vector<VkSurfaceFormatKHR> formats(fmtCount);
@@ -105,6 +116,11 @@ bool VulkanSwapchain::Create(VulkanContext& ctx, uint32_t requestedWidth, uint32
     VkResult res = vkCreateSwapchainKHR(ctx.GetDevice(), &sci, nullptr, &newSwapchain);
     if (res != VK_SUCCESS) {
         MNR_LOG_ERROR("vkCreateSwapchainKHR failed: %s", VkResultToString(res));
+        if (outResult) *outResult = res;
+        // Vulkan spec: passing oldSwapchain retires it even on failure; destroy it so no acquire runs on a retired handle
+        if (oldSwapchain != VK_NULL_HANDLE) {
+            Destroy(ctx);
+        }
         return false;
     }
 
@@ -122,11 +138,23 @@ bool VulkanSwapchain::Create(VulkanContext& ctx, uint32_t requestedWidth, uint32
     mExtent = extent;
 
     uint32_t actualCount = 0;
-    vkGetSwapchainImagesKHR(ctx.GetDevice(), mSwapchain, &actualCount, nullptr);
+    VkResult imgRc = vkGetSwapchainImagesKHR(ctx.GetDevice(), mSwapchain, &actualCount, nullptr);
+    if (imgRc != VK_SUCCESS || actualCount == 0) {
+        MNR_LOG_ERROR("vkGetSwapchainImagesKHR failed: %s", VkResultToString(imgRc));
+        if (outResult) *outResult = (imgRc != VK_SUCCESS) ? imgRc : VK_ERROR_INITIALIZATION_FAILED;
+        Destroy(ctx);
+        return false;
+    }
     mImages.resize(actualCount);
-    vkGetSwapchainImagesKHR(ctx.GetDevice(), mSwapchain, &actualCount, mImages.data());
+    imgRc = vkGetSwapchainImagesKHR(ctx.GetDevice(), mSwapchain, &actualCount, mImages.data());
+    if (imgRc != VK_SUCCESS) {
+        MNR_LOG_ERROR("vkGetSwapchainImagesKHR data fetch failed: %s", VkResultToString(imgRc));
+        if (outResult) *outResult = imgRc;
+        Destroy(ctx);
+        return false;
+    }
 
-    mImageViews.resize(actualCount);
+    mImageViews.resize(actualCount, VK_NULL_HANDLE);
     for (uint32_t i = 0; i < actualCount; ++i) {
         VkImageViewCreateInfo iv{};
         iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -138,7 +166,13 @@ bool VulkanSwapchain::Create(VulkanContext& ctx, uint32_t requestedWidth, uint32
         iv.subresourceRange.levelCount = 1;
         iv.subresourceRange.baseArrayLayer = 0;
         iv.subresourceRange.layerCount = 1;
-        MNR_VK_CHECK(vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &mImageViews[i]));
+        VkResult viewRc = vkCreateImageView(ctx.GetDevice(), &iv, nullptr, &mImageViews[i]);
+        if (viewRc != VK_SUCCESS) {
+            MNR_LOG_ERROR("vkCreateImageView for swapchain image %u failed: %s", i, VkResultToString(viewRc));
+            if (outResult) *outResult = viewRc;
+            Destroy(ctx);
+            return false;
+        }
     }
 
     MNR_LOG_INFO("Swapchain created: %ux%u (%u images, fmt=%d)", mExtent.width, mExtent.height, actualCount, mFormat);

@@ -1,6 +1,7 @@
 #include "app/RendererApp.h"
 #include "core/FileSystem.h"
 #include "core/Log.h"
+#include "rhi/VulkanCommon.h"
 
 #include <android_native_app_glue.h>
 #include <android/input.h>
@@ -306,18 +307,21 @@ void InitWindowIfReady(android_app* androidApp, AndroidAppState* state) {
     mnr::ApplyMobileQualityPreset(cfg.initialSettings, mnr::MobileQualityPreset::High);
     AndroidLaunchOverrides launchCam{};
     ApplyIntentLaunchOverrides(androidApp, cfg, launchCam);
-    cfg.extraInstanceExtensions = {
+    cfg.extraPlatformExtensions = {
         VK_KHR_SURFACE_EXTENSION_NAME,
         VK_KHR_ANDROID_SURFACE_EXTENSION_NAME
     };
     ANativeWindow* win = androidApp->window;
-    cfg.createSurfaceFn = [win](VkInstance inst) -> VkSurfaceKHR {
+    cfg.createVulkanSurfaceFn = [win](void* rawInst) -> uint64_t {
         VkAndroidSurfaceCreateInfoKHR ci{};
         ci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
         ci.window = win;
         VkSurfaceKHR surf = VK_NULL_HANDLE;
-        if (vkCreateAndroidSurfaceKHR(inst, &ci, nullptr, &surf) != VK_SUCCESS) return VK_NULL_HANDLE;
-        return surf;
+        auto inst = static_cast<VkInstance>(rawInst);
+        if (vkCreateAndroidSurfaceKHR(inst, &ci, nullptr, &surf) != VK_SUCCESS) return 0u;
+        uint64_t out = 0u;
+        std::memcpy(&out, &surf, sizeof(surf));
+        return out;
     };
     state->initialized = state->app->Initialize(cfg);
     if (state->initialized && launchCam.hasCustomCam) {

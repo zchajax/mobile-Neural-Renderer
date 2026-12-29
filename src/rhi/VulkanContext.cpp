@@ -17,7 +17,7 @@ const char* VendorIdToName(uint32_t vendorId) {
         case 0x8086: return "Intel";
         case 0x5143: return "Qualcomm (Adreno)";
         case 0x13B5: return "ARM (Mali/Immortalis)";
-        case 0x106B: return "Apple (Metal/MoltenVK)";
+        case 0x106B: return "Apple";
         case 0x1010: return "Imagination (PowerVR)";
         case 0x14E4: return "Broadcom";
         default: return "Unknown";
@@ -56,59 +56,6 @@ VKAPI_ATTR VkBool32 VKAPI_CALL DebugMessengerCallback(
 }
 
 } // namespace
-
-std::string HardwareCapabilities::ToJson() const {
-    std::ostringstream oss;
-    oss << "{\n"
-        << "  \"deviceName\": \"" << deviceName << "\",\n"
-        << "  \"vendorName\": \"" << vendorName << "\",\n"
-        << "  \"vendorId\": " << vendorId << ",\n"
-        << "  \"deviceId\": " << deviceId << ",\n"
-        << "  \"vulkanApi\": \"" << VK_API_VERSION_MAJOR(apiVersion) << "."
-        << VK_API_VERSION_MINOR(apiVersion) << "." << VK_API_VERSION_PATCH(apiVersion) << "\",\n"
-        << "  \"isMobileTileBased\": " << (isMobileTileBased ? "true" : "false") << ",\n"
-        << "  \"supportsPortabilitySubset\": " << (supportsPortabilitySubset ? "true" : "false") << ",\n"
-        << "  \"supportsFloat16\": " << (supportsFloat16 ? "true" : "false") << ",\n"
-        << "  \"supportsInt8\": " << (supportsInt8 ? "true" : "false") << ",\n"
-        << "  \"supportsStorage16Bit\": " << (supportsStorage16Bit ? "true" : "false") << ",\n"
-        << "  \"supportsStorage8Bit\": " << (supportsStorage8Bit ? "true" : "false") << ",\n"
-        << "  \"supportsSubgroupArithmetic\": " << (supportsSubgroupArithmetic ? "true" : "false") << ",\n"
-        << "  \"supportsSubgroupShuffle\": " << (supportsSubgroupShuffle ? "true" : "false") << ",\n"
-        << "  \"supportsCooperativeMatrix\": " << (supportsCooperativeMatrix ? "true" : "false") << ",\n"
-        << "  \"supportsCooperativeVector\": " << (supportsCooperativeVector ? "true" : "false") << ",\n"
-        << "  \"supportsArmTensors\": " << (supportsArmTensors ? "true" : "false") << ",\n"
-        << "  \"supportsArmDataGraph\": " << (supportsArmDataGraph ? "true" : "false") << ",\n"
-        << "  \"supportsAndroidHardwareBuffer\": " << (supportsAndroidHardwareBuffer ? "true" : "false") << ",\n"
-        << "  \"supportsExternalMemoryForeign\": " << (supportsExternalMemoryForeign ? "true" : "false") << ",\n"
-        << "  \"supportsExternalMemoryHost\": " << (supportsExternalMemoryHost ? "true" : "false") << ",\n"
-        << "  \"supportsAstcLdr\": " << (supportsAstcLdr ? "true" : "false") << ",\n"
-        << "  \"supportsEtc2\": " << (supportsEtc2 ? "true" : "false") << ",\n"
-        << "  \"supportsBc\": " << (supportsBc ? "true" : "false") << ",\n"
-        << "  \"subgroupSize\": " << subgroupSize << ",\n"
-        << "  \"maxComputeSharedMemorySize\": " << maxComputeSharedMemorySize << ",\n"
-        << "  \"maxComputeWorkGroupInvocations\": " << maxComputeWorkGroupInvocations << ",\n"
-        << "  \"timestampPeriodNs\": " << timestampPeriodNs << "\n"
-        << "}\n";
-    return oss.str();
-}
-
-void HardwareCapabilities::LogSummary() const {
-    MNR_LOG_INFO("================ GPU & Neural Capability Report ================");
-    MNR_LOG_INFO("GPU Device        : %s [%s] (TBDR=%s)",
-                 deviceName.c_str(), vendorName.c_str(), isMobileTileBased ? "YES" : "NO");
-    MNR_LOG_INFO("Vulkan API        : %u.%u.%u | SubgroupSize=%u | SharedMem=%u B",
-                 VK_API_VERSION_MAJOR(apiVersion), VK_API_VERSION_MINOR(apiVersion),
-                 VK_API_VERSION_PATCH(apiVersion), subgroupSize, maxComputeSharedMemorySize);
-    MNR_LOG_INFO("Neural / ML Exts  : FP16=%d INT8=%d 16BitStorage=%d SubgroupArith=%d",
-                 supportsFloat16, supportsInt8, supportsStorage16Bit, supportsSubgroupArithmetic);
-    MNR_LOG_INFO("Advanced ML Exts  : CoopMatrix=%d CoopVector=%d ARM_Tensors=%d ARM_DataGraph=%d",
-                 supportsCooperativeMatrix, supportsCooperativeVector,
-                 supportsArmTensors, supportsArmDataGraph);
-    MNR_LOG_INFO("Zero-Copy Interop : AHB=%d ForeignQueue=%d HostExtMem=%d | ASTC=%d ETC2=%d BC=%d",
-                 supportsAndroidHardwareBuffer, supportsExternalMemoryForeign, supportsExternalMemoryHost,
-                 supportsAstcLdr, supportsEtc2, supportsBc);
-    MNR_LOG_INFO("================================================================");
-}
 
 VulkanContext::~VulkanContext() {
     Shutdown();
@@ -195,7 +142,7 @@ bool VulkanContext::CreateInstance(const VulkanInitParams& params) {
     appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
     appInfo.pEngineName = "MobileNeuralRenderer";
     appInfo.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-    // Vulkan 1.1 baseline ensures broad Qualcomm Adreno, MediaTek Mali, and iOS MoltenVK compatibility
+    // Vulkan 1.1 baseline ensures broad Qualcomm Adreno, MediaTek Mali, and desktop GPU compatibility
     appInfo.apiVersion = VK_API_VERSION_1_1;
 
     VkInstanceCreateInfo ci{};
@@ -306,6 +253,7 @@ bool VulkanContext::PickPhysicalDevice() {
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(mPhysicalDevice, &props);
 
+    mCaps.backend = rhi::BackendType::Vulkan;
     mCaps.deviceName = props.deviceName;
     mCaps.vendorId = props.vendorID;
     mCaps.deviceId = props.deviceID;
@@ -315,6 +263,9 @@ bool VulkanContext::PickPhysicalDevice() {
     mCaps.isMobileTileBased = IsMobileVendor(props.vendorID);
     mCaps.maxComputeSharedMemorySize = props.limits.maxComputeSharedMemorySize;
     mCaps.maxComputeWorkGroupInvocations = props.limits.maxComputeWorkGroupInvocations;
+    mCaps.minUniformBufferOffsetAlignment = static_cast<uint32_t>(
+        std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16));
+    mCaps.maxStorageBufferRange = static_cast<uint64_t>(props.limits.maxStorageBufferRange);
     mCaps.timestampPeriodNs = props.limits.timestampPeriod;
 
     uint32_t qCount = 0;
@@ -358,11 +309,7 @@ bool VulkanContext::PickPhysicalDevice() {
     mCaps.supportsAndroidHardwareBuffer = false;
     mCaps.supportsExternalMemoryForeign = false;
 #endif
-#if defined(MNR_PLATFORM_IOS)
-    mCaps.supportsExternalMemoryHost = HasExtension(devExts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-#else
     mCaps.supportsExternalMemoryHost = false;
-#endif
 
     bool hasF16Int8Ext = HasExtension(devExts, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
     bool has16BitStorageExt = HasExtension(devExts, VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
@@ -413,11 +360,6 @@ bool VulkanContext::CreateDevice() {
     if (mCaps.supportsAndroidHardwareBuffer) {
         enabledExts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
         enabledExts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
-    }
-#endif
-#if defined(MNR_PLATFORM_IOS)
-    if (mCaps.supportsExternalMemoryHost) {
-        enabledExts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     }
 #endif
 
@@ -502,15 +444,6 @@ bool VulkanContext::CreateDevice() {
         }
     }
 #endif
-#if defined(MNR_PLATFORM_IOS)
-    if (mCaps.supportsExternalMemoryHost) {
-        mPfnGetMemoryHostPointerProperties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
-            vkGetDeviceProcAddr(mDevice, "vkGetMemoryHostPointerPropertiesEXT"));
-        if (!mPfnGetMemoryHostPointerProperties) {
-            mCaps.supportsExternalMemoryHost = false;
-        }
-    }
-#endif
     vkGetDeviceQueue(mDevice, mGraphicsQueueFamily, 0, &mGraphicsQueue);
     return true;
 }
@@ -570,7 +503,10 @@ bool VulkanContext::CreateUploadContext() {
     return true;
 }
 
-void VulkanContext::ImmediateSubmit(const std::function<void(VkCommandBuffer)>& fn) const {
+bool VulkanContext::ImmediateSubmit(const std::function<void(VkCommandBuffer)>& fn) const {
+    if (mDevice == VK_NULL_HANDLE || mUploadPool == VK_NULL_HANDLE || mUploadFence == VK_NULL_HANDLE) {
+        return false;
+    }
     VkCommandBufferAllocateInfo ai{};
     ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ai.commandPool = mUploadPool;
@@ -578,27 +514,51 @@ void VulkanContext::ImmediateSubmit(const std::function<void(VkCommandBuffer)>& 
     ai.commandBufferCount = 1;
 
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    MNR_VK_CHECK(vkAllocateCommandBuffers(mDevice, &ai, &cmd));
+    VkResult rc = vkAllocateCommandBuffers(mDevice, &ai, &cmd);
+    if (rc != VK_SUCCESS || cmd == VK_NULL_HANDLE) {
+        MNR_LOG_ERROR("VulkanContext::ImmediateSubmit: vkAllocateCommandBuffers failed: %s", VkResultToString(rc));
+        return false;
+    }
 
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    MNR_VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+    rc = vkBeginCommandBuffer(cmd, &bi);
+    if (rc != VK_SUCCESS) {
+        MNR_LOG_ERROR("VulkanContext::ImmediateSubmit: vkBeginCommandBuffer failed: %s", VkResultToString(rc));
+        vkFreeCommandBuffers(mDevice, mUploadPool, 1, &cmd);
+        return false;
+    }
 
     fn(cmd);
 
-    MNR_VK_CHECK(vkEndCommandBuffer(cmd));
+    rc = vkEndCommandBuffer(cmd);
+    if (rc != VK_SUCCESS) {
+        MNR_LOG_ERROR("VulkanContext::ImmediateSubmit: vkEndCommandBuffer failed: %s", VkResultToString(rc));
+        vkFreeCommandBuffers(mDevice, mUploadPool, 1, &cmd);
+        return false;
+    }
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
 
-    MNR_VK_CHECK(vkQueueSubmit(mGraphicsQueue, 1, &si, mUploadFence));
-    MNR_VK_CHECK(vkWaitForFences(mDevice, 1, &mUploadFence, VK_TRUE, UINT64_MAX));
-    MNR_VK_CHECK(vkResetFences(mDevice, 1, &mUploadFence));
-
+    vkResetFences(mDevice, 1, &mUploadFence);
+    rc = vkQueueSubmit(mGraphicsQueue, 1, &si, mUploadFence);
+    if (rc != VK_SUCCESS) {
+        MNR_LOG_ERROR("VulkanContext::ImmediateSubmit: vkQueueSubmit failed: %s", VkResultToString(rc));
+        vkFreeCommandBuffers(mDevice, mUploadPool, 1, &cmd);
+        return false;
+    }
+    VkResult waitRc = vkWaitForFences(mDevice, 1, &mUploadFence, VK_TRUE, UINT64_MAX);
+    vkResetFences(mDevice, 1, &mUploadFence);
     vkFreeCommandBuffers(mDevice, mUploadPool, 1, &cmd);
+    if (waitRc != VK_SUCCESS) {
+        MNR_LOG_ERROR("VulkanContext::ImmediateSubmit: vkWaitForFences failed: %s", VkResultToString(waitRc));
+        return false;
+    }
+    return true;
 }
 
 void VulkanContext::BeginDebugLabel(VkCommandBuffer cmd, const char* label, const glm::vec4& color) const {
@@ -677,9 +637,6 @@ void VulkanContext::Shutdown() {
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)
     mPfnGetAhbProperties = nullptr;
     mPfnGetMemoryAhb = nullptr;
-#endif
-#if defined(MNR_PLATFORM_IOS)
-    mPfnGetMemoryHostPointerProperties = nullptr;
 #endif
     if (mInstance != VK_NULL_HANDLE) {
         vkDestroyInstance(mInstance, nullptr);

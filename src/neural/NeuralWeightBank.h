@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/Types.h"
-#include "rhi/VulkanResources.h"
+#include "rhi/Rhi.h"
 
 #include <string>
 #include <unordered_map>
@@ -36,18 +36,18 @@ constexpr uint32_t kInlineMlpWeightFloats = 531;
 
 class NeuralWeightBank {
 public:
-    void Initialize(VulkanContext& ctx);
-    void Destroy(VulkanContext& ctx);
+    void Initialize(rhi::IRhiDevice& device);
+    void Destroy(rhi::IRhiDevice& device);
 
     // Load trained weights exported from Python/PyTorch (.mnrw)
-    bool LoadUpscalerWeights(VulkanContext& ctx, const std::string& path);
-    bool LoadInlineMlpWeights(VulkanContext& ctx, const std::string& path);
+    bool LoadUpscalerWeights(rhi::IRhiDevice& device, const std::string& path);
+    bool LoadInlineMlpWeights(rhi::IRhiDevice& device, const std::string& path);
 
     // Hot-reload last loaded paths (or re-apply bootstrap weights if no file set)
-    void Reload(VulkanContext& ctx);
+    void Reload(rhi::IRhiDevice& device);
 
-    const GpuBuffer& GetUpscalerBuffer() const { return mUpscalerBuffer; }
-    const GpuBuffer& GetInlineMlpBuffer() const { return mInlineMlpBuffer; }
+    rhi::BufferHandle GetUpscalerBuffer() const { return mUpscalerBuffer; }
+    rhi::BufferHandle GetInlineMlpBuffer() const { return mInlineMlpBuffer; }
 
     const std::string& GetUpscalerSource() const { return mUpscalerSource; }
     const std::string& GetInlineMlpSource() const { return mInlineMlpSource; }
@@ -62,8 +62,8 @@ private:
     std::vector<float> BuildDefaultUpscalerWeights() const;
     std::vector<float> BuildDefaultInlineMlpWeights() const;
 
-    GpuBuffer mUpscalerBuffer;
-    GpuBuffer mInlineMlpBuffer;
+    rhi::BufferHandle mUpscalerBuffer;
+    rhi::BufferHandle mInlineMlpBuffer;
     std::string mUpscalerPath;
     std::string mInlineMlpPath;
     std::string mUpscalerSource = "Built-in Analytic Bootstrap";

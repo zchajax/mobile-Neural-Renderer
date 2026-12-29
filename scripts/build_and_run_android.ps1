@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
   Build, install, and run MobileNeuralRenderer on a connected Android device
-  using the project-isolated JDK 17 + Gradle 7.6.4 toolchain (never touches system UE4 JAVA_HOME).
+  using the project-isolated JDK 17 + Gradle 7.6.4 toolchain (never modifies global JAVA_HOME).
+  Run `.\scripts\setup_tools.ps1 -WithAndroidTools` first on a fresh clone.
 .EXAMPLE
   .\scripts\build_and_run_android.ps1               # Build Release APK, install, launch & show live MNR_PERF
   .\scripts\build_and_run_android.ps1 -Config Debug # Build Debug APK
@@ -40,6 +41,7 @@ $apk  = if ($Config -eq "Release") {
 Push-Location (Join-Path $RepoRoot "android")
 try {
     & gradle $task --console=plain
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
 }

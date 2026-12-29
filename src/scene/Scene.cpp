@@ -3,7 +3,6 @@
 #include "scene/Scene.h"
 #include "core/FileSystem.h"
 #include "core/Log.h"
-#include "rhi/VulkanResources.h"
 
 #include <cgltf.h>
 #include <stb_image.h>
@@ -153,7 +152,7 @@ void MakeCylinder(std::vector<Vertex>& v, std::vector<uint32_t>& idx, float radi
 }
 
 bool ParseMnAstcContainer(const std::vector<uint8_t>& blob,
-                          std::vector<rhi::AstcMipLevelData>& outMips,
+                          std::vector<rhi::MipLevelUpload>& outMips,
                           uint32_t& outW, uint32_t& outH,
                           uint32_t& outBW, uint32_t& outBH,
                           bool& outSrgb) {
@@ -257,10 +256,10 @@ void BuildFallbackPbrLayer(uint32_t idx, uint32_t res,
 
 } // namespace
 
-void Scene::CreateDefaultTextures(VulkanContext& ctx) {
+void Scene::CreateDefaultTextures(rhi::IRhiDevice& ctx) {
     // Tex 0: 4x4 pure white
     std::vector<uint8_t> white(4 * 4 * 4, 255);
-    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, white.data(), 4, 4, true, "Tex_White"));
+    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(white.data(), 4, 4, true, "Tex_White"));
 
     const uint32_t sz = 512;
 
@@ -278,7 +277,7 @@ void Scene::CreateDefaultTextures(VulkanContext& ctx) {
             checker[o + 0] = c; checker[o + 1] = c; checker[o + 2] = c; checker[o + 3] = 255;
         }
     }
-    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, checker.data(), sz, sz, true, "Tex_CheckerGrid"));
+    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(checker.data(), sz, sz, true, "Tex_CheckerGrid"));
 
     // Tex 2: 512x512 high-contrast colored diagonal stripes
     std::vector<uint8_t> stripes(sz * sz * 4);
@@ -292,7 +291,7 @@ void Scene::CreateDefaultTextures(VulkanContext& ctx) {
             stripes[o + 0] = r; stripes[o + 1] = g; stripes[o + 2] = b; stripes[o + 3] = 255;
         }
     }
-    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, stripes.data(), sz, sz, true, "Tex_DiagonalStripes"));
+    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(stripes.data(), sz, sz, true, "Tex_DiagonalStripes"));
 
     // Tex 3: 512x512 Classic Optical Resolution Target (36-spoke Siemens Star + Concentric Frequency Rings + Line Pairs)
     std::vector<uint8_t> siemens(sz * sz * 4);
@@ -327,7 +326,7 @@ void Scene::CreateDefaultTextures(VulkanContext& ctx) {
             siemens[o + 0] = c; siemens[o + 1] = c; siemens[o + 2] = c; siemens[o + 3] = 255;
         }
     }
-    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, siemens.data(), sz, sz, true, "Tex_SiemensStar"));
+    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(siemens.data(), sz, sz, true, "Tex_SiemensStar"));
 
     // Tex 4: 512x512 Sponza warm limestone ashlar masonry blocks
     std::vector<uint8_t> stone(sz * sz * 4);
@@ -350,7 +349,7 @@ void Scene::CreateDefaultTextures(VulkanContext& ctx) {
             stone[o + 3] = 255;
         }
     }
-    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, stone.data(), sz, sz, true, "Tex_StoneBrick"));
+    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(stone.data(), sz, sz, true, "Tex_StoneBrick"));
 
     // Tex 5: 512x512 Sponza medieval woven fabric banner with gold trim & diamond motif
     std::vector<uint8_t> fabric(sz * sz * 4);
@@ -376,11 +375,11 @@ void Scene::CreateDefaultTextures(VulkanContext& ctx) {
             fabric[o + 3] = 255;
         }
     }
-    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, fabric.data(), sz, sz, true, "Tex_WovenBanner"));
+    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(fabric.data(), sz, sz, true, "Tex_WovenBanner"));
     CreateDummyPbrArraySet(ctx);
 }
 
-void Scene::CreateDummyPbrArraySet(VulkanContext& ctx) {
+void Scene::CreateDummyPbrArraySet(rhi::IRhiDevice& ctx) {
     if (mDummyPbrSet.valid) return;
     std::vector<uint8_t> white(4 * 4 * 4, 255);
     std::vector<uint8_t> flatNor(4 * 4 * 4, 255);
@@ -389,18 +388,18 @@ void Scene::CreateDummyPbrArraySet(VulkanContext& ctx) {
         flatNor[i * 4 + 0] = 128; flatNor[i * 4 + 1] = 128; flatNor[i * 4 + 2] = 255; flatNor[i * 4 + 3] = 255;
         defOrm[i * 4 + 0] = 255; defOrm[i * 4 + 1] = 128; defOrm[i * 4 + 2] = 0; defOrm[i * 4 + 3] = 255;
     }
-    mDummyPbrSet.albedoArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, {white.data()}, 4, 4, true, "PbrDummyAlbedo");
-    mDummyPbrSet.normalArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, {flatNor.data()}, 4, 4, false, "PbrDummyNormal");
-    mDummyPbrSet.ormArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, {defOrm.data()}, 4, 4, false, "PbrDummyOrm");
+    mDummyPbrSet.albedoArray = ctx.CreateTexture2DArrayFromRGBA8({white.data()}, 4, 4, true, "PbrDummyAlbedo");
+    mDummyPbrSet.normalArray = ctx.CreateTexture2DArrayFromRGBA8({flatNor.data()}, 4, 4, false, "PbrDummyNormal");
+    mDummyPbrSet.ormArray = ctx.CreateTexture2DArrayFromRGBA8({defOrm.data()}, 4, 4, false, "PbrDummyOrm");
     mDummyPbrSet.layerCount = 1;
     mDummyPbrSet.resolution = 4;
     mDummyPbrSet.valid = true;
 }
 
-void Scene::DestroyPbrArraySet(VulkanContext& ctx, PbrTextureArraySet& set) {
-    rhi::DestroyImage(ctx, set.albedoArray);
-    rhi::DestroyImage(ctx, set.normalArray);
-    rhi::DestroyImage(ctx, set.ormArray);
+void Scene::DestroyPbrArraySet(rhi::IRhiDevice& ctx, PbrTextureArraySet& set) {
+    ctx.DestroyTexture(set.albedoArray);
+    ctx.DestroyTexture(set.normalArray);
+    ctx.DestroyTexture(set.ormArray);
     set = PbrTextureArraySet{};
 }
 
@@ -543,7 +542,7 @@ void Scene::LoadPbrLabManifest() {
     }
 }
 
-bool Scene::EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode) {
+bool Scene::EnsurePbrModeLoaded(rhi::IRhiDevice& ctx, TextureCompressionMode mode) {
     int slotIdx = static_cast<int>(mode);
     if (slotIdx < 0 || slotIdx > 3) slotIdx = 0; // Phases 3-4 NTC modes fall back cleanly to Uncompressed until enabled
     if (mPbrModeSets[slotIdx].valid) return true;
@@ -561,10 +560,10 @@ bool Scene::EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode)
     PbrTextureArraySet& dst = mPbrModeSets[slotIdx];
     DestroyPbrArraySet(ctx, dst);
 
-    // Path 1: Native Mobile Hardware ASTC (.mnastc mipmapped blocks -> VK_FORMAT_ASTC_*_BLOCK)
+    // Path 1: Native Mobile Hardware ASTC (.mnastc mipmapped blocks -> rhi::Format::ASTC_*)
     if (isAstc && ctx.GetCaps().supportsAstcLdr) {
         std::vector<std::vector<uint8_t>> albFiles(layerCount), norFiles(layerCount), ormFiles(layerCount);
-        std::vector<std::vector<rhi::AstcMipLevelData>> albMips(layerCount), norMips(layerCount), ormMips(layerCount);
+        std::vector<std::vector<rhi::MipLevelUpload>> albMips(layerCount), norMips(layerCount), ormMips(layerCount);
         uint32_t w = 0, h = 0, bw = 0, bh = 0;
         bool srgbFlag = false;
         bool allLoaded = true;
@@ -592,9 +591,13 @@ bool Scene::EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode)
         }
 
         if (allLoaded && w > 0 && h > 0 && bw == blockDim && bh == blockDim) {
-            dst.albedoArray = rhi::CreateTexture2DArrayFromAstc(ctx, albMips, w, h, bw, bh, true, "TexLab_ASTC_Albedo");
-            dst.normalArray = rhi::CreateTexture2DArrayFromAstc(ctx, norMips, w, h, bw, bh, false, "TexLab_ASTC_Normal");
-            dst.ormArray = rhi::CreateTexture2DArrayFromAstc(ctx, ormMips, w, h, bw, bh, false, "TexLab_ASTC_ORM");
+            const rhi::Format srgbFmt = (bw == 4) ? rhi::Format::ASTC_4x4_Srgb
+                                      : ((bw == 6) ? rhi::Format::ASTC_6x6_Srgb : rhi::Format::ASTC_8x8_Srgb);
+            const rhi::Format linFmt  = (bw == 4) ? rhi::Format::ASTC_4x4_Unorm
+                                      : ((bw == 6) ? rhi::Format::ASTC_6x6_Unorm : rhi::Format::ASTC_8x8_Unorm);
+            dst.albedoArray = ctx.CreateTexture2DArrayCompressed(albMips, w, h, srgbFmt, "TexLab_ASTC_Albedo");
+            dst.normalArray = ctx.CreateTexture2DArrayCompressed(norMips, w, h, linFmt, "TexLab_ASTC_Normal");
+            dst.ormArray = ctx.CreateTexture2DArrayCompressed(ormMips, w, h, linFmt, "TexLab_ASTC_ORM");
             if (dst.albedoArray.IsValid() && dst.normalArray.IsValid() && dst.ormArray.IsValid()) {
                 dst.layerCount = layerCount;
                 dst.loadedFileCount = layerCount;
@@ -648,9 +651,9 @@ bool Scene::EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode)
         }
     }
 
-    dst.albedoArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, albPtrs, targetRes, targetRes, true, "TexLab_RGBA_Albedo");
-    dst.normalArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, norPtrs, targetRes, targetRes, false, "TexLab_RGBA_Normal");
-    dst.ormArray = rhi::CreateTexture2DArrayFromRGBA8(ctx, ormPtrs, targetRes, targetRes, false, "TexLab_RGBA_ORM");
+    dst.albedoArray = ctx.CreateTexture2DArrayFromRGBA8(albPtrs, targetRes, targetRes, true, "TexLab_RGBA_Albedo");
+    dst.normalArray = ctx.CreateTexture2DArrayFromRGBA8(norPtrs, targetRes, targetRes, false, "TexLab_RGBA_Normal");
+    dst.ormArray = ctx.CreateTexture2DArrayFromRGBA8(ormPtrs, targetRes, targetRes, false, "TexLab_RGBA_ORM");
     dst.layerCount = layerCount;
     dst.loadedFileCount = loadedCount;
     dst.resolution = targetRes;
@@ -667,7 +670,7 @@ bool Scene::EnsurePbrModeLoaded(VulkanContext& ctx, TextureCompressionMode mode)
     return dst.valid;
 }
 
-bool Scene::EnsureReferencePbrLoaded(VulkanContext& ctx) {
+bool Scene::EnsureReferencePbrLoaded(rhi::IRhiDevice& ctx) {
     if (mPreset != ScenePreset::TextureCompressionLab || mPbrLabMaterials.empty()) return false;
     if (mPbrModeSets[0].valid) return false;
     const bool ok = EnsurePbrModeLoaded(ctx, TextureCompressionMode::Uncompressed);
@@ -675,7 +678,7 @@ bool Scene::EnsureReferencePbrLoaded(VulkanContext& ctx) {
     return ok;
 }
 
-bool Scene::ReleaseReferencePbrIfUnused(VulkanContext& ctx) {
+bool Scene::ReleaseReferencePbrIfUnused(rhi::IRhiDevice& ctx) {
     if (mActiveTexMode == TextureCompressionMode::Uncompressed) return false;
     if (!mPbrModeSets[0].valid) return false;
     DestroyPbrArraySet(ctx, mPbrModeSets[0]);
@@ -773,9 +776,15 @@ void Scene::LogTexLabExecutionTrace() const {
     const uint32_t res = isAnyNtc ? ntc.decodedRes : GetActivePbrArraySet().resolution;
     const uint32_t mip = isAnyNtc ? ntc.targetMip : 0u;
     const char* tierId = isAnyNtc ? NtcBitrateTierId(ntc.bitrateTier) : "none";
-    MNR_LOG_INFO("MNR_EXEC_TRACE feature=ntc mode=%s tier=%s requested_backend=%s actual_backend=\"%s\" is_hw_npu=%d is_ext_rt=%d fp16=%d fast32=%d zero_copy=%d overlapped=%d mip=%u res=%u fell_back=%d loaded_mats=%u/%u budget_mode=%d raw_ref_resident=%d post_bake_released=%d has_stage_breakdown=%d has_stage_ts=%d disk_mib=%.2f active_latents_mib=%.2f cache_vram_mib=%.2f npu_slots_mib=%.2f ref_raw_mib=%.2f total_texlab_mib=%.2f peak_tmp_mib=%.2f asset_init_ms=%.2f wall_ms=%.2f dec_ms=%.2f mip_ms=%.2f enc_ms=%.2f gpu_overlap_ms=%.2f fallback_reason=\"%s\"",
+    const char* gfxBeStr = isAnyNtc ? rhi::BackendTypeName(ntc.graphicsBackend) : "unknown";
+    const char* execStr = isAnyNtc ? NeuralExecutorId(ntc.executor) : "none";
+    const char* actHwStr = isAnyNtc ? NeuralActualHardwareName(ntc.actualHardware) : "GPU";
+    MNR_LOG_INFO("MNR_EXEC_TRACE feature=ntc mode=%s tier=%s gfx_backend=%s executor=%s actual_hw=%s requested_backend=%s actual_backend=\"%s\" is_hw_npu=%d is_ext_rt=%d fp16=%d fast32=%d zero_copy=%d overlapped=%d mip=%u res=%u fell_back=%d loaded_mats=%u/%u budget_mode=%d raw_ref_resident=%d post_bake_released=%d has_stage_breakdown=%d has_stage_ts=%d disk_mib=%.2f active_latents_mib=%.2f cache_vram_mib=%.2f npu_slots_mib=%.2f ref_raw_mib=%.2f total_texlab_mib=%.2f peak_tmp_mib=%.2f asset_init_ms=%.2f wall_ms=%.2f dec_ms=%.2f mip_ms=%.2f enc_ms=%.2f gpu_overlap_ms=%.2f fallback_reason=\"%s\"",
                  modeId,
                  tierId,
+                 gfxBeStr,
+                 execStr,
+                 actHwStr,
                  reqBeStr,
                  actualBe.c_str(),
                  (isAnyNtc && ntc.usingHardwareNpu) ? 1 : 0,
@@ -808,7 +817,7 @@ void Scene::LogTexLabExecutionTrace() const {
                  fbReasonClean.c_str());
 }
 
-bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
+bool Scene::SwitchPbrCompressionMode(rhi::IRhiDevice& ctx,
                                      TextureCompressionMode mode,
                                      const NeuralRuntimeManager* runtimeMgr,
                                      NeuralJobScheduler* scheduler,
@@ -1015,7 +1024,7 @@ bool Scene::SwitchPbrCompressionMode(VulkanContext& ctx,
     return true;
 }
 
-bool Scene::ReloadNtcAssets(VulkanContext& ctx,
+bool Scene::ReloadNtcAssets(rhi::IRhiDevice& ctx,
                             const NeuralRuntimeManager* runtimeMgr,
                             NeuralJobScheduler* scheduler,
                             int ntcBackendPref,
@@ -1049,18 +1058,18 @@ bool Scene::ReloadNtcAssets(VulkanContext& ctx,
                                     budgetMode, keepRawReference, ntcTier);
 }
 
-uint32_t Scene::UploadMesh(VulkanContext& ctx, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices) {
+uint32_t Scene::UploadMesh(rhi::IRhiDevice& ctx, const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices) {
     GpuMesh mesh{};
     mesh.indexCount = static_cast<uint32_t>(indices.size());
-    mesh.vertexBuffer = rhi::CreateDeviceBufferWithData(
-        ctx, verts.data(), verts.size() * sizeof(Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "MeshVB");
-    mesh.indexBuffer = rhi::CreateDeviceBufferWithData(
-        ctx, indices.data(), indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, "MeshIB");
+    mesh.vertexBuffer = ctx.CreateBufferWithData(
+        verts.data(), verts.size() * sizeof(Vertex), rhi::BufferUsage::Vertex, "MeshVB");
+    mesh.indexBuffer = ctx.CreateBufferWithData(
+        indices.data(), indices.size() * sizeof(uint32_t), rhi::BufferUsage::Index, "MeshIB");
     mMeshes.push_back(mesh);
     return static_cast<uint32_t>(mMeshes.size() - 1);
 }
 
-void Scene::LoadPreset(VulkanContext& ctx, ScenePreset preset,
+void Scene::LoadPreset(rhi::IRhiDevice& ctx, ScenePreset preset,
                        bool texBudgetMode,
                        TextureCompressionMode initialTexMode,
                        bool needTexCompareRef) {
@@ -1093,7 +1102,7 @@ void Scene::LoadPreset(VulkanContext& ctx, ScenePreset preset,
     }
 }
 
-void Scene::BuildSubPixelStressScene(VulkanContext& ctx) {
+void Scene::BuildSubPixelStressScene(rhi::IRhiDevice& ctx) {
     Destroy(ctx);
     mSceneName = "SubPixelStress_NSS";
     mLightingProfile = 0.0f;
@@ -1249,7 +1258,7 @@ void Scene::BuildSubPixelStressScene(VulkanContext& ctx) {
     MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
 }
 
-void Scene::BuildCornellBoxScene(VulkanContext& ctx) {
+void Scene::BuildCornellBoxScene(rhi::IRhiDevice& ctx) {
     Destroy(ctx);
     mSceneName = "CornellBox_GI";
     mLightingProfile = 1.0f; // Indoor GI profile (ceiling area light + deep corners for NRC/GI research)
@@ -1374,7 +1383,7 @@ void Scene::BuildCornellBoxScene(VulkanContext& ctx) {
                  mSceneName.c_str(), mObjects.size(), mLightmapAtlasRes, mLightmapAtlasRes, tpm);
 }
 
-void Scene::BuildSponzaAtriumScene(VulkanContext& ctx) {
+void Scene::BuildSponzaAtriumScene(rhi::IRhiDevice& ctx) {
     Destroy(ctx);
     mSceneName = "SponzaAtrium_MultiLight";
     mLightingProfile = 2.0f; // Atrium directional sun + warm corridor bounce
@@ -1629,7 +1638,7 @@ void Scene::BuildSponzaAtriumScene(VulkanContext& ctx) {
                  mSceneName.c_str(), mObjects.size(), mLightmapAtlasRes, mLightmapAtlasRes, tpm);
 }
 
-void Scene::BuildMaterialGalleryScene(VulkanContext& ctx) {
+void Scene::BuildMaterialGalleryScene(rhi::IRhiDevice& ctx) {
     Destroy(ctx);
     mSceneName = "MaterialGallery_NTC";
     mLightingProfile = 0.0f;
@@ -1731,7 +1740,7 @@ void Scene::BuildMaterialGalleryScene(VulkanContext& ctx) {
     MNR_LOG_INFO("Loaded scene preset: %s (%zu objects)", mSceneName.c_str(), mObjects.size());
 }
 
-void Scene::BuildTextureCompressionLabScene(VulkanContext& ctx, bool texBudgetMode, bool preloadRawReference) {
+void Scene::BuildTextureCompressionLabScene(rhi::IRhiDevice& ctx, bool texBudgetMode, bool preloadRawReference) {
     Destroy(ctx);
     mPreset = ScenePreset::TextureCompressionLab;
     mTexBudgetMode = texBudgetMode;
@@ -1852,7 +1861,7 @@ void Scene::BuildTextureCompressionLabScene(VulkanContext& ctx, bool texBudgetMo
                  mSceneName.c_str(), mObjects.size(), matCount);
 }
 
-bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
+bool Scene::LoadGltf(rhi::IRhiDevice& ctx, const std::string& gltfPath) {
     std::vector<uint8_t> raw;
     if (!FileSystem::ReadBinary(gltfPath, raw) || raw.empty()) {
         MNR_LOG_ERROR("Cannot read glTF file: %s", gltfPath.c_str());
@@ -1880,7 +1889,7 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
     mLightingProfile = 0.0f;
     // Keep slot 0 white texture so custom glTF keeps up to (kMaxTextures - 1) custom texture slots
     std::vector<uint8_t> white(4 * 4 * 4, 255);
-    mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, white.data(), 4, 4, true, "Tex_White"));
+    mTextures.push_back(ctx.CreateTexture2DFromRGBA8(white.data(), 4, 4, true, "Tex_White"));
     CreateDummyPbrArraySet(ctx);
 
     std::vector<uint32_t> imgToTexIndex(data->images_count, 0);
@@ -1904,7 +1913,7 @@ bool Scene::LoadGltf(VulkanContext& ctx, const std::string& gltfPath) {
         }
         if (pixels && w > 0 && h > 0) {
             imgToTexIndex[i] = static_cast<uint32_t>(mTextures.size());
-            mTextures.push_back(rhi::CreateTexture2DFromRGBA8(ctx, pixels, static_cast<uint32_t>(w), static_cast<uint32_t>(h), true, "Tex_glTF"));
+            mTextures.push_back(ctx.CreateTexture2DFromRGBA8(pixels, static_cast<uint32_t>(w), static_cast<uint32_t>(h), true, "Tex_glTF"));
             stbi_image_free(pixels);
         }
     }
@@ -2105,14 +2114,14 @@ bool Scene::ExportGiLayoutJson(const std::string& jsonPath) const {
     return true;
 }
 
-void Scene::Destroy(VulkanContext& ctx) {
+void Scene::Destroy(rhi::IRhiDevice& ctx) {
     for (auto& m : mMeshes) {
-        rhi::DestroyBuffer(ctx, m.vertexBuffer);
-        rhi::DestroyBuffer(ctx, m.indexBuffer);
+        ctx.DestroyBuffer(m.vertexBuffer);
+        ctx.DestroyBuffer(m.indexBuffer);
     }
     mMeshes.clear();
     for (auto& t : mTextures) {
-        rhi::DestroyImage(ctx, t);
+        ctx.DestroyTexture(t);
     }
     mTextures.clear();
     DestroyPbrArraySet(ctx, mDummyPbrSet);
