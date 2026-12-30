@@ -224,9 +224,16 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
         ImGui::Text("| GPU %.2f ms | %.2fx", t.gpuTotalMs, settings.renderScale);
 
         ImGui::SameLine();
-        bool isSplit = (settings.debugView == DebugViewMode::SplitCompare);
+        const bool inGiLab = (settings.scenePreset == ScenePreset::DynamicGiLab && labControls != nullptr);
+        bool isSplit = inGiLab
+            ? (labControls->inspectMode == LabInspectMode::SplitDirectGi)
+            : (settings.debugView == DebugViewMode::SplitCompare);
         if (ImGui::Button(isSplit ? "Split: ON" : "Split")) {
-            settings.debugView = isSplit ? DebugViewMode::FinalComposite : DebugViewMode::SplitCompare;
+            if (inGiLab) {
+                labControls->inspectMode = isSplit ? LabInspectMode::LitFinal : LabInspectMode::SplitDirectGi;
+            } else {
+                settings.debugView = isSplit ? DebugViewMode::FinalComposite : DebugViewMode::SplitCompare;
+            }
         }
         ImGui::SameLine();
         if (ImGui::Button(settings.enableLoupe ? "Loupe: ON" : "Loupe")) {
@@ -240,19 +247,21 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
             settings.scenePreset = kBuiltInScenes[nextIdx].preset;
             settings.requestSceneSwitch = true;
         }
-        ImGui::SameLine();
-        if (settings.enableTod) {
-            char todBar[48];
-            int hh = static_cast<int>(settings.todHour);
-            int mm = static_cast<int>(std::round((settings.todHour - static_cast<float>(hh)) * 60.0f));
-            if (mm >= 60) { mm = 0; hh = (hh + 1) % 24; }
-            std::snprintf(todBar, sizeof(todBar), "TOD %02d:%02d%s", hh, mm, settings.todAutoAdvance ? " [Auto]" : "");
-            if (ImGui::Button(todBar)) {
-                settings.todAutoAdvance = !settings.todAutoAdvance;
-            }
-        } else {
-            if (ImGui::Button("TOD: OFF")) {
-                settings.enableTod = true;
+        if (!inGiLab) {
+            ImGui::SameLine();
+            if (settings.enableTod) {
+                char todBar[48];
+                int hh = static_cast<int>(settings.todHour);
+                int mm = static_cast<int>(std::round((settings.todHour - static_cast<float>(hh)) * 60.0f));
+                if (mm >= 60) { mm = 0; hh = (hh + 1) % 24; }
+                std::snprintf(todBar, sizeof(todBar), "TOD %02d:%02d%s", hh, mm, settings.todAutoAdvance ? " [Auto]" : "");
+                if (ImGui::Button(todBar)) {
+                    settings.todAutoAdvance = !settings.todAutoAdvance;
+                }
+            } else {
+                if (ImGui::Button("TOD: OFF")) {
+                    settings.enableTod = true;
+                }
             }
         }
     }
@@ -895,19 +904,59 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
                     ImGui::EndTabItem();
                 }
 
-                // ---------------- TAB 5: DYNAMIC GI LAB (M1-M3 Calibration) ----------------
-                if (labControls && settings.scenePreset == ScenePreset::DynamicGiLab && ImGui::BeginTabItem("GI Lab")) {
-                    const auto& allCases = GetSupportedLabCaseNames();
-                    int caseIdx = 0;
-                    for (size_t i = 0; i < allCases.size(); ++i) {
-                        if (allCases[i] == labControls->caseName) { caseIdx = static_cast<int>(i); break; }
+                // ---------------- TAB 5: DYNAMIC GI LAB (Streamlined Controls + Collapsed Research Drawer) ----------------
+                const bool isInLabNow = (labControls != nullptr && settings.scenePreset == ScenePreset::DynamicGiLab);
+                const ImGuiTabItemFlags labTabFlags = (!mWasInLabScene && isInLabNow) ? ImGuiTabItemFlags_SetSelected : 0;
+                if (isInLabNow && ImGui::BeginTabItem("GI Lab", nullptr, labTabFlags)) {
+                    auto pillBtn = [](const char* label, bool active) -> bool {
+                        if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.52f, 0.86f, 1.0f));
+                        const bool clicked = ImGui::Button(label);
+                        if (active) ImGui::PopStyleColor();
+                        return clicked;
+                    };
+
+                    // 1. GI Solver (3 clean one-tap pills)
+                    ImGui::TextDisabled("GI Solver");
+                    if (pillBtn("Off", labControls->solver == LabSolverMode::None))     labControls->solver = LabSolverMode::None;
+                    ImGui::SameLine();
+                    if (pillBtn("B3", labControls->solver == LabSolverMode::B3))        labControls->solver = LabSolverMode::B3;
+                    ImGui::SameLine();
+                    if (pillBtn("N3_GNN", labControls->solver == LabSolverMode::N3Gnn)) labControls->solver = LabSolverMode::N3Gnn;
+
+                    // 2. View Mode (4 clean one-tap pills)
+                    ImGui::TextDisabled("View");
+                    if (pillBtn("Final", labControls->inspectMode == LabInspectMode::LitFinal))           labControls->inspectMode = LabInspectMode::LitFinal;
+                    ImGui::SameLine();
+                    if (pillBtn("Direct", labControls->inspectMode == LabInspectMode::DirectD))           labControls->inspectMode = LabInspectMode::DirectD;
+                    ImGui::SameLine();
+                    if (pillBtn("GI Only", labControls->inspectMode == LabInspectMode::IndirectG))        labControls->inspectMode = LabInspectMode::IndirectG;
+                    ImGui::SameLine();
+                    if (pillBtn("Split", labControls->inspectMode == LabInspectMode::SplitDirectGi))      labControls->inspectMode = LabInspectMode::SplitDirectGi;
+                    if (labControls->inspectMode == LabInspectMode::SplitDirectGi) {
+                        ImGui::SliderFloat("Split Wipe", &settings.splitPosition, 0.0f, 1.0f);
                     }
-                    if (ImGui::BeginCombo("Case", labControls->caseName.c_str())) {
-                        for (size_t i = 0; i < allCases.size(); ++i) {
-                            bool sel = (static_cast<int>(i) == caseIdx);
-                            if (ImGui::Selectable(allCases[i].c_str(), sel)) {
-                                labControls->caseName = allCases[i];
+
+                    // 3. Curated Demo Presets (6 signature showcases instead of 22 raw benchmark IDs)
+                    struct QuickLabPreset { const char* id; const char* label; };
+                    static constexpr QuickLabPreset kQuickPresets[] = {
+                        {"door",     "Sliding Door"},
+                        {"color",    "Color Bleed (Red/Green)"},
+                        {"mix",      "Dual Light + Props"},
+                        {"spot",     "Spot Light"},
+                        {"maze",     "Maze Partition"},
+                        {"off-open", "Indirect Room (No Direct)"},
+                    };
+                    const char* curPresetLabel = labControls->caseName.c_str();
+                    for (const auto& qp : kQuickPresets) {
+                        if (labControls->caseName == qp.id) { curPresetLabel = qp.label; break; }
+                    }
+                    if (ImGui::BeginCombo("Demo", curPresetLabel)) {
+                        for (const auto& qp : kQuickPresets) {
+                            const bool sel = (labControls->caseName == qp.id);
+                            if (ImGui::Selectable(qp.label, sel)) {
+                                labControls->caseName = qp.id;
                                 labControls->manualOverride = false;
+                                labControls->playing = true;
                                 labControls->requestReset = true;
                             }
                             if (sel) ImGui::SetItemDefaultFocus();
@@ -915,77 +964,100 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
                         ImGui::EndCombo();
                     }
 
+                    // 4. Playback + Direct Door Slider + Free Camera
                     if (ImGui::Button(labControls->playing ? "Pause" : "Play")) {
                         labControls->playing = !labControls->playing;
+                        if (labControls->playing) labControls->manualOverride = false;
                     }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("-1")) { labControls->playing = false; labControls->requestStepDelta = -1; }
+                    if (ImGui::Button("Reset")) {
+                        labControls->requestReset = true;
+                    }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("+1")) { labControls->playing = false; labControls->requestStepDelta = +1; }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Reset")) { labControls->requestReset = true; }
+                    bool freeCam = !labControls->lockCamera;
+                    if (ImGui::Checkbox("Free Cam", &freeCam)) {
+                        labControls->lockCamera = !freeCam;
+                    }
 
-                    int lf = static_cast<int>(labControls->logicalFrame);
-                    if (ImGui::SliderInt("Frame", &lf, 0, static_cast<int>(LabControls::kSequenceLength - 1))) {
+                    float doorVal = labControls->manualOverride
+                        ? labControls->manualDoorOpen
+                        : (t.labState ? static_cast<float>(t.labState->doorOpen) : labControls->manualDoorOpen);
+                    if (ImGui::SliderFloat("Door Open", &doorVal, 0.0f, 1.0f, "%.2f")) {
+                        labControls->manualDoorOpen = doorVal;
+                        labControls->manualOverride = true;
                         labControls->playing = false;
-                        labControls->logicalFrame = static_cast<uint32_t>(std::clamp(lf, 0, static_cast<int>(LabControls::kSequenceLength - 1)));
                     }
-                    ImGui::Checkbox("Lock Camera", &labControls->lockCamera);
-                    ImGui::SameLine();
-                    ImGui::Checkbox("Cold History", &labControls->forceColdHistory);
-                    ImGui::Checkbox("Calibrate (Pure D)", &labControls->calibrateMode);
 
-                    if (ImGui::CollapsingHeader("Geometry & Lights (Manual)", ImGuiTreeNodeFlags_DefaultOpen)) {
-                        if (ImGui::SliderFloat("Door Open", &labControls->manualDoorOpen, 0.0f, 1.0f, "%.3f")) {
-                            labControls->manualOverride = true;
+                    ImGui::Separator();
+
+                    // 5. All Calibration / Debug / Benchmark Controls tucked cleanly into 1 collapsed drawer
+                    if (ImGui::CollapsingHeader("Advanced / Research")) {
+                        const auto& allCases = GetSupportedLabCaseNames();
+                        if (ImGui::BeginCombo("All Cases", labControls->caseName.c_str())) {
+                            for (const auto& cname : allCases) {
+                                const bool sel = (cname == labControls->caseName);
+                                if (ImGui::Selectable(cname.c_str(), sel)) {
+                                    labControls->caseName = cname;
+                                    labControls->manualOverride = false;
+                                    labControls->requestReset = true;
+                                }
+                                if (sel) ImGui::SetItemDefaultFocus();
+                            }
+                            ImGui::EndCombo();
+                        }
+
+                        int lf = static_cast<int>(labControls->logicalFrame);
+                        if (ImGui::SliderInt("Frame", &lf, 0, static_cast<int>(LabControls::kSequenceLength - 1))) {
                             labControls->playing = false;
+                            labControls->logicalFrame = static_cast<uint32_t>(std::clamp(lf, 0, static_cast<int>(LabControls::kSequenceLength - 1)));
                         }
-                        if (ImGui::Checkbox("Maze Partition (ID 21)", &labControls->manualPartition)) {
-                            labControls->manualOverride = true;
-                        }
-                        if (ImGui::Checkbox("L0 Exterior", &labControls->manualLight0Enabled)) {
-                            labControls->manualOverride = true;
-                        }
-                        if (labControls->manualLight0Enabled) {
-                            if (ImGui::SliderFloat("L0 Scale", &labControls->manualLight0Scale, 0.0f, 3.0f, "%.2f")) {
-                                labControls->manualOverride = true;
-                            }
-                            if (ImGui::DragFloat3("L0 Pos", &labControls->manualLight0Pos.x, 0.05f, -3.8f, 6.2f, "%.2f")) {
-                                labControls->manualOverride = true;
-                            }
-                        }
-                        if (ImGui::SmallButton("L0=0")) { labControls->manualOverride = true; labControls->manualLight0Scale = 0.0f; }
+                        if (ImGui::SmallButton("-1")) { labControls->playing = false; labControls->requestStepDelta = -1; }
                         ImGui::SameLine();
-                        if (ImGui::SmallButton("L0=1x")) { labControls->manualOverride = true; labControls->manualLight0Enabled = true; labControls->manualLight0Scale = 1.0f; }
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("L0=2x")) { labControls->manualOverride = true; labControls->manualLight0Enabled = true; labControls->manualLight0Scale = 2.0f; }
+                        if (ImGui::SmallButton("+1")) { labControls->playing = false; labControls->requestStepDelta = +1; }
                         ImGui::SameLine();
                         if (ImGui::SmallButton("Script Mode")) { labControls->manualOverride = false; }
-                    }
 
-                    if (ImGui::CollapsingHeader("Inspect & Capture", ImGuiTreeNodeFlags_DefaultOpen)) {
-                        const char* inspNames[] = {
-                            "Lit Linear rho*(D+G)", "Direct D (E/pi)", "Indirect G (Solver)",
-                            "Object ID (R32_Uint)", "World Normal", "Reversed-Z Depth", "Linear Albedo"
+                        if (labControls->solver != LabSolverMode::None) {
+                            int anc = static_cast<int>(labControls->giAnchorCount);
+                            if (ImGui::SliderInt("Live Anchors", &anc, 16, 256)) {
+                                labControls->giAnchorCount = static_cast<uint32_t>(std::clamp(anc, 16, 256));
+                            }
+                            ImGui::Checkbox("Per-Stage GI Timings", &labControls->giDetailTimings);
+                        }
+
+                        if (ImGui::Checkbox("Maze Partition", &labControls->manualPartition)) labControls->manualOverride = true;
+                        ImGui::SameLine();
+                        if (ImGui::Checkbox("L0 Light", &labControls->manualLight0Enabled)) labControls->manualOverride = true;
+                        if (labControls->manualLight0Enabled) {
+                            if (ImGui::SliderFloat("L0 Scale", &labControls->manualLight0Scale, 0.0f, 3.0f, "%.2f")) labControls->manualOverride = true;
+                            if (ImGui::DragFloat3("L0 Pos", &labControls->manualLight0Pos.x, 0.05f, -3.8f, 6.2f, "%.2f")) labControls->manualOverride = true;
+                        }
+
+                        const char* allInspNames[] = {
+                            "Final rho*(D+G)", "Direct D", "Indirect G",
+                            "Object ID", "World Normal", "Depth", "Albedo", "A/B Split"
                         };
                         int im = static_cast<int>(labControls->inspectMode);
-                        if (ImGui::Combo("Lab Inspect", &im, inspNames, 7)) {
-                            labControls->inspectMode = static_cast<LabInspectMode>(im);
+                        if (ImGui::Combo("Debug View", &im, allInspNames, 8)) {
+                            labControls->inspectMode = static_cast<LabInspectMode>(std::clamp(im, 0, 7));
                         }
-                        if (ImGui::Button("Capture Current Frame")) {
+                        ImGui::Checkbox("Calibrate (Pure D)", &labControls->calibrateMode);
+                        ImGui::SameLine();
+                        ImGui::Checkbox("Cold History", &labControls->forceColdHistory);
+
+                        if (ImGui::Button("Capture Frame")) {
                             labControls->requestCaptureFrame = true;
                         }
                         if (t.labState) {
-                            ImGui::TextDisabled("f=%u (prev=%u) u=%.3f objs=%zu lights=%zu",
-                                                t.labState->logicalFrame, t.labState->previousLogicalFrame,
-                                                t.labState->doorOpen, t.labState->objects.size(), t.labState->lights.size());
-                            ImGui::TextDisabled("worldKey=0x%016llx solver=%s",
-                                                static_cast<unsigned long long>(t.labState->worldKey),
-                                                LabSolverName(t.labState->solver));
+                            ImGui::TextDisabled("f=%u u=%.2f objs=%zu lights=%zu key=0x%08llx",
+                                                t.labState->logicalFrame, t.labState->doorOpen,
+                                                t.labState->objects.size(), t.labState->lights.size(),
+                                                static_cast<unsigned long long>(t.labState->worldKey & 0xFFFFFFFFull));
                         }
                     }
                     ImGui::EndTabItem();
                 }
+                mWasInLabScene = isInLabNow;
 
                 // ---------------- TAB 6: PLUGGABLE RESEARCH MODULES & MEMORY LEDGER ----------------
                 if (modules && !modules->GetModules().empty() && ImGui::BeginTabItem("Modules")) {
@@ -1026,13 +1098,26 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
         mWindowRects.push_back({drawerPos.x, drawerPos.y, drawerPos.x + drawerSize.x, drawerPos.y + drawerSize.y});
         ImGui::End();
     }
+    if (settings.scenePreset != ScenePreset::DynamicGiLab || labControls == nullptr) {
+        mWasInLabScene = false;
+    }
 
     // =========================================================================
     // 3. Viewport Overlays (A/B Split Badges, Loupe Caption, Mobile Virtual Joystick)
     // =========================================================================
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
 
+    const bool labSplitActive = (settings.scenePreset == ScenePreset::DynamicGiLab && labControls != nullptr &&
+                                 labControls->inspectMode == LabInspectMode::SplitDirectGi);
+
     auto getCompareLabels = [&](const char*& outLeft, const char*& outRight) {
+        if (labSplitActive) {
+            outLeft = "Direct Only";
+            outRight = (labControls->solver == LabSolverMode::N3Gnn)
+                           ? "Direct + N3_GNN GI"
+                           : (labControls->solver == LabSolverMode::B3 ? "Direct + B3 GI" : "Direct Only (GI Off)");
+            return;
+        }
         const bool texCompare = t.texLab.active &&
                                 (settings.texCompressionMode != TextureCompressionMode::Uncompressed);
         const bool giSplitActive = !texCompare && settings.giShowBaselineSplit &&
@@ -1066,7 +1151,7 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
         }
     };
 
-    if (settings.debugView == DebugViewMode::SplitCompare) {
+    if (settings.debugView == DebugViewMode::SplitCompare || labSplitActive) {
         const float splitX = w * settings.splitPosition;
         const float yTop = pad + barSize.y + 8.0f * mUiScale;
 

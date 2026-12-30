@@ -108,21 +108,42 @@ void FramePerfRecorder::RecordFrame(uint64_t frameNumber,
     s.gpuSpanMs = profiler.GetLastFrameGpuSpanMs();
     s.gpuTopSumMs = profiler.GetLastFrameGpuMs();
 
-    static constexpr const char* kStageNames[10] = {
+    static constexpr const char* kTransportStageNames[10] = {
         "LabTransport/Grid", "LabTransport/Rsm", "LabTransport/Flux",
         "LabTransport/Vpl", "LabTransport/Cluster", "LabTransport/Features",
         "LabTransport/Edges", "LabTransport/P1", "LabTransport/P2", "LabTransport/Resolve"
+    };
+    static constexpr const char* kGiSharedStageNames[10] = {
+        "LabGi/Grid", "LabGi/Rsm", "LabGi/Flux",
+        "LabGi/Vpl", "LabGi/Cluster", "LabGi/Features",
+        "LabGi/Edges", "LabGi/P1", "LabGi/P2", "LabGi/Resolve"
+    };
+    static constexpr const char* kGiExtraStageNames[8] = {
+        "LabGi/GnnNode", "LabGi/GnnEdge", "LabGi/GnnLift", "LabGi/GnnHop1",
+        "LabGi/GnnReadout", "LabGi/GnnResolve", "LabGi/Reconstruct", "LabGi/Composite"
     };
     for (const auto& pt : profiler.GetLastTimings()) {
         if (pt.name == "LabDirectPass (Calibrated D + ID)") {
             s.labDirectMs = pt.gpuMs;
         } else if (pt.name == "LabTransport") {
             s.labTransportMs = pt.gpuMs;
+        } else if (pt.name == "LabGiSolver (Dynamic GI)") {
+            s.labGiMs = pt.gpuMs;
         } else {
+            bool matched = false;
             for (int si = 0; si < 10; ++si) {
-                if (pt.name == kStageNames[si]) {
-                    s.stageMs[si] = pt.gpuMs;
+                if (pt.name == kTransportStageNames[si] || pt.name == kGiSharedStageNames[si]) {
+                    s.stageMs[si] += pt.gpuMs;
+                    matched = true;
                     break;
+                }
+            }
+            if (!matched) {
+                for (int gi = 0; gi < 8; ++gi) {
+                    if (pt.name == kGiExtraStageNames[gi]) {
+                        s.giStageMs[gi] += pt.gpuMs;
+                        break;
+                    }
                 }
             }
         }
@@ -139,27 +160,32 @@ bool FramePerfRecorder::Flush() {
     if (mFlushed) return !mWriteFailed;
 
     std::string out;
-    out.reserve(mSamples.size() * 140 + 512);
-    char hdr[512];
+    out.reserve(mSamples.size() * 220 + 640);
+    char hdr[640];
     std::snprintf(hdr, sizeof(hdr),
                   "# mode=%s detail=%d res=%ux%u->%ux%u bufferBytes=%llu\n"
                   "frame,cpu_ms,gpu_valid,gpu_sample_frame,gpu_span_ms,gpu_top_sum_ms,lab_direct_ms,lab_transport_ms,"
-                  "grid_ms,rsm_ms,flux_ms,vpl_ms,cluster_ms,features_ms,edges_ms,p1_ms,p2_ms,resolve_ms\n",
+                  "grid_ms,rsm_ms,flux_ms,vpl_ms,cluster_ms,features_ms,edges_ms,p1_ms,p2_ms,resolve_ms,"
+                  "lab_gi_ms,gnn_node_ms,gnn_edge_ms,gnn_lift_ms,gnn_hop1_ms,gnn_readout_ms,gnn_resolve_ms,reconstruct_ms,composite_ms\n",
                   mConfig.modeName.c_str(), mConfig.detail ? 1 : 0,
                   mLastRenderExtent.width, mLastRenderExtent.height,
                   mLastDisplayExtent.width, mLastDisplayExtent.height,
                   static_cast<unsigned long long>(mLastBufferBytes));
     out += hdr;
 
-    char row[512];
+    char row[640];
     for (const auto& s : mSamples) {
         std::snprintf(row, sizeof(row),
-                      "%llu,%.4f,%u,%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+                      "%llu,%.4f,%u,%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
+                      "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
                       static_cast<unsigned long long>(s.frame), s.cpuMs, static_cast<unsigned>(s.gpuValid),
                       static_cast<unsigned long long>(s.gpuSampleFrame),
                       s.gpuSpanMs, s.gpuTopSumMs, s.labDirectMs, s.labTransportMs,
                       s.stageMs[0], s.stageMs[1], s.stageMs[2], s.stageMs[3], s.stageMs[4],
-                      s.stageMs[5], s.stageMs[6], s.stageMs[7], s.stageMs[8], s.stageMs[9]);
+                      s.stageMs[5], s.stageMs[6], s.stageMs[7], s.stageMs[8], s.stageMs[9],
+                      s.labGiMs,
+                      s.giStageMs[0], s.giStageMs[1], s.giStageMs[2], s.giStageMs[3],
+                      s.giStageMs[4], s.giStageMs[5], s.giStageMs[6], s.giStageMs[7]);
         out += row;
     }
 

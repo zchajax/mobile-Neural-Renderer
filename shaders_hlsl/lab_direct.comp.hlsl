@@ -22,7 +22,7 @@ MNR_BIND(4, 0) cbuffer LabDirectUbo {
     float4x4 invViewProj;
     float4   renderSizeInvSize; // xy = renderExtent, zw = 1 / renderExtent
     uint4    countsAndMode;     // x = objectCount, y = lightCount, z = inspectMode, w = useExactAlbedoById
-    float4   params;            // x = originEps, y = segmentEndEps, z = nearPlane, w = farPlane
+    float4   params;            // x = originEps, y = segmentEndEps, z = splitPosition, w = farPlane
 };
 
 MNR_BIND(5, 0) StructuredBuffer<LabObjectGpu> uObjects;
@@ -180,6 +180,14 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID) {
     else if (inspectMode == 4u) disp = N * 0.5 + 0.5;
     else if (inspectMode == 5u) disp = float3(clamp(depth * 8.0, 0.0, 1.0), clamp(depth * 8.0, 0.0, 1.0), clamp(depth * 8.0, 0.0, 1.0));
     else if (inspectMode == 6u) disp = rho;
+    else if (inspectMode == 7u) {
+        // A/B Split divider (G == 0 when solver == none, so both halves show rho * D with yellow divider)
+        float u = (float(px.x) + 0.5) * renderSizeInvSize.z;
+        float splitX = clamp(params.z, 0.0, 1.0);
+        if (abs(u - splitX) < renderSizeInvSize.z * 1.5) {
+            disp = float3(1.0, 0.85, 0.25);
+        }
+    }
 
     uOutSceneColor[px] = float4(disp, 1.0);
 }

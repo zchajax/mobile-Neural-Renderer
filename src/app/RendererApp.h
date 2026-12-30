@@ -32,6 +32,7 @@ class ShadowMapPass;
 class TexCompareRefPass;
 class GBufferPbrPass;
 class LabDirectPass;
+class LabGiSolverPass;
 class GtaoPass;
 class NeuralGiPass;
 class IblPass;
@@ -64,6 +65,8 @@ struct AppConfig {
     bool labTransportDetail = false;
     std::string labPerfCsvPath;
     uint32_t labPerfMaxFrames = 0;
+    std::string labGnnWeightsPath;
+    std::string labGnnDumpPath;
     std::string labDumpDir;
     std::vector<uint32_t> labCaptureFrames;
     bool labFixedSingleFrame = false;
@@ -92,6 +95,7 @@ public:
     bool DumpDataset(const std::string& outputDir);
     bool SaveScreenshot(const std::string& pngPath);
     bool FinalizeLabCapture();
+    bool FinalizeLabGnnDump();
     bool FlushLabPerfCsv();
     bool HasLabCaptureError() const { return mLabCaptureFailed; }
     bool HasLabPerfError() const { return mPerfRecorder.HasWriteError(); }
@@ -141,6 +145,7 @@ private:
     TexCompareRefPass* mTexCompareRefPass = nullptr;
     GBufferPbrPass* mGBufferPass = nullptr;
     LabDirectPass* mLabDirectPass = nullptr;
+    LabGiSolverPass* mLabGiSolverPass = nullptr;
     LabTransportPass* mLabTransportPass = nullptr;
     GtaoPass* mGtaoPass = nullptr;
     NeuralGiPass* mGiPass = nullptr;
@@ -190,12 +195,15 @@ private:
     LabState mLabCurrState;
     LabState mLabPrevState;
     bool mHasLabPrevState = false;
+    double mLabAnimAccumSec = 0.0;
     bool mInLabMode = false;
     bool mHasSavedPreLabSettings = false;
     RenderSettings mSavedPreLabSettings;
     LabFrozenFrameMeta mLastLabFrozenMeta;
     bool mHasLabFrozenMeta = false;
     std::string mLabDumpDir;
+    std::string mLabGnnWeightsPath;
+    std::string mLabGnnDumpPath;
     std::unordered_set<uint32_t> mLabCaptureFrameSet;
     bool mLabFixedSingleFrame = false;
     std::string mLabCliSummary;

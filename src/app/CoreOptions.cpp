@@ -310,13 +310,29 @@ void RegisterRuntimeOptions(OptionRegistry& reg, RenderSettings& s, LabControls&
         [&lab](const std::string& raw, std::string& err) -> bool {
             LabSolverMode sm = LabSolverMode::None;
             if (!ParseLabSolverName(raw, sm)) {
-                err = "unknown lab solver '" + raw + "' (valid: none)";
+                err = "unknown lab solver '" + raw + "' (valid: none, b3, n3_gnn)";
                 return false;
             }
             lab.solver = sm;
             return true;
         },
-        "DynamicGI_Lab GI solver (none)", "--lab-solver", "lab_solver");
+        "DynamicGI_Lab GI solver (none|b3|n3_gnn)", "--lab-solver", "lab_solver");
+    reg.AddAction(
+        "DynamicGI_Lab", "lab.inspect",
+        [&lab](const std::string& raw, std::string& err) -> bool {
+            LabInspectMode im = LabInspectMode::LitFinal;
+            if (!ParseLabInspectName(raw, im)) {
+                err = "unknown lab inspect mode '" + raw + "' (valid: final, direct, indirect, id, normal, depth, albedo, split)";
+                return false;
+            }
+            lab.inspectMode = im;
+            return true;
+        },
+        "DynamicGI_Lab inspect mode (final|direct|indirect|id|normal|depth|albedo|split)", "--lab-inspect", "lab_inspect");
+    reg.AddUInt32("DynamicGI_Lab", "lab.gi_anchors", &lab.giAnchorCount, 16u, 256u,
+                  "DynamicGI_Lab live surface anchor count [16..256]", "--lab-gi-anchors", "lab_gi_anchors");
+    reg.AddBool("DynamicGI_Lab", "lab.gi_detail", &lab.giDetailTimings,
+                "Emit per-stage GPU timestamps inside LabGiSolverPass", "--lab-gi-detail", "lab_gi_detail", true, true);
 }
 
 void RegisterLaunchOptions(OptionRegistry& reg,
@@ -542,7 +558,38 @@ void RegisterLaunchOptions(OptionRegistry& reg,
     reg.AddUInt32("DynamicGI_Lab", "lab.perf_frames", &cfg.labPerfMaxFrames, 1u, 200000u,
                   "Auto-flush perf CSV after N frames (1..200000)", "", "lab_perf_frames", true);
 
+    reg.AddAction(
+        "DynamicGI_Lab", "lab.gnn_weights",
+        [&cfg, policy](const std::string& raw, std::string& err) -> bool {
+            if (policy.isAndroid) {
+                if (policy.androidExternalDataDir.empty() || !IsSafeAndroidLocalFilename(raw, ".mnrw")) {
+                    err = "Android lab_gnn_weights requires non-empty externalDataPath and a safe local *.mnrw filename";
+                    return false;
+                }
+                cfg.labGnnWeightsPath = FileSystem::JoinPath(policy.androidExternalDataDir, raw);
+                return true;
+            }
+            if (raw.empty() || raw.rfind("--", 0) == 0) {
+                err = "--lab-gnn-weights requires a .mnrw file path";
+                return false;
+            }
+            cfg.labGnnWeightsPath = raw;
+            return true;
+        },
+        "Override ZeroConservingAnchorGNN_2h .mnrw weight file", "--lab-gnn-weights", "lab_gnn_weights", false, "", true);
+
     if (!policy.isAndroid) {
+        reg.AddString(
+            "DynamicGI_Lab", "lab.gnn_dump", &cfg.labGnnDumpPath,
+            "Write MNRGNN01 GPU parity dump for LabGiSolverPass after final frame",
+            "--lab-gnn-dump", "", true,
+            [](const std::string& raw, std::string& err) -> bool {
+                if (raw.empty() || raw.rfind("--", 0) == 0) {
+                    err = "--lab-gnn-dump requires an output file path";
+                    return false;
+                }
+                return true;
+            });
         reg.AddString(
             "DynamicGI_Lab", "lab.dump", &cfg.labDumpDir,
             "Write DynamicGI_Lab run directory (manifest.json + frames/)",
@@ -635,6 +682,10 @@ bool ValidateLaunchConfig(AppConfig& cfg,
             outError = "lab_transport_detail requires lab_transport inputs|b3.";
             return false;
         }
+        if (cfg.labTransportMode != LabTransportMode::Off && cfg.initialLabControls.solver != LabSolverMode::None) {
+            outError = "lab_transport cannot be combined with lab_solver b3|n3_gnn.";
+            return false;
+        }
     }
 
     if (!cfg.labPerfCsvPath.empty() && (!lab || !cfg.labDumpDir.empty())) {
@@ -644,6 +695,11 @@ bool ValidateLaunchConfig(AppConfig& cfg,
 
     if (reg.WasSet("lab.perf_frames") && cfg.labPerfCsvPath.empty()) {
         outError = "lab_perf_frames requires lab_perf_csv.";
+        return false;
+    }
+
+    if (!cfg.labGnnDumpPath.empty() && (!lab || cfg.initialLabControls.solver == LabSolverMode::None)) {
+        outError = "--lab-gnn-dump requires --scene gilab and --lab-solver b3|n3_gnn.";
         return false;
     }
 
@@ -758,6 +814,25 @@ bool RunCoreInfraSelfTest(std::string* outReport) {
               cValid.labSnapshotPath == "/data/ext/valid.mnrgi" &&
               cValid.labPerfCsvPath == "/data/ext/out.csv",
               "Android accepts safe local set.lab.snapshot & set.lab.perf_csv");
+
+        // Fail-closed: lab_transport cannot be combined with lab_solver b3|n3_gnn
+        {
+            AppConfig cClash{};
+            LaunchExtras lxClash{};
+            OptionRegistry rClash;
+            RegisterRuntimeOptions(rClash, cClash.initialSettings, cClash.initialLabControls);
+            RegisterLaunchOptions(rClash, cClash, lxClash, {false, ""});
+            const char* clashArgv[] = {
+                "mnr", "--scene", "gilab", "--lab-snapshot", "x.mnrgi",
+                "--lab-transport", "b3", "--lab-solver", "n3_gnn"
+            };
+            std::vector<std::pair<std::string, std::string>> defClash;
+            bool helpClash = false;
+            std::string eClash;
+            const bool parsed = rClash.ParseCliArgv(9, clashArgv, defClash, helpClash, eClash, false);
+            const bool validated = parsed && ValidateLaunchConfig(cClash, lxClash, rClash, false, eClash);
+            check(!validated, "ValidateLaunchConfig rejects combining --lab-transport with --lab-solver");
+        }
 
         // Registration-order precedence for set.* (quality runs before gtao.half_res; tex.split runs before debug.view)
         AppConfig cPrec{};

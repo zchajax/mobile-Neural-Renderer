@@ -8,13 +8,6 @@
 
 namespace mnr {
 
-struct LabAnchor {
-    glm::dvec3 position{0.0};
-    glm::dvec3 normal{0.0};
-    uint32_t surfaceObjectId = 0;
-    double area = 0.0; // Exposed surface area represented by this anchor, in m^2.
-};
-
 struct LabSnapshot {
     LabState state; // Scoring queries are state.probes, separate from propagation anchors.
     std::vector<LabAnchor> anchors;

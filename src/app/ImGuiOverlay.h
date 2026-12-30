@@ -126,6 +126,7 @@ private:
     bool mIsMobileUi = false;
     bool mDrawerOpen = true; // Starts open on Desktop, collapsed on Mobile (opened via compact top HUD bar)
     bool mRequestClearFocus = false;
+    bool mWasInLabScene = false;
     float mUiScale = 1.0f;
     std::vector<UiRect> mWindowRects;
 };

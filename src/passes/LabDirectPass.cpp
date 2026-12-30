@@ -1,6 +1,7 @@
 #include "passes/LabDirectPass.h"
 #include "core/Log.h"
 #include "render_graph/DebugViewRegistry.h"
+#include "render_graph/ResourceBlackboard.h"
 #include "scene/Camera.h"
 #include "scene/Scene.h"
 
@@ -350,7 +351,8 @@ void LabDirectPass::Execute(FrameContext& fc) {
             static_cast<uint32_t>(mInspectMode),
             mUseExactAlbedoById ? 1u : 0u);
         // Tight FP32 ray offsets matching Section 4.4 (origin offset = 1e-4 m, segment end eps = 1e-4 m)
-        ubo.params = glm::vec4(1e-4f, 1e-4f, fc.camera->GetNearPlane(), fc.camera->GetFarPlane());
+        const float splitPos = fc.settings ? std::clamp(fc.settings->splitPosition, 0.0f, 1.0f) : 0.5f;
+        ubo.params = glm::vec4(1e-4f, 1e-4f, splitPos, fc.camera->GetFarPlane());
         std::memcpy(compFrame, &ubo, sizeof(ubo));
         device.FlushMappedBuffer(mCompUbos[fi], 0, sizeof(ubo));
 
@@ -368,11 +370,18 @@ void LabDirectPass::Execute(FrameContext& fc) {
         cmd.BindGroup(0, mCompGroups[fi]);
         cmd.Dispatch((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
 
-        // Transition outputs to ShaderRead so CompositePass & readbacks see completed compute writes
+        // Transition outputs to ShaderRead so CompositePass, LabGiSolverPass & readbacks see completed compute writes
         cmd.TransitionTexture(targets.sceneColor, rhi::ResourceState::ShaderRead);
         cmd.TransitionTexture(mLabDirect, rhi::ResourceState::ShaderRead);
         cmd.TransitionTexture(mLabIndirect, rhi::ResourceState::ShaderRead);
         cmd.TransitionTexture(mLabLitLinear, rhi::ResourceState::ShaderRead);
+
+        if (fc.blackboard) {
+            fc.blackboard->PublishTexture("Lab.ObjectId", mObjectIdTex);
+            fc.blackboard->PublishTexture("Lab.Direct", mLabDirect);
+            fc.blackboard->PublishTexture("Lab.Indirect", mLabIndirect);
+            fc.blackboard->PublishTexture("Lab.LitLinear", mLabLitLinear);
+        }
 
         if (fc.debugViews) {
             fc.debugViews->Publish("Lab / Direct D", mLabDirect, DebugVizMode::HdrTonemap, 1.0f);

@@ -260,6 +260,52 @@ class CaptureTests(unittest.TestCase):
         write_bytes_atomic(folder / "depth.pfm", b"Pf\n9 7\nnan\n" + bytes(7*9*4))
         self.assertRaisesRegex(ValueError, "scale", capture_check.check_run, self.root, CPU)
 
+    def test_m8_solver_prediction_and_gnn_weights_abi(self):
+        # Verify M8 solvers ("b3", "n3_gnn") require hasPrediction=True and valid predictedG on visible probes,
+        # while rejecting mismatched hasPrediction or non-finite/negative predictedG.
+        for solver in ("b3", "n3_gnn"):
+            sub = self.root / f"run_{solver}"
+            m = _fixture(sub, count=1)
+            folder = sub / m["frames"][0]["dir"]
+            st = load_state(folder / "state.json")
+            pd = json.loads((folder / "probes.json").read_text())
+            m["solver"] = st["solver"] = pd["solver"] = solver
+            m["hasPrediction"] = st["hasPrediction"] = pd["hasPrediction"] = True
+            pd["probes"][0]["predictedG"] = [0.05, 0.10, 0.15]
+            write_json_atomic(sub / "manifest.json", m)
+            write_json_atomic(folder / "state.json", st)
+            write_json_atomic(folder / "probes.json", pd)
+            validate_state(st)
+            self.assertEqual(load_manifest(sub)["solver"], solver)
+
+            # Fail-closed: solver != none with hasPrediction=False must fail
+            bad_st = dict(st, hasPrediction=False)
+            self.assertRaisesRegex(ValueError, "unsupported solver/prediction", validate_state, bad_st)
+
+            # Fail-closed: negative or NaN predictedG in probes.json must fail capture_check
+            for bad_val in ([-0.01, 0.0, 0.0], [float("nan"), 0.0, 0.0], None):
+                bad_pd = deepcopy(pd)
+                bad_pd["probes"][0]["predictedG"] = bad_val
+                (folder / "probes.json").write_text(json.dumps(bad_pd), encoding="utf-8")
+                self.assertRaises(ValueError, capture_check.check_run, sub, CPU)
+            write_json_atomic(folder / "probes.json", pd)
+
+        # Verify shipped default_lab_gnn_2h.mnrw matches the canonical 28-tensor FP32 ABI
+        from .export_lab_gnn_weights import CANONICAL_GNN_2H_SPEC, TOTAL_GNN_2H_FLOATS
+        from python.mnr_format import load_mnrw
+        weights_path = Path(__file__).resolve().parents[2] / "assets" / "weights" / "default_lab_gnn_2h.mnrw"
+        self.assertTrue(weights_path.is_file(), f"Missing shipped M8 GNN weights: {weights_path}")
+        loaded = load_mnrw(str(weights_path))
+        self.assertEqual(len(loaded), len(CANONICAL_GNN_2H_SPEC))
+        total_floats = 0
+        for name, shape, _ in CANONICAL_GNN_2H_SPEC:
+            self.assertIn(name, loaded)
+            arr = np.asarray(loaded[name], dtype=np.float32)
+            self.assertEqual(arr.size, int(np.prod(shape)))
+            self.assertTrue(np.isfinite(arr).all(), f"Non-finite weights in {name}")
+            total_floats += arr.size
+        self.assertEqual(total_floats, TOTAL_GNN_2H_FLOATS)
+
 
 if __name__ == "__main__":
     unittest.main()

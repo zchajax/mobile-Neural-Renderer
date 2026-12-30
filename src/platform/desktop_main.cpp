@@ -420,6 +420,11 @@ int main(int argc, char** argv) {
             exitOk = false;
         }
     }
+    if (exitOk && !cfg.labGnnDumpPath.empty()) {
+        if (!app.FinalizeLabGnnDump()) {
+            exitOk = false;
+        }
+    }
     if (exitOk && !cfg.labPerfCsvPath.empty()) {
         if (!app.FlushLabPerfCsv()) {
             exitOk = false;

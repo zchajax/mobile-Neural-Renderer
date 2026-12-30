@@ -55,7 +55,7 @@ private:
 };
 
 // Reusable per-frame CSV performance recorder (owns sample buffering, atomic write, and fail-closed error state).
-// Preserves the exact M6-B LabTransport 18-column schema while isolating CSV I/O out of RendererApp.
+// Preserves the original M6-B 18-column prefix and appends M8 LabGiSolver per-stage columns.
 class FramePerfRecorder {
 public:
     struct Config {
@@ -75,6 +75,8 @@ public:
         float labDirectMs = 0.0f;
         float labTransportMs = 0.0f;
         std::array<float, 10> stageMs{};
+        float labGiMs = 0.0f;
+        std::array<float, 8> giStageMs{}; // gnn_node..gnn_resolve, reconstruct, composite
     };
 
     void Reset(const Config& cfg);

@@ -217,7 +217,9 @@ def _run_identity(doc: Dict) -> int:
     _name(doc.get("case"), "case")
     _name(doc.get("layoutVersion"), "layoutVersion")
     _uint(doc.get("worldSeed"), "worldSeed")
-    _require(doc.get("solver") == "none" and doc.get("hasPrediction") is False, "unsupported solver/prediction")
+    _require(doc.get("solver") in ("none", "b3", "n3_gnn") and
+             doc.get("hasPrediction") is (doc.get("solver") != "none"),
+             "unsupported solver/prediction")
     _require(type(doc.get("calibrateMode")) is bool, "invalid calibrateMode")
     _require(doc.get("units") == "linear_rgb_irradiance_over_pi_before_receiver_albedo" and
              doc.get("albedoSource") in ("exact_object_id_material", "gbuffer_r8g8b8a8_unorm"),
@@ -477,10 +479,14 @@ def load_probes(path: Path, state: Dict, entry: Dict) -> Dict:
         _require(isinstance(vis, list) and len(vis) == len(state["lights"]) and all(type(v) is bool for v in vis),
                  f"{path}: invalid lightVisible")
         _vector(pr, "projectedUv", 2)
-        _require(type(pr.get("inFrustum")) is bool and pr.get("predictedG", False) is None, f"{path}: bad probe flags")
+        _require(type(pr.get("inFrustum")) is bool, f"{path}: bad probe flags")
         status = pr.get("rasterVisibility")
         _require(status in (("visible", "not_visible") if entry["hasImages"] else ("not_captured",)),
                  f"{path}: invalid rasterVisibility")
+        if state.get("hasPrediction") and status == "visible":
+            _require((_vector(pr, "predictedG") >= 0).all(), f"{path}: invalid predictedG")
+        else:
+            _require(pr.get("predictedG", False) is None, f"{path}: unexpected predictedG")
         pixel = pr.get("rasterPixel", False)
         if status == "visible":
             _require(pr["inFrustum"] and isinstance(pixel, list) and len(pixel) == 2 and

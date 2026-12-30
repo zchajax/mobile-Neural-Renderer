@@ -9,6 +9,7 @@
 #include "passes/GtaoPass.h"
 #include "passes/IblPass.h"
 #include "passes/LabDirectPass.h"
+#include "passes/LabGiSolverPass.h"
 #include "passes/LabTransportPass.h"
 #include "passes/NeuralGiPass.h"
 #include "passes/NeuralMaterialMlpPass.h"
@@ -43,6 +44,8 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mSettings = config.initialSettings;
     mLabControls = config.initialLabControls;
     mLabDumpDir = config.labDumpDir;
+    mLabGnnWeightsPath = config.labGnnWeightsPath;
+    mLabGnnDumpPath = config.labGnnDumpPath;
     mLabFixedSingleFrame = config.labFixedSingleFrame;
     mLabCliSummary = config.labCliSummary;
     mLabCaptureFrameSet.clear();
@@ -55,12 +58,10 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mHasLabFrozenMeta = false;
     mLabSnapshot.reset();
     mLabTransportPass = nullptr;
+    mLabGiSolverPass = nullptr;
     mLabTransportMode = config.labTransportMode;
     mLabTransportDetail = config.labTransportDetail;
     mLabTransportReadback = (mLabTransportMode != LabTransportMode::Off) && !mLabDumpDir.empty();
-    const char* trModeName = (mLabTransportMode == LabTransportMode::B3) ? "b3"
-                           : (mLabTransportMode == LabTransportMode::Inputs) ? "inputs" : "off";
-    mPerfRecorder.Reset({config.labPerfCsvPath, config.labPerfMaxFrames, trModeName, mLabTransportDetail});
     mTelemetry.ResetFrame();
     mDebugViews = DebugViewRegistry{};
     mModules.Clear();
@@ -96,6 +97,11 @@ bool RendererApp::Initialize(const AppConfig& config) {
             return false;
         }
     }
+    const char* trModeName = (mLabTransportMode == LabTransportMode::B3) ? "b3"
+                           : (mLabTransportMode == LabTransportMode::Inputs) ? "inputs"
+                           : (mLabControls.solver != LabSolverMode::None ? LabSolverName(mLabControls.solver) : "off");
+    const bool perfDetail = mLabTransportDetail || mLabControls.giDetailTimings;
+    mPerfRecorder.Reset({config.labPerfCsvPath, config.labPerfMaxFrames, trModeName, perfDetail});
     if (!config.labSnapshotPath.empty()) {
         if (mSettings.scenePreset != ScenePreset::DynamicGiLab || !config.gltfPath.empty()) return false;
         mLabSnapshot = std::make_unique<LabSnapshot>();
@@ -259,6 +265,7 @@ bool RendererApp::Initialize(const AppConfig& config) {
     }
     mGtaoPass          = mGraph.AddPass<GtaoPass>(RenderStage::AmbientOcclusion, 0);
     mGiPass            = mGraph.AddPass<NeuralGiPass>(RenderStage::IndirectLighting, 0);
+    mLabGiSolverPass   = mGraph.AddPass<LabGiSolverPass>(RenderStage::IndirectLighting, 10);
     mGiPass->SetGridScaleMode(mAppliedGiGridScaleMode);
     mGiPass->SetUseInt8Lightmap(*mDevice, mAppliedGiInt8Lightmap);
     mIblPass           = mGraph.AddPass<IblPass>(RenderStage::SpecularIbl, 0);
@@ -304,7 +311,8 @@ bool RendererApp::Initialize(const AppConfig& config) {
 
     mInitialized = true;
     mPerfRecorder.SetMetadata(mTargets.renderExtent, mTargets.displayExtent,
-                              mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull);
+                              (mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull) +
+                              (mLabGiSolverPass ? mLabGiSolverPass->BufferBytes() : 0ull));
     mTimer.Tick();
     MNR_LOG_INFO("MobileNeuralRenderer initialized (%ux%u, renderScale=%.2f, headless=%d, backend=%s)",
                  displayExtent.width, displayExtent.height, mAppliedRenderScale,
@@ -546,6 +554,9 @@ void RendererApp::RenderFrame() {
                 mLabDirectPass->SetLabState(nullptr, LabInspectMode::LitFinal, true);
                 mLabDirectPass->ReleaseLabTargets(*mDevice);
             }
+            if (mLabGiSolverPass) {
+                mLabGiSolverPass->ReleaseDynamicResources(*mDevice);
+            }
         } else if (!mInLabMode && mSettings.scenePreset == ScenePreset::DynamicGiLab) {
             mSavedPreLabSettings = mSettings;
             mHasSavedPreLabSettings = true;
@@ -553,6 +564,10 @@ void RendererApp::RenderFrame() {
             mLabDef = BuildLabDefinition("room_v1", mLabControls.worldSeed);
             mLabControls.logicalFrame = 0;
             mLabControls.manualOverride = false;
+            mLabAnimAccumSec = 0.0;
+            if (!mDevice->IsHeadless() && mLabControls.solver == LabSolverMode::None) {
+                mLabControls.solver = LabSolverMode::N3Gnn;
+            }
             mHasLabPrevState = false;
             mHasLabFrozenMeta = false;
         }
@@ -716,6 +731,9 @@ void RendererApp::RenderFrame() {
         mNeuralScheduler.FlushAll();
         mDevice->WaitIdle();
         mWeights.Reload(*mDevice);
+        if (mLabGiSolverPass) {
+            mLabGiSolverPass->InvalidateGnnWeightsCache();
+        }
         if (mGiPass) {
             mGiPass->ReloadRuntime(*mDevice, &mNeuralRuntime, &mNeuralScheduler,
                                    BackendPrefIndexToKind(mSettings.giBackendPref));
@@ -751,29 +769,10 @@ void RendererApp::RenderFrame() {
         return;
     }
 
-    uint32_t fi = 0;
-    uint32_t backbufferIndex = 0;
-    rhi::TextureHandle backbufferTex;
-    rhi::ICommandList* cmd = nullptr;
-    const rhi::FrameStatus beginStatus = mDevice->BeginFrame(fi, backbufferIndex, backbufferTex, cmd);
-    if (beginStatus != rhi::FrameStatus::Ready) {
-        if (beginStatus == rhi::FrameStatus::Retry || beginStatus == rhi::FrameStatus::SurfaceLost ||
-            mDevice->NeedsSwapchainRecreate()) {
-            mPendingResize = true;
-        } else {
-            MNR_LOG_ERROR("RendererApp::RenderFrame: BeginFrame failed with fatal/device-lost status (%u)",
-                          static_cast<unsigned>(beginStatus));
-            mRenderFailed = true;
-        }
-        return;
-    }
-    if (mDevice->IsHeadless()) {
-        mTargets.backbufferCopy = backbufferTex;
-    }
-
-    const float realDtSec = mTimer.Tick();
-    const float dt = mDevice->IsHeadless() ? (1.0f / 60.0f) : realDtSec;
+    // Evaluate DynamicGI_Lab pure-CPU state & prepare GI solver GPU buffers BEFORE BeginFrame()
+    // so any lazy allocation, capacity growth, or release can WaitIdle() cleanly without an open command list.
     const bool isDynamicGiLab = (mScene.GetPreset() == ScenePreset::DynamicGiLab);
+    bool labHistReset = false;
     if (isDynamicGiLab) {
         if (mLabDef.worldSeed != mLabControls.worldSeed) {
             mLabDef = BuildLabDefinition("room_v1", mLabControls.worldSeed);
@@ -784,6 +783,7 @@ void RendererApp::RenderFrame() {
             mLabFixedSingleFrame = false;
             mLabControls.logicalFrame = 0;
             mLabControls.manualOverride = false;
+            mLabAnimAccumSec = 0.0;
             mHasLabPrevState = false;
         }
         if (mLabControls.requestStepDelta != 0) {
@@ -807,27 +807,68 @@ void RendererApp::RenderFrame() {
 
         LabState now = mLabSnapshot ? mLabSnapshot->state :
                        EvalLabState(mLabDef, mLabControls.caseName, mLabControls.logicalFrame, &mLabControls);
+        now.solver = mLabControls.solver;
         const bool sequentialStep = mHasLabPrevState &&
                                     (mLabPrevState.caseName == now.caseName) &&
                                     (mLabPrevState.worldSeed == now.worldSeed) &&
                                     ((now.logicalFrame == mLabPrevState.logicalFrame + 1) ||
                                      (now.logicalFrame == mLabPrevState.logicalFrame));
-        const bool histReset = mLabSnapshot || mLabFixedSingleFrame || mLabControls.forceColdHistory || !sequentialStep;
-        AttachLabPrevState(now, mHasLabPrevState ? &mLabPrevState : nullptr, histReset);
+        labHistReset = mLabSnapshot || mLabFixedSingleFrame || mLabControls.forceColdHistory || !sequentialStep;
+        AttachLabPrevState(now, mHasLabPrevState ? &mLabPrevState : nullptr, labHistReset);
         mScene.ApplyDynamicGiLabState(now);
-        if (mLabControls.lockCamera && !mLabControls.hasCustomCamOverride) {
-            mCamera.SetLookAtPose(
-                glm::vec3(now.camera.eye), glm::vec3(now.camera.target), histReset,
-                glm::vec3(now.camera.up),
-                static_cast<float>(now.camera.fovYDeg),
-                static_cast<float>(now.camera.nearPlane),
-                static_cast<float>(now.camera.farPlane));
-        } else if (histReset) {
-            mCamera.ResetHistory();
-        }
         mLabCurrState = std::move(now);
+
         if (mLabDirectPass) {
             mLabDirectPass->SetLabState(&mLabCurrState, mLabControls.inspectMode, true);
+        }
+        if (mLabGiSolverPass) {
+            if (!mLabGiSolverPass->PrepareForFrame(
+                    *mDevice, true, mLabCurrState, mLabSnapshot.get(),
+                    mLabControls.inspectMode, mLabControls.giAnchorCount,
+                    mLabControls.giDetailTimings, mLabGnnWeightsPath, !mLabGnnDumpPath.empty())) {
+                MNR_LOG_ERROR("RendererApp::RenderFrame: LabGiSolverPass::PrepareForFrame failed: %s",
+                              mLabGiSolverPass->GetLastError().c_str());
+                mRenderFailed = true;
+                return;
+            }
+        }
+    } else if (mLabGiSolverPass) {
+        mLabGiSolverPass->PrepareForFrame(*mDevice, false, mLabCurrState, nullptr,
+                                          LabInspectMode::LitFinal, 192u, false, {}, false);
+    }
+
+    uint32_t fi = 0;
+    uint32_t backbufferIndex = 0;
+    rhi::TextureHandle backbufferTex;
+    rhi::ICommandList* cmd = nullptr;
+    const rhi::FrameStatus beginStatus = mDevice->BeginFrame(fi, backbufferIndex, backbufferTex, cmd);
+    if (beginStatus != rhi::FrameStatus::Ready) {
+        if (beginStatus == rhi::FrameStatus::Retry || beginStatus == rhi::FrameStatus::SurfaceLost ||
+            mDevice->NeedsSwapchainRecreate()) {
+            mPendingResize = true;
+        } else {
+            MNR_LOG_ERROR("RendererApp::RenderFrame: BeginFrame failed with fatal/device-lost status (%u)",
+                          static_cast<unsigned>(beginStatus));
+            mRenderFailed = true;
+        }
+        return;
+    }
+    if (mDevice->IsHeadless()) {
+        mTargets.backbufferCopy = backbufferTex;
+    }
+
+    const float realDtSec = mTimer.Tick();
+    const float dt = mDevice->IsHeadless() ? (1.0f / 60.0f) : realDtSec;
+    if (isDynamicGiLab) {
+        if (mLabControls.lockCamera && !mLabControls.hasCustomCamOverride) {
+            mCamera.SetLookAtPose(
+                glm::vec3(mLabCurrState.camera.eye), glm::vec3(mLabCurrState.camera.target), labHistReset,
+                glm::vec3(mLabCurrState.camera.up),
+                static_cast<float>(mLabCurrState.camera.fovYDeg),
+                static_cast<float>(mLabCurrState.camera.nearPlane),
+                static_cast<float>(mLabCurrState.camera.farPlane));
+        } else if (labHistReset) {
+            mCamera.ResetHistory();
         }
     } else if (mBenchmark.IsActive()) {
         mCamera.SetDeterministicFrame(mBenchmark.GetCurrentFrame(), mBenchmark.GetTotalFrames());
@@ -1175,8 +1216,17 @@ void RendererApp::RenderFrame() {
             if (mDevice->IsHeadless()) {
                 ++mLabControls.logicalFrame;
             } else {
-                mLabControls.logicalFrame = (mLabControls.logicalFrame + 1u) % LabControls::kSequenceLength;
+                // Advance interactive playback at true 60 logical fps (prevents 2x fast-forward on 120 Hz phones)
+                constexpr double kLogicalStepSec = 1.0 / 60.0;
+                mLabAnimAccumSec += std::clamp(static_cast<double>(realDtSec), 0.0, 0.1);
+                const uint32_t steps = static_cast<uint32_t>(mLabAnimAccumSec / kLogicalStepSec);
+                if (steps > 0u) {
+                    mLabAnimAccumSec -= static_cast<double>(steps) * kLogicalStepSec;
+                    mLabControls.logicalFrame = (mLabControls.logicalFrame + steps) % LabControls::kSequenceLength;
+                }
             }
+        } else {
+            mLabAnimAccumSec = 0.0;
         }
     }
 
@@ -1229,6 +1279,11 @@ void RendererApp::RenderFrame() {
         if (mLabTransportPass) {
             mTelemetry.RecordMemory("LabTransport", "resident", mLabTransportPass->BufferBytes());
         }
+        if (mLabGiSolverPass && mLabGiSolverPass->BufferBytes() > 0) {
+            mTelemetry.RecordMemory("LabGiSolver", "resident", mLabGiSolverPass->BufferBytes());
+            mTelemetry.RecordTag("LabGi", "solver", LabSolverName(mLabControls.solver));
+            mTelemetry.RecordMetric("LabGi", "anchors", static_cast<double>(mLabGiSolverPass->GetActiveAnchorCount()));
+        }
         if (mScene.HasPbrLabMaterials()) {
             const auto mem = mScene.GetTexLabMemoryBreakdown();
             mTelemetry.RecordMemory("TexLab", "resident", mem.totalResidentTexLabVramBytes);
@@ -1238,7 +1293,8 @@ void RendererApp::RenderFrame() {
     }
 
     if (mPerfRecorder.IsEnabled() && !mPerfRecorder.IsFlushed() && endStatus == rhi::FrameStatus::Ready) {
-        const uint64_t trBytes = mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull;
+        const uint64_t trBytes = (mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull) +
+                                 (mLabGiSolverPass ? mLabGiSolverPass->BufferBytes() : 0ull);
         mPerfRecorder.RecordFrame(mFrameNumber, realDtSec * 1000.0f, mDevice->GetProfiler(),
                                   mTargets.renderExtent, mTargets.displayExtent, trBytes);
     }
@@ -1262,9 +1318,12 @@ void RendererApp::RenderFrame() {
             }
         }
         const char* trModeStr = (mLabTransportMode == LabTransportMode::B3) ? "b3"
-                              : (mLabTransportMode == LabTransportMode::Inputs) ? "inputs" : "off";
-        const int trActive = (mLabTransportPass && mLabTransportPass->IsEnabled(fc)) ? 1 : 0;
-        const uint64_t trBytes = mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull;
+                              : (mLabTransportMode == LabTransportMode::Inputs) ? "inputs"
+                              : (mLabControls.solver != LabSolverMode::None ? LabSolverName(mLabControls.solver) : "off");
+        const int trActive = ((mLabTransportPass && mLabTransportPass->IsEnabled(fc)) ||
+                              (mLabGiSolverPass && mLabGiSolverPass->IsEnabled(fc))) ? 1 : 0;
+        const uint64_t trBytes = (mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull) +
+                                 (mLabGiSolverPass ? mLabGiSolverPass->BufferBytes() : 0ull);
         std::string texSummary;
         if (mScene.HasPbrLabMaterials()) {
             const auto mem = mScene.GetTexLabMemoryBreakdown();
@@ -1388,10 +1447,20 @@ bool RendererApp::FinalizeLabCapture() {
     return true;
 }
 
+bool RendererApp::FinalizeLabGnnDump() {
+    if (mLabGnnDumpPath.empty()) return true;
+    if (!mDevice || !mLabGiSolverPass || mRenderFailed) {
+        MNR_LOG_ERROR("FinalizeLabGnnDump: invalid renderer or LabGiSolverPass state.");
+        return false;
+    }
+    return mLabGiSolverPass->DumpParity(*mDevice, mLabGiSolverPass->GetLastWrittenSlot(), mLabGnnDumpPath);
+}
+
 bool RendererApp::FlushLabPerfCsv() {
     if (mPerfRecorder.SampleCount() == 0) {
-        mPerfRecorder.SetMetadata(mTargets.renderExtent, mTargets.displayExtent,
-                                  mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull);
+        const uint64_t trBytes = (mLabTransportPass ? mLabTransportPass->BufferBytes() : 0ull) +
+                                 (mLabGiSolverPass ? mLabGiSolverPass->BufferBytes() : 0ull);
+        mPerfRecorder.SetMetadata(mTargets.renderExtent, mTargets.displayExtent, trBytes);
     }
     return mPerfRecorder.Flush();
 }
@@ -1407,6 +1476,7 @@ void RendererApp::Shutdown() {
     mGraph.DestroyAll(*mDevice);
     mModules.ShutdownAll(*mDevice);
     mLabTransportPass = nullptr;
+    mLabGiSolverPass = nullptr;
     mScene.Destroy(*mDevice);
     mNeuralRuntime.Shutdown();
     mWeights.Destroy(*mDevice);

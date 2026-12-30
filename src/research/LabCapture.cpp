@@ -141,7 +141,8 @@ bool ValidMeta(const LabFrozenFrameMeta& meta) {
         static_cast<uint64_t>(meta.renderExtent.width) * meta.renderExtent.height > 512ULL * 1024 * 1024 / 12) return false;
     if (s.layoutVersion.empty() || s.caseName.empty() || cam.id.empty() || s.probes.empty() ||
         s.objects.empty() || s.objects.size() > LabDirectPass::kMaxLabObjects ||
-        s.lights.size() > LabDirectPass::kMaxLabLights || s.solver != LabSolverMode::None ||
+        s.lights.size() > LabDirectPass::kMaxLabLights ||
+        (s.solver != LabSolverMode::None && s.solver != LabSolverMode::B3 && s.solver != LabSolverMode::N3Gnn) ||
         s.physicalStateVersion != s.worldKey || s.timeSec != static_cast<double>(s.logicalFrame) / 60.0 ||
         !(s.doorOpen >= 0 && s.doorOpen <= 1)) return false;
     if (s.historyReset) {
@@ -575,6 +576,7 @@ bool LabCapture::CaptureFrame(rhi::IRhiDevice& device,
             int px = -1, py = -1;
             bool rasterMatched = false;
             glm::dvec3 gpuDirect{0.0};
+            glm::dvec3 gpuIndirect{0.0};
             if (clip.w > 1e-5f) {
                 const glm::vec3 ndc = glm::vec3(clip) / clip.w;
                 if (!Finite(glm::dvec3(ndc))) return false;
@@ -589,6 +591,9 @@ bool LabCapture::CaptureFrame(rhi::IRhiDevice& device,
                         if (idPixels[idx] == pr.surfaceObjectId) {
                             rasterMatched = true;
                             gpuDirect = {directRgb[idx * 3 + 0], directRgb[idx * 3 + 1], directRgb[idx * 3 + 2]};
+                            if (!indirectRgb.empty()) {
+                                gpuIndirect = {indirectRgb[idx * 3 + 0], indirectRgb[idx * 3 + 1], indirectRgb[idx * 3 + 2]};
+                            }
                         }
                     }
                 }
@@ -616,7 +621,11 @@ bool LabCapture::CaptureFrame(rhi::IRhiDevice& device,
                 os << "      \"rasterPixel\": null,\n";
                 os << "      \"rasterDirectD\": null,\n";
             }
-            os << "      \"predictedG\": null\n";
+            if (meta.state.solver != LabSolverMode::None && rasterMatched) {
+                os << "      \"predictedG\": "; WriteVec3(os, gpuIndirect); os << "\n";
+            } else {
+                os << "      \"predictedG\": null\n";
+            }
             os << "    }" << (i + 1 < meta.state.probes.size() ? "," : "") << "\n";
         }
         os << "  ]\n";

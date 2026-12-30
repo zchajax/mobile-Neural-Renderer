@@ -14,17 +14,27 @@ enum class LabLightType : uint32_t {
 };
 
 enum class LabSolverMode : int {
-    None = 0
+    None  = 0,
+    B3    = 1,
+    N3Gnn = 2
 };
 
 enum class LabInspectMode : int {
-    LitFinal   = 0, // rho * (D + G)
-    DirectD    = 1, // D (linear irradiance / pi before receiver albedo)
-    IndirectG  = 2, // G (solver indirect irradiance / pi; 0 when solver=none)
-    ObjectId   = 3, // False-color visualization of raster objectId
-    WorldNormal = 4,
-    Depth      = 5,
-    Albedo     = 6
+    LitFinal      = 0, // rho * (D + G)
+    DirectD       = 1, // D (linear irradiance / pi before receiver albedo)
+    IndirectG     = 2, // G (solver indirect irradiance / pi; 0 when solver=none)
+    ObjectId      = 3, // False-color visualization of raster objectId
+    WorldNormal   = 4,
+    Depth         = 5,
+    Albedo        = 6,
+    SplitDirectGi = 7  // A/B wipe: Left = Direct Only (rho*D), Right = Direct + Dynamic GI
+};
+
+struct LabAnchor {
+    glm::dvec3 position{0.0};
+    glm::dvec3 normal{0.0};
+    uint32_t surfaceObjectId = 0;
+    double area = 0.0; // Exposed surface area represented by this anchor, in m^2.
 };
 
 struct LabObject {
@@ -97,6 +107,8 @@ struct LabControls {
     bool calibrateMode = true;
     LabSolverMode solver = LabSolverMode::None;
     LabInspectMode inspectMode = LabInspectMode::LitFinal;
+    uint32_t giAnchorCount = 192; // Dynamic live anchor budget [16..256] (snapshot mode uses snapshot's anchors)
+    bool giDetailTimings = false;
 
     uint32_t logicalFrame = 0;
     static constexpr uint32_t kSequenceLength = 210; // f = 0..209 @ 60 logical fps (3.5s)
@@ -150,6 +162,14 @@ bool IsValidLabCaseName(const std::string& name);
 const std::vector<std::string>& GetSupportedLabCaseNames();
 const char* LabSolverName(LabSolverMode mode);
 bool ParseLabSolverName(const std::string& name, LabSolverMode& outMode);
+const char* LabInspectName(LabInspectMode mode);
+bool ParseLabInspectName(const std::string& name, LabInspectMode& outMode);
+
+// Deterministic progressive R2 exposed-surface anchor sampler (mirrors python/gi_lab/dataset.py).
+// Anchors are keyed by (seed, stableId) in object-local coordinates so static surfaces stay rock-solid
+// while dynamic objects move smoothly.
+bool GenerateLabSurfaceAnchors(const LabState& state, uint32_t count, uint32_t seed,
+                               std::vector<LabAnchor>& outAnchors);
 
 // Exact fixed-point-numerator clock functions (f in [0..209], t = f / 60)
 double LabRampR(int32_t logicalFrame);

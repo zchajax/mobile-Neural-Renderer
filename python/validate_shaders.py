@@ -278,6 +278,18 @@ def validate_msl_file(msl_path: Path, has_push_constants: bool,
                 else:
                     occupied[slot] = decl
 
+        # Metal Tier-2 Argument Buffers pack struct members sequentially without padding for missing [[id(N)]]
+        # indices. If DXC strips an interior unused binding from a shared BindGroupLayout, later members shift
+        # down in byte offset and alias the wrong host-encoded buffer/texture pointer on Apple Metal 2.4!
+        if occupied:
+            max_slot = max(occupied.keys())
+            missing = [s for s in range(max_slot + 1) if s not in occupied]
+            if missing:
+                errs.append(
+                    f"{sname}: Metal argument buffer has sparse [[id(N)]] gap(s) {missing} "
+                    f"(present={sorted(occupied.keys())}); place optional/unreferenced bindings at the end of the BindGroupLayout"
+                )
+
     # Cross-check set 0 bindings if reflection data is available
     if expected_bindings is not None:
         set0 = [b for b in expected_bindings if b["set"] == 0]

@@ -17,6 +17,7 @@ cmake-build-*/
 *.vcxproj*
 .DS_Store
 Thumbs.db
+imgui.ini
 
 # Android Gradle
 android/.gradle/

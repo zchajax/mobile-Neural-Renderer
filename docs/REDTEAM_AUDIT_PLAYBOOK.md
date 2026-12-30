@@ -51,6 +51,7 @@ Final verdict must be an explicit **`SHIP`** or **`FIX_REQUIRED`**.
 ### 5. Adversarial Numerical & Geometric Edge Probing
 - Global mean PSNR hides catastrophic local failures. Write a 20–60 line throwaway Python/FP64 script in `%TEMP%` to stress-test:
   - **Spatial continuity & boundary seams**: Sample pairs separated by `±1 mm` across voxel/grid midplanes, thin walls, door jambs, and adjacent box seams (`tEnter ~ 1e-5 m` self-intersection vs neighbor occlusion!).
+  - **Smooth dynamic-motion temporal stability (never rely only on frozen static flicker or single-step jumps!)**: Capture 20–45 consecutive frames across smooth occluder/light motion (e.g., `door f45..f85`) and measure (a) monotonicity / reverse-sign energy drops (`min_dRel`), (b) temporal second-difference jerk (`|G(f+1) - 2*G(f) + G(f-1)| / G(f)`), and (c) static anchor/cache stability across frames.
   - **Physical invariants**: Energy linearity (`2x` light intensity -> `2x` radiance), superposition (`L_a + L_b == L_ab`), order independence (swapping light array indices), bounce convergence (`4/8/12/16` bounces), and two-batch A/B Monte Carlo noise estimates.
   - **NaN / Inf / FP16 safety**: Assert `0 NaN` and `0 Inf` across every exported PFM / tensor / buffer; guard `normalize(0)`, `rsqrt(0)`, `log(0)`, and FP16 overflow (`> 65504`).
 
