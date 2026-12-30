@@ -56,7 +56,11 @@ void ParallelLayerNormCtx(uint lane, uint n, uint wOff, uint bOff) {
     GroupMemoryBarrierWithGroupSync();
     float invStd = rsqrt(sRed[0] / float(n) + 1e-5);
     for (uint i = lane; i < n; i += 64u) {
-        sCtx[i] = (sCtx[i] - mean) * invStd * labGnnWeights[wOff + i] + labGnnWeights[bOff + i];
+        float z = (sCtx[i] - mean) * invStd * labGnnWeights[wOff + i] + labGnnWeights[bOff + i];
+#if defined(MNR_FP16) && (MNR_FP16 == 1)
+        z = clamp(z, -512.0, 512.0);
+#endif
+        sCtx[i] = z;
     }
     GroupMemoryBarrierWithGroupSync();
 }
@@ -89,7 +93,11 @@ void ParallelLayerNormH0SiLU(uint lane, uint wOff, uint bOff) {
     float invStd = rsqrt(sRed[0] * (1.0 / 96.0) + 1e-5);
     for (uint i = lane; i < 96u; i += 64u) {
         float z = (sH0[i] - mean) * invStd * labGnnWeights[wOff + i] + labGnnWeights[bOff + i];
-        sH0[i] = GnnSafeSiLU(z);
+        float a = GnnSafeSiLU(z);
+#if defined(MNR_FP16) && (MNR_FP16 == 1)
+        a = clamp(a, -512.0, 512.0);
+#endif
+        sH0[i] = a;
     }
     GroupMemoryBarrierWithGroupSync();
 }
@@ -122,7 +130,11 @@ void ParallelLayerNormH1SiLU(uint lane, uint wOff, uint bOff) {
     float invStd = rsqrt(sRed[0] * (1.0 / 96.0) + 1e-5);
     for (uint i = lane; i < 96u; i += 64u) {
         float z = (sH1[i] - mean) * invStd * labGnnWeights[wOff + i] + labGnnWeights[bOff + i];
-        sH1[i] = GnnSafeSiLU(z);
+        float a = GnnSafeSiLU(z);
+#if defined(MNR_FP16) && (MNR_FP16 == 1)
+        a = clamp(a, -512.0, 512.0);
+#endif
+        sH1[i] = a;
     }
     GroupMemoryBarrierWithGroupSync();
 }
@@ -302,42 +314,63 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Step 3: Parallel LayerNorm(103) -> Linear(103->96) -> LayerNorm(96)+SiLU
+    // Step 3: Parallel LayerNorm(103) -> Linear(103->96) -> LayerNorm(96)+SiLU (4-wide mhalf4 FMA)
     ParallelLayerNormCtx(lane, 103u, GNN_OFF_READ_LN0_W, GNN_OFF_READ_LN0_B);
     for (uint o = lane; o < 96u; o += 64u) {
-        float acc = labGnnWeights[GNN_OFF_READ_L1_B + o];
+        mhalf acc = mhalf(labGnnWeights[GNN_OFF_READ_L1_B + o]);
         uint wOff = GNN_OFF_READ_L1_W + o * 103u;
         [loop]
-        for (uint i = 0; i < 103u; ++i) {
-            acc += labGnnWeights[wOff + i] * sCtx[i];
+        for (uint i = 0u; i < 100u; i += 4u) {
+            mhalf4 w4 = mhalf4(
+                mhalf(labGnnWeights[wOff + i + 0u]), mhalf(labGnnWeights[wOff + i + 1u]),
+                mhalf(labGnnWeights[wOff + i + 2u]), mhalf(labGnnWeights[wOff + i + 3u]));
+            mhalf4 x4 = mhalf4(
+                mhalf(sCtx[i + 0u]), mhalf(sCtx[i + 1u]),
+                mhalf(sCtx[i + 2u]), mhalf(sCtx[i + 3u]));
+            acc += dot(w4, x4);
         }
-        sH0[o] = acc;
+        acc += mhalf(labGnnWeights[wOff + 100u]) * mhalf(sCtx[100u])
+             + mhalf(labGnnWeights[wOff + 101u]) * mhalf(sCtx[101u])
+             + mhalf(labGnnWeights[wOff + 102u]) * mhalf(sCtx[102u]);
+        sH0[o] = float(acc);
     }
     GroupMemoryBarrierWithGroupSync();
     ParallelLayerNormH0SiLU(lane, GNN_OFF_READ_LN1_W, GNN_OFF_READ_LN1_B);
 
-    // Step 4: Parallel Linear(96->96) -> LayerNorm(96)+SiLU
+    // Step 4: Parallel Linear(96->96) -> LayerNorm(96)+SiLU (4-wide mhalf4 FMA)
     for (uint o = lane; o < 96u; o += 64u) {
-        float acc = labGnnWeights[GNN_OFF_READ_L2_B + o];
+        mhalf acc = mhalf(labGnnWeights[GNN_OFF_READ_L2_B + o]);
         uint wOff = GNN_OFF_READ_L2_W + o * 96u;
         [loop]
-        for (uint i = 0; i < 96u; ++i) {
-            acc += labGnnWeights[wOff + i] * sH0[i];
+        for (uint i = 0u; i < 96u; i += 4u) {
+            mhalf4 w4 = mhalf4(
+                mhalf(labGnnWeights[wOff + i + 0u]), mhalf(labGnnWeights[wOff + i + 1u]),
+                mhalf(labGnnWeights[wOff + i + 2u]), mhalf(labGnnWeights[wOff + i + 3u]));
+            mhalf4 x4 = mhalf4(
+                mhalf(sH0[i + 0u]), mhalf(sH0[i + 1u]),
+                mhalf(sH0[i + 2u]), mhalf(sH0[i + 3u]));
+            acc += dot(w4, x4);
         }
-        sH1[o] = acc;
+        sH1[o] = float(acc);
     }
     GroupMemoryBarrierWithGroupSync();
     ParallelLayerNormH1SiLU(lane, GNN_OFF_READ_LN2_W, GNN_OFF_READ_LN2_B);
 
-    // Step 5: Parallel Linear(96->48) + 20 * tanh(y / 20)
+    // Step 5: Parallel Linear(96->48) + 20 * tanh(y / 20) (4-wide mhalf4 FMA)
     if (lane < 48u) {
-        float acc = labGnnWeights[GNN_OFF_READ_L3_B + lane];
+        mhalf acc = mhalf(labGnnWeights[GNN_OFF_READ_L3_B + lane]);
         uint wOff = GNN_OFF_READ_L3_W + lane * 96u;
         [loop]
-        for (uint i = 0; i < 96u; ++i) {
-            acc += labGnnWeights[wOff + i] * sH1[i];
+        for (uint i = 0u; i < 96u; i += 4u) {
+            mhalf4 w4 = mhalf4(
+                mhalf(labGnnWeights[wOff + i + 0u]), mhalf(labGnnWeights[wOff + i + 1u]),
+                mhalf(labGnnWeights[wOff + i + 2u]), mhalf(labGnnWeights[wOff + i + 3u]));
+            mhalf4 x4 = mhalf4(
+                mhalf(sH1[i + 0u]), mhalf(sH1[i + 1u]),
+                mhalf(sH1[i + 2u]), mhalf(sH1[i + 3u]));
+            acc += dot(w4, x4);
         }
-        sW[lane] = 20.0 * GnnSafeTanh(acc * 0.05);
+        sW[lane] = 20.0 * GnnSafeTanh(float(acc) * 0.05);
     }
     GroupMemoryBarrierWithGroupSync();
 

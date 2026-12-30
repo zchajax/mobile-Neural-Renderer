@@ -44,13 +44,17 @@ public:
                          uint32_t desiredLiveAnchors,
                          bool detailTimings,
                          const std::string& gnnWeightsPath,
-                         bool enableParityReadback);
+                         bool enableParityReadback,
+                         bool useExactAlbedo = true);
 
     // Call ONLY when GPU is idle (e.g. scene switch out of DynamicGI_Lab) to reclaim 100% VRAM.
     void ReleaseDynamicResources(rhi::IRhiDevice& device);
 
     // Forces next PrepareForFrame() with N3Gnn to reload the .mnrw weight file from disk.
     void InvalidateGnnWeightsCache() { mLoadedWeightsPath.clear(); }
+
+    // Allows late same-frame promotion (e.g. interactive ImGui Capture button) before Execute().
+    void SetUseExactAlbedo(bool useExact) { mUseExactAlbedo = useExact; }
 
     // Optional Desktop-only GPU parity verification dump (MNRGNN01 format).
     bool DumpParity(rhi::IRhiDevice& device, uint32_t frameIndex, const std::string& path);
@@ -70,9 +74,10 @@ private:
     };
 
     struct FrameSlot {
-        rhi::BufferHandle input;   // CpuToGpu mapped labIn
-        rhi::BufferHandle work;    // GpuOnly (or GpuToCpu when mReadback) labWork
-        rhi::BufferHandle gnn;     // GpuOnly (or GpuToCpu when mReadback) labGnn
+        rhi::BufferHandle input;      // CpuToGpu mapped labIn
+        rhi::BufferHandle work;       // GpuOnly (or GpuToCpu when mReadback) labWork
+        rhi::BufferHandle gnn;        // GpuOnly (or GpuToCpu when mReadback) labGnn
+        rhi::BufferHandle edgeQueue;  // GpuOnly indirect dispatch queue for sparse edge recovery (512 KB)
         rhi::BindGroupHandle trGroup;
         rhi::BindGroupHandle gnnGroup;
         uint64_t uploadedWorldKey = 0;
@@ -90,15 +95,15 @@ private:
 
     struct ReconstructUboGpu {
         glm::mat4 invViewProj;
-        glm::uvec4 extents;     // fullW, fullH, halfW, halfH
-        glm::vec4 invFullSize;  // 1/fullW, 1/fullH, 0, 0
+        glm::uvec4 extents;     // fullW, fullH, lowW, lowH
+        glm::vec4 invFullSize;  // 1/fullW, 1/fullH, reconDiv, repOff
     };
 
     struct CompositeUboGpu {
         glm::mat4 invViewProj;
         glm::vec4 renderSizeInvSize;
-        glm::uvec4 halfSizeAndMode; // halfW, halfH, inspectMode, useExactAlbedoById
-        glm::vec4 splitAndParams;   // splitPosition, 0, 0, 0
+        glm::uvec4 halfSizeAndMode; // lowW, lowH, inspectMode, useExactAlbedoById
+        glm::vec4 splitAndParams;   // splitPosition, reconDiv, repOff, 0
     };
 
     bool EnsureGnnWeightsLoaded(rhi::IRhiDevice& device, const std::string& path);
@@ -116,6 +121,7 @@ private:
     LabInspectMode mInspectMode = LabInspectMode::LitFinal;
     bool mDetailTimings = false;
     bool mReadback = false;
+    bool mUseExactAlbedo = true;
     bool mPrepareOk = false;
     std::string mLastError;
 
@@ -152,10 +158,14 @@ private:
     rhi::BindGroupLayoutHandle mGnnLayout;
     rhi::BindGroupLayoutHandle mReconLayout;
     rhi::BindGroupLayoutHandle mCompLayout;
+    rhi::BindGroupLayoutHandle mEdgeRecoverLayout;
     std::array<rhi::PipelineHandle, TrCount> mTrPipes{};
     std::array<rhi::PipelineHandle, GnnCount> mGnnPipes{};
+    std::array<rhi::PipelineHandle, GnnCount> mGnnPipesFp16{};
     rhi::PipelineHandle mReconPipe;
     rhi::PipelineHandle mCompPipe;
+    rhi::PipelineHandle mEdgeRecoverPipe;
+    bool mUseFp16Gnn = false;
     std::array<FrameSlot, kMaxFramesInFlight> mSlots{};
 };
 

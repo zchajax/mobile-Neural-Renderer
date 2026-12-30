@@ -399,11 +399,13 @@ def verify_all(
         for cname, cargs in screen_cases:
             run_dir = root / f"screen_{solver}_{cname}"
             shot = root / f"shot_{solver}_{cname}.png"
+            w_args = ["--lab-gnn-weights", str(weights_path)] if solver == "n3_gnn" else []
             run_cli(
                 exe,
                 [
                     "--headless", "--width", "641", "--height", "361", "--scale", "1",
                     "--scene", "gilab", "--lab-calibrate", "--lab-solver", solver,
+                    *w_args,
                     "--lab-dump", str(run_dir), "--screenshot", str(shot), *cargs,
                 ],
                 cwd=root,
@@ -478,11 +480,13 @@ def verify_all(
     for solver in ("b3", "n3_gnn"):
         # Capture door-step around opening (f59 closed -> f60 open -> f61 open) & closing (f119 open -> f120 closed)
         step_dir = root / f"door_step_{solver}"
+        w_args = ["--lab-gnn-weights", str(weights_path)] if solver == "n3_gnn" else []
         run_cli(
             exe,
             [
                 "--headless", "--width", "320", "--height", "180", "--scale", "1",
                 "--scene", "gilab", "--lab-calibrate", "--lab-solver", solver,
+                *w_args,
                 "--lab-case", "door-step", "--frames", "123",
                 "--lab-dump", str(step_dir), "--lab-capture", "59,60,61,119,120,121",
             ],
@@ -509,6 +513,7 @@ def verify_all(
                 [
                     "--headless", "--width", "320", "--height", "180", "--scale", "1",
                     "--scene", "gilab", "--lab-calibrate", "--lab-solver", solver,
+                    *w_args,
                     "--lab-snapshot", str(sp_fl), "--lab-dump", str(out_d), "--frames", "1",
                 ],
                 cwd=root,
@@ -537,71 +542,73 @@ def verify_all(
             raise RuntimeError(f"Dynamic/flicker gate failed for {solver}: {report['dynamics'][solver]}")
 
         # Smooth Dynamic Motion Temporal Stability Gate (door full opening f45..f95 + closing f118..f165):
-        # catches dynamic strobe flicker, f89<->f90 / f120<->f121 door-pocket anchor-lock cliffs,
-        # reverse-sign energy flashes, and temporal second-difference jerk!
-        smooth_dir = root / f"door_smooth_{solver}"
+        # Tested at BOTH div=2 (320x180) and div=4 (640x360 quarter-res + EdgeRecover) to catch dynamic strobe
+        # flicker, f89<->f90 / f120<->f121 door-pocket anchor-lock cliffs, reverse-sign flashes, and jerk!
         open_frames = list(range(45, 96))
         close_frames = list(range(118, 166))
         cap_list = ",".join(str(fi) for fi in (open_frames + close_frames))
-        run_cli(
-            exe,
-            [
-                "--headless", "--width", "320", "--height", "180", "--scale", "1",
-                "--scene", "gilab", "--lab-calibrate", "--lab-solver", solver,
-                "--lab-case", "door", "--frames", "166",
-                "--lab-dump", str(smooth_dir), "--lab-capture", cap_list,
-            ],
-            cwd=root,
-        )
-        open_arr = np.asarray(
-            [float(load_pfm(smooth_dir / f"frames/{fi:06d}/indirect_raw.pfm").mean()) for fi in open_frames],
-            dtype=np.float64,
-        )
-        close_arr = np.asarray(
-            [float(load_pfm(smooth_dir / f"frames/{fi:06d}/indirect_raw.pfm").mean()) for fi in close_frames],
-            dtype=np.float64,
-        )
-        dv_open = np.diff(open_arr) / np.maximum(open_arr[:-1], 1e-6)
-        d2_open = np.abs(open_arr[2:] - 2.0 * open_arr[1:-1] + open_arr[:-2]) / np.maximum(open_arr[1:-1], 1e-6)
-        dv_close = np.diff(close_arr) / np.maximum(close_arr[:-1], 1e-6)
-        d2_close = np.abs(close_arr[2:] - 2.0 * close_arr[1:-1] + close_arr[:-2]) / np.maximum(close_arr[1:-1], 1e-6)
+        for res_tag, rw_s, rh_s in (("div2", "320", "180"), ("div4", "640", "360")):
+            smooth_dir = root / f"door_smooth_{solver}_{res_tag}"
+            run_cli(
+                exe,
+                [
+                    "--headless", "--width", rw_s, "--height", rh_s, "--scale", "1",
+                    "--scene", "gilab", "--lab-calibrate", "--lab-solver", solver,
+                    *w_args,
+                    "--lab-case", "door", "--frames", "166",
+                    "--lab-dump", str(smooth_dir), "--lab-capture", cap_list,
+                ],
+                cwd=root,
+            )
+            open_arr = np.asarray(
+                [float(load_pfm(smooth_dir / f"frames/{fi:06d}/indirect_raw.pfm").mean()) for fi in open_frames],
+                dtype=np.float64,
+            )
+            close_arr = np.asarray(
+                [float(load_pfm(smooth_dir / f"frames/{fi:06d}/indirect_raw.pfm").mean()) for fi in close_frames],
+                dtype=np.float64,
+            )
+            dv_open = np.diff(open_arr) / np.maximum(open_arr[:-1], 1e-6)
+            d2_open = np.abs(open_arr[2:] - 2.0 * open_arr[1:-1] + open_arr[:-2]) / np.maximum(open_arr[1:-1], 1e-6)
+            dv_close = np.diff(close_arr) / np.maximum(close_arr[:-1], 1e-6)
+            d2_close = np.abs(close_arr[2:] - 2.0 * close_arr[1:-1] + close_arr[:-2]) / np.maximum(close_arr[1:-1], 1e-6)
 
-        min_drel_open_pct = float(dv_open.min() * 100.0)
-        max_drel_open_pct = float(dv_open.max() * 100.0)
-        mean_jerk_open_pct = float(d2_open.mean() * 100.0)
-        max_jerk_open_pct = float(d2_open.max() * 100.0)
-        max_drel_close_pct = float(dv_close.max() * 100.0)
-        mean_jerk_close_pct = float(d2_close.mean() * 100.0)
-        max_jerk_close_pct = float(d2_close.max() * 100.0)
+            min_drel_open_pct = float(dv_open.min() * 100.0)
+            max_drel_open_pct = float(dv_open.max() * 100.0)
+            mean_jerk_open_pct = float(d2_open.mean() * 100.0)
+            max_jerk_open_pct = float(d2_open.max() * 100.0)
+            max_drel_close_pct = float(dv_close.max() * 100.0)
+            mean_jerk_close_pct = float(d2_close.mean() * 100.0)
+            max_jerk_close_pct = float(d2_close.max() * 100.0)
 
-        report["dynamics"][solver].update(
-            smooth_open_min_drel_pct=min_drel_open_pct,
-            smooth_open_max_drel_pct=max_drel_open_pct,
-            smooth_open_mean_jerk_pct=mean_jerk_open_pct,
-            smooth_open_max_jerk_pct=max_jerk_open_pct,
-            smooth_close_max_drel_pct=max_drel_close_pct,
-            smooth_close_mean_jerk_pct=mean_jerk_close_pct,
-            smooth_close_max_jerk_pct=max_jerk_close_pct,
-        )
-        print(
-            f"  [{solver:6s} | open  f45..f95] min_dRel={min_drel_open_pct:+.2f}% max_dRel={max_drel_open_pct:+.2f}% "
-            f"mean_jerk={mean_jerk_open_pct:.2f}% max_jerk={max_jerk_open_pct:.2f}%",
-            flush=True,
-        )
-        print(
-            f"  [{solver:6s} | close f118..165] max_dRel={max_drel_close_pct:+.2f}% "
-            f"mean_jerk={mean_jerk_close_pct:.2f}% max_jerk={max_jerk_close_pct:.2f}%",
-            flush=True,
-        )
-        if (
-            min_drel_open_pct < -1.5
-            or mean_jerk_open_pct > 2.5
-            or max_jerk_open_pct > 10.0
-            or max_drel_close_pct > 1.5
-            or mean_jerk_close_pct > 2.5
-            or max_jerk_close_pct > 10.0
-        ):
-            raise RuntimeError(f"Dynamic motion flicker gate failed for {solver}: {report['dynamics'][solver]}")
+            report["dynamics"][solver][f"smooth_{res_tag}"] = dict(
+                open_min_drel_pct=min_drel_open_pct,
+                open_max_drel_pct=max_drel_open_pct,
+                open_mean_jerk_pct=mean_jerk_open_pct,
+                open_max_jerk_pct=max_jerk_open_pct,
+                close_max_drel_pct=max_drel_close_pct,
+                close_mean_jerk_pct=mean_jerk_close_pct,
+                close_max_jerk_pct=max_jerk_close_pct,
+            )
+            print(
+                f"  [{solver:6s} | {res_tag} open  f45..f95] min_dRel={min_drel_open_pct:+.2f}% max_dRel={max_drel_open_pct:+.2f}% "
+                f"mean_jerk={mean_jerk_open_pct:.2f}% max_jerk={max_jerk_open_pct:.2f}%",
+                flush=True,
+            )
+            print(
+                f"  [{solver:6s} | {res_tag} close f118..165] max_dRel={max_drel_close_pct:+.2f}% "
+                f"mean_jerk={mean_jerk_close_pct:.2f}% max_jerk={max_jerk_close_pct:.2f}%",
+                flush=True,
+            )
+            if (
+                min_drel_open_pct < -1.5
+                or mean_jerk_open_pct > 2.5
+                or max_jerk_open_pct > 10.0
+                or max_drel_close_pct > 1.5
+                or mean_jerk_close_pct > 2.5
+                or max_jerk_close_pct > 10.0
+            ):
+                raise RuntimeError(f"Dynamic motion flicker gate failed for {solver}/{res_tag}: {report['dynamics'][solver]}")
 
     # -------------------------------------------------------------------------
     # 4. Full-Screen Accuracy vs Offline Multi-Bounce Path Tracing Reference
@@ -618,11 +625,13 @@ def verify_all(
             report["pt_compare"][cname] = {}
             for solver in ("none", "b3", "n3_gnn"):
                 d_dir = root / f"pt_{solver}_{cname}"
+                w_args = ["--lab-gnn-weights", str(weights_path)] if solver == "n3_gnn" else []
                 run_cli(
                     exe,
                     [
                         "--headless", "--width", "160", "--height", "90", "--scale", "1",
                         "--scene", "gilab", "--lab-calibrate", "--lab-solver", solver,
+                        *w_args,
                         "--lab-dump", str(d_dir), *cargs,
                     ],
                     cwd=root,
@@ -704,18 +713,25 @@ def verify_all(
         env = os.environ.copy()
         if vvl_dir is not None and vvl_dir.exists():
             env["VK_LAYER_PATH"] = str(vvl_dir)
+        vvl_active = False
         for solver in ("none", "b3", "n3_gnn"):
+            w_args = ["--lab-gnn-weights", str(weights_path)] if solver == "n3_gnn" else []
             for cname in ("door", "maze", "black", "mix"):
                 v_args = [
                     "--headless", "--width", "641", "--height", "361", "--scale", "1",
                     "--scene", "gilab", "--lab-calibrate", "--lab-solver", solver,
+                    *w_args,
                     "--lab-case", cname, "--lab-inspect", "split", "--frames", "3",
                 ]
                 if solver != "none":
                     v_args.append("--lab-gi-detail")
-                run_cli(debug_exe, v_args, cwd=root, env=env, expect_rc=0, timeout=180)
+                out = run_cli(debug_exe, v_args, cwd=root, env=env, expect_rc=0, timeout=180)
+                if "Vulkan validation layer enabled." in out:
+                    vvl_active = True
         report["vvl"]["passed"] = True
-        print("  [PASS] Debug Vulkan Validation: 0 errors across none/b3/n3_gnn x door/maze/black/mix (641x361)", flush=True)
+        report["vvl"]["vvl_layer_active"] = vvl_active
+        vvl_note = "VVL active" if vvl_active else "Debug build (VK_LAYER_KHRONOS_validation not installed on host)"
+        print(f"  [PASS] Debug Vulkan Validation ({vvl_note}): 0 errors across none/b3/n3_gnn x door/maze/black/mix (641x361)", flush=True)
 
     return report
 

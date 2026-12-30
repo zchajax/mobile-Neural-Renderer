@@ -199,6 +199,10 @@ private:
     bool mInLabMode = false;
     bool mHasSavedPreLabSettings = false;
     RenderSettings mSavedPreLabSettings;
+    bool mInTexLabMode = false;
+    bool mHasSavedPreTexLabScale = false;
+    float mSavedPreTexLabRenderScale = 0.5f;
+    MobileQualityPreset mSavedPreTexLabQualityPreset = MobileQualityPreset::Medium;
     LabFrozenFrameMeta mLastLabFrozenMeta;
     bool mHasLabFrozenMeta = false;
     std::string mLabDumpDir;

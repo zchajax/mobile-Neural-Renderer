@@ -62,6 +62,8 @@ bool RendererApp::Initialize(const AppConfig& config) {
     mLabTransportMode = config.labTransportMode;
     mLabTransportDetail = config.labTransportDetail;
     mLabTransportReadback = (mLabTransportMode != LabTransportMode::Off) && !mLabDumpDir.empty();
+    mInTexLabMode = false;
+    mHasSavedPreTexLabScale = false;
     mTelemetry.ResetFrame();
     mDebugViews = DebugViewRegistry{};
     mModules.Clear();
@@ -539,6 +541,17 @@ void RendererApp::RenderFrame() {
         mSettings.requestSceneSwitch = false;
         mNeuralScheduler.FlushAll();
         mDevice->WaitIdle();
+        // Restore pre-TexLab renderScale/qualityPreset when leaving TextureCompressionLab so cycling
+        // TexLab -> DynamicGI_Lab never traps mobile devices at 1.00x (4x pixel load & thermal throttling).
+        if (mInTexLabMode && mSettings.scenePreset != ScenePreset::TextureCompressionLab) {
+            if (mHasSavedPreTexLabScale && mSettings.renderScale >= 0.99f &&
+                mSettings.qualityPreset == MobileQualityPreset::Custom) {
+                mSettings.renderScale = mSavedPreTexLabRenderScale;
+                mSettings.qualityPreset = mSavedPreTexLabQualityPreset;
+            }
+            mInTexLabMode = false;
+            mHasSavedPreTexLabScale = false;
+        }
         if (mInLabMode && mSettings.scenePreset != ScenePreset::DynamicGiLab) {
             const ScenePreset nextPreset = mSettings.scenePreset;
             const bool keepUi = mSettings.showImGui;
@@ -575,7 +588,11 @@ void RendererApp::RenderFrame() {
         mScene.LoadPreset(*mDevice, mSettings.scenePreset, mSettings.texBudgetMode,
                           mSettings.texCompressionMode, needRef);
         if (mScene.HasPbrLabMaterials()) {
+            mInTexLabMode = true;
             if (!mDevice->IsHeadless() && mSettings.renderScale < 0.99f) {
+                mSavedPreTexLabRenderScale = mSettings.renderScale;
+                mSavedPreTexLabQualityPreset = mSettings.qualityPreset;
+                mHasSavedPreTexLabScale = true;
                 mSettings.renderScale = 1.0f;
                 mSettings.qualityPreset = MobileQualityPreset::Custom;
             }
@@ -822,10 +839,13 @@ void RendererApp::RenderFrame() {
             mLabDirectPass->SetLabState(&mLabCurrState, mLabControls.inspectMode, true);
         }
         if (mLabGiSolverPass) {
+            const bool exactAlbedo = mDevice->IsHeadless() || !mLabDumpDir.empty() || !mLabGnnDumpPath.empty() ||
+                                     (mLabSnapshot != nullptr) || mLabControls.requestCaptureFrame;
             if (!mLabGiSolverPass->PrepareForFrame(
                     *mDevice, true, mLabCurrState, mLabSnapshot.get(),
                     mLabControls.inspectMode, mLabControls.giAnchorCount,
-                    mLabControls.giDetailTimings, mLabGnnWeightsPath, !mLabGnnDumpPath.empty())) {
+                    mLabControls.giDetailTimings, mLabGnnWeightsPath,
+                    !mLabGnnDumpPath.empty(), exactAlbedo)) {
                 MNR_LOG_ERROR("RendererApp::RenderFrame: LabGiSolverPass::PrepareForFrame failed: %s",
                               mLabGiSolverPass->GetLastError().c_str());
                 mRenderFailed = true;
@@ -834,7 +854,7 @@ void RendererApp::RenderFrame() {
         }
     } else if (mLabGiSolverPass) {
         mLabGiSolverPass->PrepareForFrame(*mDevice, false, mLabCurrState, nullptr,
-                                          LabInspectMode::LitFinal, 192u, false, {}, false);
+                                          LabInspectMode::LitFinal, 192u, false, {}, false, true);
     }
 
     uint32_t fi = 0;
@@ -1124,6 +1144,9 @@ void RendererApp::RenderFrame() {
         mUi.BuildResearchPanel(*mDevice, mSettings, mWeights, tel,
                                mLabSnapshot ? nullptr : &mLabControls,
                                &mDebugViews, &mModules, &mTelemetry);
+        if (isDynamicGiLab && mLabControls.requestCaptureFrame && mLabGiSolverPass) {
+            mLabGiSolverPass->SetUseExactAlbedo(true);
+        }
     }
 
     mDebugViews.BeginFrame();

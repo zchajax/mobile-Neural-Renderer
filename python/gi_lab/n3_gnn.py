@@ -48,6 +48,8 @@ def pack_gnn_graphs(
     g: Dict[str, np.ndarray],
     device: torch.device,
     include_targets: bool = True,
+    obs_tag: str = "E4",
+    normalize_k_ratio_to_e4: bool = False,
 ) -> Dict:
     """Packs split observations (feat_E4, l_D_unit) and sparse anchor graph (b3)
     into per-(state, light) tensors for end-to-end differentiable AnchorGNN.
@@ -57,10 +59,12 @@ def pack_gnn_graphs(
     Strictly validates finiteness, non-negativity, anchor bounds, and canonical
     (state, light, local_qidx) row alignment (fail-closed on any mismatch).
     """
+    h0_key = f"h0_{obs_tag}"
+    feat_key = f"feat_{obs_tag}"
     n_states, rows, k_deg = g["neighbor"].shape
-    a_cnt = int(g["h0_E4"].shape[1])
+    a_cnt = int(g[h0_key].shape[1])
     q_cnt = int(rows - a_cnt)
-    n_sl = int(g["h0_E4"].shape[0])
+    n_sl = int(g[h0_key].shape[0])
     if n_states <= 0 or q_cnt <= 0 or a_cnt <= 0 or k_deg <= 0:
         raise ValueError(f"Invalid graph dimensions: states={n_states}, rows={rows}, a={a_cnt}, k={k_deg}")
     n_lights = np.asarray(g["n_lights"], dtype=np.int64)
@@ -158,8 +162,12 @@ def pack_gnn_graphs(
         r_nrm[:, :, 1:2], encl_raw, vis_frac, r_alb, env_alb_w, np.log1p(mean_dist),
     ], axis=-1).astype(np.float32)  # [S, R, 10]
 
-    h0_a = _require_finite(g["h0_E4"], "h0_E4", nonnegative=True).astype(np.float32)
-    f4_q = _require_finite(d["feat_E4"], "feat_E4").astype(np.float32).reshape(n_sl, q_cnt, 32)
+    h0_a = _require_finite(g[h0_key], h0_key, nonnegative=True).astype(np.float32)
+    f4_q = _require_finite(d[feat_key], feat_key).astype(np.float32).reshape(n_sl, q_cnt, 32).copy()
+    if normalize_k_ratio_to_e4 and n_sl > 0:
+        # Match live lab_features_spatial.comp.hlsl ABI (constant 16/144 when lit, 0 when empty)
+        lit_mask = f4_q[:, :, 30] > 0.0
+        f4_q[:, :, 30] = np.where(lit_mask, np.float32(16.0 / 144.0), np.float32(0.0))
     d_q = _require_finite(d["l_D_unit"], "l_D_unit", nonnegative=True).astype(np.float32).reshape(n_sl, q_cnt, 1)
 
     pack: Dict = dict(
@@ -526,6 +534,10 @@ def train_gnn_single_seed(
     weight_decay: float = 3e-4,
     diff_weight: float = 0.30,
     log_weight: float = 0.08,
+    alt_tr_pack: Optional[Dict] = None,
+    alt_prob: float = 0.0,
+    log_scale: float = 50.0,
+    rel_weight: float = 0.0,
 ) -> Dict:
     """Trains ONE single seed of ZeroConservingAnchorGNN with strict 'val' world-MSE selection."""
     if tr_pack["n_sl"] == 0:
@@ -556,26 +568,32 @@ def train_gnn_single_seed(
 
     for step in range(1, max_steps + 1):
         model.train()
-        idx = torch.randint(0, n_sl, (batch_graphs,), device=device)
-        t_pred = model(tr_pack, idx)
-        g_p = t_pred * tr_pack["l_int"][idx]
-        g_r = tr_pack["t_ref"][idx] * tr_pack["l_int"][idx]
+        use_alt = (alt_tr_pack is not None) and (alt_prob > 0.0) and (np.random.random() < alt_prob)
+        cur_pack = alt_tr_pack if use_alt else tr_pack
+        idx = torch.randint(0, cur_pack["n_sl"], (batch_graphs,), device=device)
+        t_pred = model(cur_pack, idx)
+        g_p = t_pred * cur_pack["l_int"][idx]
+        g_r = cur_pack["t_ref"][idx] * cur_pack["l_int"][idx]
         err_n = (g_p - g_r) / norm_scale
-        w_b = tr_pack["sl_w"][idx][:, None, None]
+        w_b = cur_pack["sl_w"][idx][:, None, None]
         loss = (w_b * (err_n ** 2)).mean()
         if log_weight > 0.0:
             loss_log = (w_b * F.huber_loss(
-                torch.log1p(g_p * 50.0), torch.log1p(g_r * 50.0), reduction="none", delta=0.25,
+                torch.log1p(g_p * log_scale), torch.log1p(g_r * log_scale), reduction="none", delta=0.25,
             )).mean()
             loss = loss + float(log_weight) * loss_log
+        if rel_weight > 0.0:
+            # Penalize overestimation on dim deep-shadow multi-bounce regions (e.g. maze_f0)
+            rel_err = (g_p - g_r) / (g_r.detach() + 0.005)
+            loss = loss + float(rel_weight) * (w_b * F.huber_loss(rel_err, torch.zeros_like(rel_err), reduction="none", delta=1.0)).mean()
 
         if diff_weight > 0.0 and n_pairs > 0:
-            pi = torch.randint(0, n_pairs, (max(batch_graphs // 2, 1),), device=device)
-            ia, ib = tr_pack["pa"][pi], tr_pack["pb"][pi]
-            ta = model(tr_pack, ia) * tr_pack["l_int"][ia]
-            tb = model(tr_pack, ib) * tr_pack["l_int"][ib]
-            ra = tr_pack["t_ref"][ia] * tr_pack["l_int"][ia]
-            rb = tr_pack["t_ref"][ib] * tr_pack["l_int"][ib]
+            pi = torch.randint(0, len(cur_pack["pa"]), (max(batch_graphs // 2, 1),), device=device)
+            ia, ib = cur_pack["pa"][pi], cur_pack["pb"][pi]
+            ta = model(cur_pack, ia) * cur_pack["l_int"][ia]
+            tb = model(cur_pack, ib) * cur_pack["l_int"][ib]
+            ra = cur_pack["t_ref"][ia] * cur_pack["l_int"][ia]
+            rb = cur_pack["t_ref"][ib] * cur_pack["l_int"][ib]
             loss = loss + float(diff_weight) * ((((tb - ta) - (rb - ra)) / norm_scale) ** 2).mean()
 
         opt.zero_grad(set_to_none=True)

@@ -65,7 +65,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     x[23] = sng1.x; x[24] = sng1.y; x[25] = sng1.z; x[26] = sng1.w;
     x[27] = sng2.x; x[28] = sng2.y;
 
-    // LayerNorm(29)
+    // LayerNorm(29) in FP32, then pack into mhalf4 for native FP16/FP32 vectorized MLP FMA
     float mean = 0.0;
     [unroll] for (uint i = 0; i < 29; ++i) mean += x[i];
     mean *= (1.0 / 29.0);
@@ -75,28 +75,60 @@ void main(uint3 tid : SV_DispatchThreadID) {
         var += d * d;
     }
     float invStd = rsqrt(var * (1.0 / 29.0) + 1e-5);
+    mhalf xH[29];
     [unroll] for (uint i = 0; i < 29; ++i) {
-        x[i] = (x[i] - mean) * invStd * labGnnWeights[GNN_OFF_EDGE_LN_W + i] + labGnnWeights[GNN_OFF_EDGE_LN_B + i];
+        float normV = (x[i] - mean) * invStd * labGnnWeights[GNN_OFF_EDGE_LN_W + i] + labGnnWeights[GNN_OFF_EDGE_LN_B + i];
+#if defined(MNR_FP16) && (MNR_FP16 == 1)
+        normV = clamp(normV, -512.0, 512.0);
+#endif
+        xH[i] = mhalf(normV);
     }
 
-    // Fused Linear(29->32) -> SiLU -> Linear(32->16) (no 32-element hidden array spill)
-    float y[16];
-    [unroll] for (uint o = 0; o < 16; ++o) y[o] = labGnnWeights[GNN_OFF_EDGE_L2_B + o];
+    // Fused Linear(29->32) -> SiLU -> Linear(32->16) using 4-wide mhalf4 ALU FMA
+    mhalf4 yH[4];
+    [unroll]
+    for (uint o4 = 0u; o4 < 4u; ++o4) {
+        uint bOff = GNN_OFF_EDGE_L2_B + o4 * 4u;
+        yH[o4] = mhalf4(
+            mhalf(labGnnWeights[bOff + 0u]), mhalf(labGnnWeights[bOff + 1u]),
+            mhalf(labGnnWeights[bOff + 2u]), mhalf(labGnnWeights[bOff + 3u]));
+    }
 
     [loop]
-    for (uint h = 0; h < 32; ++h) {
-        float acc = labGnnWeights[GNN_OFF_EDGE_L1_B + h];
+    for (uint h = 0u; h < 32u; ++h) {
+        mhalf acc = mhalf(labGnnWeights[GNN_OFF_EDGE_L1_B + h]);
         uint wOff = GNN_OFF_EDGE_L1_W + h * 29u;
-        [loop]
-        for (uint i = 0; i < 29; ++i) {
-            acc += labGnnWeights[wOff + i] * x[i];
-        }
-        float act = GnnSafeSiLU(acc);
         [unroll]
-        for (uint o = 0; o < 16; ++o) {
-            y[o] += labGnnWeights[GNN_OFF_EDGE_L2_W + o * 32u + h] * act;
+        for (uint i = 0u; i < 28u; i += 4u) {
+            mhalf4 w4 = mhalf4(
+                mhalf(labGnnWeights[wOff + i + 0u]), mhalf(labGnnWeights[wOff + i + 1u]),
+                mhalf(labGnnWeights[wOff + i + 2u]), mhalf(labGnnWeights[wOff + i + 3u]));
+            mhalf4 x4 = mhalf4(xH[i + 0u], xH[i + 1u], xH[i + 2u], xH[i + 3u]);
+            acc += dot(w4, x4);
+        }
+        acc += mhalf(labGnnWeights[wOff + 28u]) * xH[28u];
+        float actF = GnnSafeSiLU(float(acc));
+#if defined(MNR_FP16) && (MNR_FP16 == 1)
+        actF = clamp(actF, -512.0, 512.0);
+#endif
+        mhalf actH = mhalf(actF);
+        [unroll]
+        for (uint o4 = 0u; o4 < 4u; ++o4) {
+            uint oBase = o4 * 4u;
+            mhalf4 wOut = mhalf4(
+                mhalf(labGnnWeights[GNN_OFF_EDGE_L2_W + (oBase + 0u) * 32u + h]),
+                mhalf(labGnnWeights[GNN_OFF_EDGE_L2_W + (oBase + 1u) * 32u + h]),
+                mhalf(labGnnWeights[GNN_OFF_EDGE_L2_W + (oBase + 2u) * 32u + h]),
+                mhalf(labGnnWeights[GNN_OFF_EDGE_L2_W + (oBase + 3u) * 32u + h]));
+            yH[o4] += wOut * actH;
         }
     }
+
+    float y[16];
+    y[0]  = float(yH[0].x); y[1]  = float(yH[0].y); y[2]  = float(yH[0].z); y[3]  = float(yH[0].w);
+    y[4]  = float(yH[1].x); y[5]  = float(yH[1].y); y[6]  = float(yH[1].z); y[7]  = float(yH[1].w);
+    y[8]  = float(yH[2].x); y[9]  = float(yH[2].y); y[10] = float(yH[2].z); y[11] = float(yH[2].w);
+    y[12] = float(yH[3].x); y[13] = float(yH[3].y); y[14] = float(yH[3].z); y[15] = float(yH[3].w);
 
     float ew[16];
     [unroll]

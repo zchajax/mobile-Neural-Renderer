@@ -76,6 +76,7 @@ inline float GnnReadFCap(uint r, uint k) {
 }
 
 inline float GnnSafeSiLU(float x) {
+    if (isnan(x) || isinf(x)) return 0.0;
     float c = clamp(-x, -40.0, 40.0);
     return x / (1.0 + exp(c));
 }

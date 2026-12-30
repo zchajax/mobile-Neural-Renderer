@@ -25,6 +25,21 @@
       "stem": "gbuffer_pbr_ntc_inline",
       "suffix": "_fp16",
       "defines": ["-enable-16bit-types", "-DMNR_FP16=1"]
+    },
+    {
+      "stem": "lab_gnn_edge",
+      "suffix": "_fp16",
+      "defines": ["-enable-16bit-types", "-DMNR_FP16=1"]
+    },
+    {
+      "stem": "lab_gnn_hop1",
+      "suffix": "_fp16",
+      "defines": ["-enable-16bit-types", "-DMNR_FP16=1"]
+    },
+    {
+      "stem": "lab_gnn_readout",
+      "suffix": "_fp16",
+      "defines": ["-enable-16bit-types", "-DMNR_FP16=1"]
     }
   ]
 }
