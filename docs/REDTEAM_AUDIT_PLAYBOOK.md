@@ -42,18 +42,25 @@ Final verdict must be an explicit **`SHIP`** or **`FIX_REQUIRED`**.
 - **Anti-tautology check**: Two broken outputs that both produce zero will compare at `99 dB` PSNR — parity tests must first assert non-degenerate signal, valid visibility mask, and `actual_backend == requested_backend`.
 - **Error-path test**: Verify invalid CLI args or corrupted assets cause the tool/check to return **non-zero**.
 
-### 4. End-to-End Cross-Stage Invariants & Blast-Radius Audit
-- Never validate only an intermediate debug view (`--view gi` or `--view ao`) and assume the final output is clean.
+### 4. End-to-End Cross-Stage Invariants, Interactive Defaults & Visual Triage
+- Never validate only an intermediate debug view (`--view gi` or `--view ao`) and assume the final output is clean — **and conversely, never validate only `Final` at `1.00x` while skipping `GI Only` at interactive default `0.50x`**. Direct lighting and albedo textures mask `1–5%` indirect-field artifacts that stand out immediately in `GI Only`, while `0.50x` (`reconDiv = 4`) exposes missing sparse edge-recovery triggers as blocky stair-steps.
+- **Mandatory Visual Inspection (`GI Only` + `Final`)**: Whenever lighting, reconstruction, or upsampling changes, render and **directly inspect screenshots** (do not rely solely on terminal summary numbers!) at interactive default scale (`0.50x`) and `1.00x` across oblique/close-up angles covering all critical surfaces (ceilings, coplanar wall/lintel/pocket seams, doorway floor thresholds, rotated panels) and non-extreme intermediate states (e.g. `door f=122`, `mix f=60`).
 - **Downstream temporal consumers**: After discrete lighting/scene/camera jumps, test the **final post-TAA / post-Upscale / post-Loupe** output against a cold-start reference at the exact same frame & jitter.
 - **Same-frame multi-view & pass aliasing**: If any pass runs more than once in the same command buffer (e.g., `TexCompareRefPass` + `Main`), verify per-view UBOs/bind groups (`[frame][viewRole]`), `allowHistoryWrite` guards, and no cross-pass resource clobbering.
 - **Blast radius**: Toggle the new feature/mode on and off; confirm unrelated scenes, objects, and non-target pixels do not silently drift.
 
-### 5. Adversarial Numerical & Geometric Edge Probing
-- Global mean PSNR hides catastrophic local failures. Write a 20–60 line throwaway Python/FP64 script in `%TEMP%` to stress-test:
-  - **Spatial continuity & boundary seams**: Sample pairs separated by `±1 mm` across voxel/grid midplanes, thin walls, door jambs, and adjacent box seams (`tEnter ~ 1e-5 m` self-intersection vs neighbor occlusion!).
-  - **Smooth dynamic-motion temporal stability (never rely only on frozen static flicker or single-step jumps!)**: Capture 20–45 consecutive frames across smooth occluder/light motion (e.g., `door f45..f85`) and measure (a) monotonicity / reverse-sign energy drops (`min_dRel`), (b) temporal second-difference jerk (`|G(f+1) - 2*G(f) + G(f-1)| / G(f)`), and (c) static anchor/cache stability across frames.
+### 5. Adversarial Numerical, Geometric, Free-Cam & Depth-Jitter Probing
+- Global mean PSNR/RMSE hides catastrophic local discontinuities (Voronoi facets, coplanar dark wedges, doorway sawtooths). Write a 20–60 line throwaway Python/FP64 script in `%TEMP%` to stress-test:
+  - **4-Point Math-Singularity Audit (for every new shader/geometric formula)**:
+    1. *Parallel-ray / near-zero denominator sign-flip*: Perturb input `P` by `±1e-5 m` along normal and tangent axes so `v.a` crosses `0` (`-1e-6 -> 0 -> +1e-6`); assert Lipschitz continuity (no `rcp(v)` slab-midpoint strobe or branch snap).
+    2. *Flush coplanar non-owner neighbor geometry*: Test rays between two coplanar boxes (`id0`, `id1`) passing within `1–2 mm` of an adjacent coplanar third box (`id2`) sharing the same plane (`lintel`/`front_wall`/`pocket`).
+    3. *Hard `if/continue` cutoff boundaries*: Check whether skipping/clamping at a geometric plane (e.g. SAT `boxTop0`, Top-K truncation) introduces a jump; enforce $C^0$ continuous windowing/blending (`w - wCut`, `satBlend`).
+    4. *Low-res grid phase & sparse edge recovery*: Verify `0.50x` coarse blocks do not stair-step across smooth gradients or single-valid-tap corners, and `uEdgeQueue` stays well within cap even at 4K.
+  - **Local spatial continuity & coplanar-seam scanning**: Automatically scan (a) per-surface interior spatial gradient / second-difference outliers (`P99`, `max`), and (b) every adjacent coplanar `objId` pair (`dot(N_a, N_b) > 0.99`, `|dot(P_a - P_b, N)| < 5 mm`) for cross-seam `max_dG` — in addition to `±1 mm` sampling across voxel midplanes, thin walls, and door jambs.
+  - **Moving Free-Cam temporal stability (World-Point Tracking)**: A fixed camera produces bit-identical depth unprojection every frame and **cannot catch camera-motion depth-jitter flicker**. Always sweep 8–15 consecutive Free-Cam poses (`0.2°–0.5°` yaw/pitch + translation) at `0.50x` (`GI Only`) and `1.00x`, project fixed 3D world-space surface grids (`wall`, `lintel`, `floor`, `panel`) into each frame with bilinear sampling, and assert zero strobe flips and smooth bounded variation (`< 0.5%` / `< 0.5/255` sRGB on planar walls).
+  - **Smooth dynamic-motion temporal stability (never rely only on frozen static flicker or single-step jumps!)**: Capture 20–45 consecutive frames across smooth occluder/light motion (e.g., `door f45..f95`, `panel f30..f90`, `mix f30..f90`) and measure (a) monotonicity / reverse-sign energy drops (`min_dRel`), (b) temporal second-difference jerk (`|G(f+1) - 2*G(f) + G(f-1)| / G(f)`), and (c) static anchor/cache stability across frames.
   - **Physical invariants**: Energy linearity (`2x` light intensity -> `2x` radiance), superposition (`L_a + L_b == L_ab`), order independence (swapping light array indices), bounce convergence (`4/8/12/16` bounces), and two-batch A/B Monte Carlo noise estimates.
-  - **NaN / Inf / FP16 safety**: Assert `0 NaN` and `0 Inf` across every exported PFM / tensor / buffer; guard `normalize(0)`, `rsqrt(0)`, `log(0)`, and FP16 overflow (`> 65504`).
+  - **NaN / Inf / FP16 safety**: Assert `0 NaN` and `0 Inf` across every exported PFM / tensor / buffer; guard `normalize(0)`, `rsqrt(0)`, `log(0)`, `sqrt(max(x, 0))`, and FP16 overflow (`> 65504`).
 
 ### 6. Cross-Backend (Vulkan 1.1 / Metal 2.4) & Offline-vs-Runtime Parity
 - **Vulkan 1.1**: Run **Debug Vulkan Validation** across every new scene, view mode, split/loupe combination, readback, and scene-switch cycle -> **0 Validation Errors / 0 Assertions**. Audit `VkRenderPass` compatibility (e.g. read-only depth + `LOAD_OP_CLEAR` is illegal), RAW/WAW barriers (even when image layout is unchanged!), and `TRANSFER_WRITE -> HOST_READ` readback sync.
@@ -77,10 +84,10 @@ When launching an independent Red-Team subagent for any substantial change:
 1. Give it exact scope (`git diff` base commit + list of new files + design spec/invariants).
 2. Explicitly prohibit modifying any tracked repository file (`git status` must be unchanged when audit finishes).
 3. Require it to run at least:
-   - Bytecode/reflection manifest inspection (Pillar 1)
+   - Bytecode/reflection manifest inspection + real `spirv-val` + multi-target SPV parity (Pillar 1)
    - Debug Vulkan Validation on new & edge-case scenarios (Pillars 2 & 6)
    - At least one fault-injection or negative-control check in `%TEMP%` (Pillars 2 & 3)
-   - At least one targeted numerical/seam/parity probe when math, geometry, or shaders changed (Pillars 4 & 5)
+   - Targeted numerical/seam/parity, **moving Free-Cam world-point stability**, **offline `±1e-5 m` perturbation**, **smooth dynamic-motion jerk**, **local coplanar-seam + `0.50x` `GI Only` visual triage**, and **per-stage GPU timing / queue budget** probes when math, geometry, or shaders changed (Pillars 4, 5 & 7)
    - Cross-backend Vulkan/Metal symmetry & lifecycle check (Pillar 6)
 4. Require structured output:
    - `Verdict`: `SHIP` or `FIX_REQUIRED`
