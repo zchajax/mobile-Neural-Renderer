@@ -58,11 +58,11 @@ CANONICAL_GNN_2H_SPEC: Tuple[Tuple[str, Tuple[int, ...], int], ...] = (
 TOTAL_GNN_2H_FLOATS = 29356
 
 
-def export_gnn_2h_mnrw(ckpt_path: Path, out_path: Path) -> int:
+def export_gnn_2h_mnrw(ckpt_path: Path, out_path: Path, *, allow_legacy_v1: bool = False) -> int:
     ckpt = load_gnn_checkpoint(ckpt_path)
     model = instantiate_gnn_from_ckpt(ckpt, torch.device("cpu"))
     cfg = model.config_dict()
-    expected_cfg = {
+    expected_base = {
         "hops": 2,
         "lat_ch": 16,
         "edge_h": 32,
@@ -71,8 +71,14 @@ def export_gnn_2h_mnrw(ckpt_path: Path, out_path: Path) -> int:
         "use_maxpool": True,
         "use_direct": True,
     }
-    if cfg != expected_cfg:
-        raise ValueError(f"Unsupported GNN config for GPU 2h export: {cfg} != {expected_cfg}")
+    arch_ver = cfg.get("arch_version", "v1")
+    cfg_base = {k: v for k, v in cfg.items() if k != "arch_version"}
+    allowed_arch = ("v1", "v2_neumann") if allow_legacy_v1 else ("v2_neumann",)
+    if cfg_base != expected_base or arch_ver not in allowed_arch:
+        raise ValueError(
+            f"Unsupported GNN config/arch for GPU 2h v2_neumann export: {cfg} "
+            f"(expected base={expected_base}, arch_version in {allowed_arch})"
+        )
 
     sd = model.state_dict()
     tensors: List[Tuple[str, List[float]]] = []
@@ -121,8 +127,13 @@ def main() -> None:
         default=_ROOT / "assets" / "weights" / "default_lab_gnn_2h.mnrw",
         help="Output .mnrw path",
     )
+    ap.add_argument(
+        "--allow-legacy-v1",
+        action="store_true",
+        help="Explicitly allow exporting legacy v1 checkpoints (unsafe for M10 v2_neumann GPU shaders)",
+    )
     args = ap.parse_args()
-    n = export_gnn_2h_mnrw(args.ckpt.resolve(strict=True), args.out)
+    n = export_gnn_2h_mnrw(args.ckpt.resolve(strict=True), args.out, allow_legacy_v1=args.allow_legacy_v1)
     print(f"[OK] Exported {n} FP32 params (28 tensors, {args.out.stat().st_size} B) -> {args.out}")
 
 

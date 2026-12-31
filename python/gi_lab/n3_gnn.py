@@ -240,12 +240,15 @@ class ZeroConservingAnchorGNN(nn.Module):
         read_h: int = 96,
         use_maxpool: bool = True,
         use_direct: bool = True,
+        arch_version: str = "v2_neumann",
     ):
         super().__init__()
         if hops < 1 or hops > 4:
             raise ValueError(f"hops must be in [1..4], got {hops}")
         if lat_ch < 6:
             raise ValueError(f"lat_ch must be >= 6, got {lat_ch}")
+        if arch_version not in ("v1", "v2_neumann"):
+            raise ValueError(f"Unsupported arch_version '{arch_version}' (expected 'v1' or 'v2_neumann')")
         self.hops = int(hops)
         self.lat_ch = int(lat_ch)
         self.edge_h = int(edge_h)
@@ -253,6 +256,7 @@ class ZeroConservingAnchorGNN(nn.Module):
         self.read_h = int(read_h)
         self.use_maxpool = bool(use_maxpool)
         self.use_direct = bool(use_direct)
+        self.arch_version = str(arch_version)
         self.register_buffer("luma_w", torch.tensor([0.2126, 0.7152, 0.0722], dtype=torch.float32), persistent=False)
 
         # 1. Light-independent edge form-factor corrector (29 -> edge_h -> lat_ch)
@@ -317,10 +321,16 @@ class ZeroConservingAnchorGNN(nn.Module):
         nn.init.zeros_(self.read_net[-1].bias)
         with torch.no_grad():
             b = self.read_net[-1].bias.view(self.n_carriers, 3)
-            b[0].fill_(0.95)
-            b[5].fill_(2.00)
-            if self.hops >= 2:
-                b[6].fill_(2.00)
+            if self.arch_version == "v2_neumann":
+                # Residual Neumann-series skip already provides +1.0 * H0; init starts near physical B3
+                b[5].fill_(1.50)
+                if self.hops >= 2:
+                    b[6].fill_(1.50)
+            else:
+                b[0].fill_(0.95)
+                b[5].fill_(2.00)
+                if self.hops >= 2:
+                    b[6].fill_(2.00)
 
     def config_dict(self) -> Dict:
         return {
@@ -331,6 +341,7 @@ class ZeroConservingAnchorGNN(nn.Module):
             "read_h": self.read_h,
             "use_maxpool": self.use_maxpool,
             "use_direct": self.use_direct,
+            "arch_version": self.arch_version,
         }
 
     def macs_estimate(self, a_cnt: int = 128, q_cnt: int = 64, k_deg: int = 16) -> Dict[str, int]:
@@ -383,8 +394,8 @@ class ZeroConservingAnchorGNN(nn.Module):
             idx = flat_nbr.unsqueeze(-1).expand(B, R * K, C)
             return torch.gather(src, 1, idx).reshape(B, R, K, C)
 
-        f_cap_pos = f_cap.clamp_min(0.0)
-        vis_pos = vis.clamp_min(0.0)
+        vis_pos = vis.clamp(0.0, 1.0)
+        f_cap_pos = f_cap.clamp_min(0.0) * vis_pos
         h0_a_pos = h0_a.clamp_min(0.0)
         a_alb_pos = a_alb.clamp_min(0.0)
 
@@ -413,8 +424,12 @@ class ZeroConservingAnchorGNN(nn.Module):
             q_hop_rgb.append(self.msg_to_rgb[hop](msg_q))
             q_b3_rgb.append(b3_nxt[:, A:, :])
             if self.use_maxpool:
-                vq = vis_pos[:, A:, :].unsqueeze(-1)
-                q_b3_max.append((refl_b3[:, A:, :, :] * vq).max(dim=2).values)
+                if self.arch_version == "v2_neumann":
+                    # Physics-bounded form-factor-weighted dominant neighbor irradiance (<= b3_rgb)
+                    q_b3_max.append((f_cap_pos[:, A:, :].unsqueeze(-1) * refl_b3[:, A:, :, :]).max(dim=2).values)
+                else:
+                    vq = vis_pos[:, A:, :].unsqueeze(-1)
+                    q_b3_max.append((refl_b3[:, A:, :, :] * vq).max(dim=2).values)
 
             if hop + 1 < self.hops:
                 msg_a = msg_all[:, :A, :]
@@ -453,6 +468,44 @@ class ZeroConservingAnchorGNN(nn.Module):
             ctx_parts.append(torch.log1p(q_b3_rgb[hop].clamp_min(0.0).mean(dim=-1, keepdim=True) * 100.0))
             if self.use_maxpool:
                 ctx_parts.append(lhdr(q_b3_max[hop].clamp_min(0.0)))
+
+        if self.arch_version == "v2_neumann":
+            # Neumann-series + Omega^2 enclosure-bounded carriers:
+            # G = ReLU(H0 + sum_c w_c * C_c) with |w_c| <= 4.0 and zero unoccluded VPL leakage.
+            encl_cap = f_cap_pos[:, A:, :].sum(dim=-1, keepdim=True)  # [0, 0.96], strictly 0 in open sky
+            e2 = encl_cap * encl_cap
+            c_h0 = H0 * encl_cap
+            c_h2 = H2 * e2
+            c_h3 = H3 * e2
+            c_h4 = H4 * e2
+            c_h6 = H6
+            carriers = [c_h0, c_h2, c_h3, c_h4, c_h6] + q_hop_rgb + q_b3_rgb
+            if self.use_maxpool:
+                carriers = carriers + q_b3_max
+
+            luma_w = self.luma_w.to(device=H0.device, dtype=H0.dtype)
+            e_env = ((c_h0 + 0.2 * c_h4) * luma_w).sum(dim=-1, keepdim=True)
+            for hop in range(self.hops):
+                e_env = e_env + (q_b3_rgb[hop].clamp_min(0.0) * luma_w).sum(dim=-1, keepdim=True)
+
+            if self.use_direct:
+                d_pos = d_q.clamp_min(0.0)
+                own_alb = node_geom[:, A:, 3:6].clamp_min(0.0)
+                env_alb = env_alb_q.clamp_min(0.0)  # already O(encl_cap)
+                d_env = d_pos * env_alb * encl_cap  # O(encl_cap^2)
+                d_gate = d_pos / (d_pos + 1e-4)
+                d_h0_e = d_gate * c_h0 * encl_cap   # O(encl_cap^2)
+                d_self2 = d_env * own_alb           # exact 2-bounce self-return O(encl_cap^2)
+                d_alb_e = d_pos * own_alb * e2      # O(encl_cap^2)
+                ctx_parts.extend([lhdr(d_pos), lhdr(d_env), lhdr(d_h0_e), d_gate])
+                carriers.extend([d_env, d_h0_e, d_self2, d_alb_e])
+                e_env = e_env + ((d_env + d_self2) * luma_w).sum(dim=-1, keepdim=True)
+
+            carriers.append(e_env.expand(B, Q, 3))
+            C_stack = torch.stack(carriers, dim=2)
+            ctx = torch.cat(ctx_parts, dim=-1)
+            w = 4.0 * torch.tanh(self.read_net(ctx).view(B, Q, self.n_carriers, 3) / 4.0)
+            return F.relu(H0 + (w * C_stack).sum(dim=2))
 
         carriers: List[torch.Tensor] = [H0, H2, H3, H4, H6] + q_hop_rgb + q_b3_rgb
         if self.use_maxpool:
@@ -538,6 +591,8 @@ def train_gnn_single_seed(
     alt_prob: float = 0.0,
     log_scale: float = 50.0,
     rel_weight: float = 0.0,
+    rel_eps: float = 0.005,
+    arch_version: str = "v2_neumann",
 ) -> Dict:
     """Trains ONE single seed of ZeroConservingAnchorGNN with strict 'val' world-MSE selection."""
     if tr_pack["n_sl"] == 0:
@@ -548,6 +603,7 @@ def train_gnn_single_seed(
     model = ZeroConservingAnchorGNN(
         hops=hops, lat_ch=lat_ch, edge_h=edge_h, node_h=node_h,
         read_h=read_h, use_maxpool=use_maxpool, use_direct=use_direct,
+        arch_version=arch_version,
     ).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max_steps, eta_min=2e-5)
@@ -584,7 +640,7 @@ def train_gnn_single_seed(
             loss = loss + float(log_weight) * loss_log
         if rel_weight > 0.0:
             # Penalize overestimation on dim deep-shadow multi-bounce regions (e.g. maze_f0)
-            rel_err = (g_p - g_r) / (g_r.detach() + 0.005)
+            rel_err = (g_p - g_r) / (g_r.detach() + float(rel_eps))
             loss = loss + float(rel_weight) * (w_b * F.huber_loss(rel_err, torch.zeros_like(rel_err), reduction="none", delta=1.0)).mean()
 
         if diff_weight > 0.0 and n_pairs > 0:
@@ -646,7 +702,11 @@ def train_gnn_single_seed(
 
 
 def instantiate_gnn_from_ckpt(ckpt: Dict, device: torch.device) -> ZeroConservingAnchorGNN:
-    model = ZeroConservingAnchorGNN(**ckpt["config"]).to(device)
+    cfg = dict(ckpt["config"])
+    # Backward compatibility: pre-M10 checkpoints omitted arch_version -> default to "v1"
+    if "arch_version" not in cfg:
+        cfg["arch_version"] = "v1"
+    model = ZeroConservingAnchorGNN(**cfg).to(device)
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
     return model

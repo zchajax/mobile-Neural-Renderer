@@ -45,7 +45,9 @@ public:
                          bool detailTimings,
                          const std::string& gnnWeightsPath,
                          bool enableParityReadback,
-                         bool useExactAlbedo = true);
+                         bool useExactAlbedo = true,
+                         bool glossyIndirect = false,
+                         float glossyRoughness = 0.25f);
 
     // Call ONLY when GPU is idle (e.g. scene switch out of DynamicGI_Lab) to reclaim 100% VRAM.
     void ReleaseDynamicResources(rhi::IRhiDevice& device);
@@ -53,8 +55,12 @@ public:
     // Forces next PrepareForFrame() with N3Gnn to reload the .mnrw weight file from disk.
     void InvalidateGnnWeightsCache() { mLoadedWeightsPath.clear(); }
 
-    // Allows late same-frame promotion (e.g. interactive ImGui Capture button) before Execute().
+    // Allows late same-frame promotion (e.g. interactive ImGui Capture / Glossy toggle) before Execute().
     void SetUseExactAlbedo(bool useExact) { mUseExactAlbedo = useExact; }
+    void SetGlossyIndirect(bool enabled, float roughness) {
+        mGlossyIndirect = enabled;
+        mGlossyRoughness = roughness;
+    }
 
     // Optional Desktop-only GPU parity verification dump (MNRGNN01 format).
     bool DumpParity(rhi::IRhiDevice& device, uint32_t frameIndex, const std::string& path);
@@ -77,6 +83,7 @@ private:
         rhi::BufferHandle input;      // CpuToGpu mapped labIn
         rhi::BufferHandle work;       // GpuOnly (or GpuToCpu when mReadback) labWork
         rhi::BufferHandle gnn;        // GpuOnly (or GpuToCpu when mReadback) labGnn
+        rhi::BufferHandle anchorDir;  // GpuOnly L1-SH directional indirect per anchor (12 KB)
         rhi::BufferHandle edgeQueue;  // GpuOnly indirect dispatch queue for sparse edge recovery (512 KB)
         rhi::BindGroupHandle trGroup;
         rhi::BindGroupHandle gnnGroup;
@@ -103,7 +110,8 @@ private:
         glm::mat4 invViewProj;
         glm::vec4 renderSizeInvSize;
         glm::uvec4 halfSizeAndMode; // lowW, lowH, inspectMode, useExactAlbedoById
-        glm::vec4 splitAndParams;   // splitPosition, reconDiv, repOff, 0
+        glm::vec4 splitAndParams;   // splitPosition, reconDiv, repOff, maxEdgeItems
+        glm::vec4 camPosAndGlossy;  // xyz = cameraWorldPos, w = glossyRoughness (<=0 disabled)
     };
 
     bool EnsureGnnWeightsLoaded(rhi::IRhiDevice& device, const std::string& path);
@@ -122,6 +130,8 @@ private:
     bool mDetailTimings = false;
     bool mReadback = false;
     bool mUseExactAlbedo = true;
+    bool mGlossyIndirect = false;
+    float mGlossyRoughness = 0.25f;
     bool mPrepareOk = false;
     std::string mLastError;
 
@@ -156,12 +166,14 @@ private:
     // Pipelines & BindGroupLayouts
     rhi::BindGroupLayoutHandle mTrLayout;
     rhi::BindGroupLayoutHandle mGnnLayout;
+    rhi::BindGroupLayoutHandle mDirResolveLayout;
     rhi::BindGroupLayoutHandle mReconLayout;
     rhi::BindGroupLayoutHandle mCompLayout;
     rhi::BindGroupLayoutHandle mEdgeRecoverLayout;
     std::array<rhi::PipelineHandle, TrCount> mTrPipes{};
     std::array<rhi::PipelineHandle, GnnCount> mGnnPipes{};
     std::array<rhi::PipelineHandle, GnnCount> mGnnPipesFp16{};
+    rhi::PipelineHandle mDirResolvePipe;
     rhi::PipelineHandle mReconPipe;
     rhi::PipelineHandle mCompPipe;
     rhi::PipelineHandle mEdgeRecoverPipe;

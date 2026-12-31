@@ -845,7 +845,8 @@ void RendererApp::RenderFrame() {
                     *mDevice, true, mLabCurrState, mLabSnapshot.get(),
                     mLabControls.inspectMode, mLabControls.giAnchorCount,
                     mLabControls.giDetailTimings, mLabGnnWeightsPath,
-                    !mLabGnnDumpPath.empty(), exactAlbedo)) {
+                    !mLabGnnDumpPath.empty(), exactAlbedo,
+                    mLabControls.glossyIndirect, mLabControls.glossyRoughness)) {
                 MNR_LOG_ERROR("RendererApp::RenderFrame: LabGiSolverPass::PrepareForFrame failed: %s",
                               mLabGiSolverPass->GetLastError().c_str());
                 mRenderFailed = true;
@@ -1144,8 +1145,11 @@ void RendererApp::RenderFrame() {
         mUi.BuildResearchPanel(*mDevice, mSettings, mWeights, tel,
                                mLabSnapshot ? nullptr : &mLabControls,
                                &mDebugViews, &mModules, &mTelemetry);
-        if (isDynamicGiLab && mLabControls.requestCaptureFrame && mLabGiSolverPass) {
-            mLabGiSolverPass->SetUseExactAlbedo(true);
+        if (isDynamicGiLab && mLabGiSolverPass) {
+            if (mLabControls.requestCaptureFrame) {
+                mLabGiSolverPass->SetUseExactAlbedo(true);
+            }
+            mLabGiSolverPass->SetGlossyIndirect(mLabControls.glossyIndirect, mLabControls.glossyRoughness);
         }
     }
 

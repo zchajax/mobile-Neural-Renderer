@@ -322,17 +322,21 @@ void RegisterRuntimeOptions(OptionRegistry& reg, RenderSettings& s, LabControls&
         [&lab](const std::string& raw, std::string& err) -> bool {
             LabInspectMode im = LabInspectMode::LitFinal;
             if (!ParseLabInspectName(raw, im)) {
-                err = "unknown lab inspect mode '" + raw + "' (valid: final, direct, indirect, id, normal, depth, albedo, split)";
+                err = "unknown lab inspect mode '" + raw + "' (valid: final, direct, indirect, id, normal, depth, albedo, split, dir)";
                 return false;
             }
             lab.inspectMode = im;
             return true;
         },
-        "DynamicGI_Lab inspect mode (final|direct|indirect|id|normal|depth|albedo|split)", "--lab-inspect", "lab_inspect");
+        "DynamicGI_Lab inspect mode (final|direct|indirect|id|normal|depth|albedo|split|dir)", "--lab-inspect", "lab_inspect");
     reg.AddUInt32("DynamicGI_Lab", "lab.gi_anchors", &lab.giAnchorCount, 16u, 256u,
                   "DynamicGI_Lab live surface anchor count [16..256]", "--lab-gi-anchors", "lab_gi_anchors");
     reg.AddBool("DynamicGI_Lab", "lab.gi_detail", &lab.giDetailTimings,
                 "Emit per-stage GPU timestamps inside LabGiSolverPass", "--lab-gi-detail", "lab_gi_detail", true, true);
+    reg.AddBool("DynamicGI_Lab", "lab.glossy", &lab.glossyIndirect,
+                "Enable real-time SG glossy indirect reflection from Neural L1-SH", "--lab-glossy", "lab_glossy", true, true);
+    reg.AddFloat("DynamicGI_Lab", "lab.roughness", &lab.glossyRoughness, 0.06f, 0.95f, false,
+                 "DynamicGI_Lab glossy indirect surface roughness [0.06..0.95]", "--lab-roughness", "lab_roughness");
 }
 
 void RegisterLaunchOptions(OptionRegistry& reg,

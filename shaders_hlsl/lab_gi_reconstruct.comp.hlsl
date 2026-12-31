@@ -3,17 +3,18 @@
 // and verifies candidates with airtight exact OBB visibility (early-out after 4 visible, 0.00% leak).
 #include "common/lab_recon_common.hlsli"
 
-MNR_BIND(2, 0) Texture2D<float4> uDepth;
-MNR_BIND(3, 0) Texture2D<float4> uNormalRoughness;
-MNR_BIND(4, 0) Texture2D<uint>   uObjectId;
+MNR_BIND(3, 0) Texture2D<float4> uDepth;
+MNR_BIND(4, 0) Texture2D<float4> uNormalRoughness;
+MNR_BIND(5, 0) Texture2D<uint>   uObjectId;
 
-MNR_BIND(5, 0) cbuffer LabGiReconstructUbo {
+MNR_BIND(6, 0) cbuffer LabGiReconstructUbo {
     float4x4 invViewProj;
     uint4    extents;     // x = fullW, y = fullH, z = lowW, w = lowH
     float4   invFullSize; // xy = 1 / fullSize, z = reconDiv (2 or 4), w = repOff (0 or 2)
 };
 
-MNR_BIND(6, 0) [[vk::image_format("rgba32f")]] RWTexture2D<float4> uOutIndirectHalf;
+MNR_BIND(7, 0) [[vk::image_format("rgba32f")]] RWTexture2D<float4> uOutIndirectHalf;
+MNR_BIND(8, 0) [[vk::image_format("rgba16f")]] RWTexture2D<float4> uOutDirHalf;
 
 [numthreads(8, 8, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
@@ -43,8 +44,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_
 
     // Uniform workgroup call (GroupMemoryBarrierWithGroupSync safe for all 64 lanes).
     // Preserves validVis in .w so occluded 0-visible-anchor samples are NOT splatted by Composite.
-    float4 outG4 = ReconstructPixelGlobal(lane, validPx, P, N, objId);
+    float4 outDir4 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 outG4 = ReconstructPixelGlobal(lane, validPx, P, N, objId, outDir4);
 
     if (!inBounds) return;
     uOutIndirectHalf[lpx] = outG4;
+    uOutDirHalf[lpx]      = outDir4;
 }

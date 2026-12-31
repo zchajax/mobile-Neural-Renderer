@@ -5,6 +5,7 @@
 
 groupshared float4 sFeatures[6][64];
 groupshared float4 sFluxStats[64]; // x = totalFlux, y = facingFlux, z = visFlux, w = 0
+groupshared float4 sDirV1[64];     // xyz = 1st-bounce visible VPL L1 directional moment, w = 0
 
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
@@ -30,6 +31,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
     float totalFlux = 0.0;
     float facingFlux = 0.0;
     float visFlux = 0.0;
+    float3 v1Dir = float3(0.0, 0.0, 0.0);
 
     [loop]
     for (uint i = lane; i < slotCount; i += 64u) {
@@ -64,13 +66,15 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
 
         float3 bh = fluxW.xyz / (LAB_PI * (r2 + vNrmArea.w / LAB_PI));
         float3 pair = bh * (a * b);
-        h0 += pair * vis;
+        float3 pairVis = pair * vis;
+        h0 += pairVis;
         h1 += pair;
         h2 += bh * (a * vis);
         h3 += bh * (b * vis);
         h4 += bh * vis;
         h5 += bh;
-        h6 += pair * vis * min(r * 0.25, 1.0);
+        h6 += pairVis * min(r * 0.25, 1.0);
+        v1Dir += dir * dot(pairVis, float3(0.2126, 0.7152, 0.0722));
     }
 
     sFeatures[0][lane] = float4(h0, h1.x);
@@ -80,6 +84,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
     sFeatures[4][lane] = float4(h5.yz, h6.xy);
     sFeatures[5][lane] = float4(h6.z, h7);
     sFluxStats[lane]   = float4(totalFlux, facingFlux, visFlux, 0.0);
+    sDirV1[lane]       = float4(v1Dir, 0.0);
 
     [loop]
     for (uint stride = 32u; stride > 0u; stride >>= 1u) {
@@ -90,6 +95,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
                 sFeatures[w][lane] += sFeatures[w][lane + stride];
             }
             sFluxStats[lane] += sFluxStats[lane + stride];
+            sDirV1[lane]     += sDirV1[lane + stride];
         }
     }
 
@@ -109,6 +115,6 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
             sFluxStats[0].y * invTot,
             (totW > 1e-12) ? (float(LAB_K) / float(LAB_N)) : 0.0,
             sFluxStats[0].z * invTot));
-        labWork[dst + 8u] = uint4(0u, 0u, 0u, 0u);
+        labWork[dst + 8u] = asuint(float4(sDirV1[0].xyz, 0.0));
     }
 }

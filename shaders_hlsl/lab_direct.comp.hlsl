@@ -187,6 +187,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID) {
         if (abs(u - splitX) < renderSizeInvSize.z * 1.5) {
             disp = float3(1.0, 0.85, 0.25);
         }
+    } else if (inspectMode == 8u) {
+        disp = float3(0.0, 0.0, 0.0);
     }
 
     uOutSceneColor[px] = float4(disp, 1.0);

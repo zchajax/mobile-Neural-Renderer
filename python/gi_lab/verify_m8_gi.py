@@ -51,10 +51,11 @@ def _lamp_work_words(rows: int, texels: int) -> int:
     return 1 + _LAB_K + 4 * _LAB_N + 11 * rows + texels // 64 + 3 * texels
 
 
-def load_gnn_from_mnrw(path: Path) -> ZeroConservingAnchorGNN:
+def load_gnn_from_mnrw(path: Path, arch_version: str = "v2_neumann") -> ZeroConservingAnchorGNN:
     raw = load_mnrw(str(path))
     model = ZeroConservingAnchorGNN(
-        hops=2, lat_ch=16, edge_h=32, node_h=64, read_h=96, use_maxpool=True, use_direct=True
+        hops=2, lat_ch=16, edge_h=32, node_h=64, read_h=96,
+        use_maxpool=True, use_direct=True, arch_version=arch_version,
     )
     sd = {}
     for k, p in model.state_dict().items():
@@ -472,6 +473,39 @@ def verify_all(
             raise RuntimeError(
                 f"Color bleeding check failed on {solver}: red={red_rgb} grn={grn_rgb} gray={gry_rgb}"
             )
+
+    # M10-B Directional L1-SH & SG Glossy Indirect Verification (zero-leak closed + active open)
+    from PIL import Image
+    dir_closed_png = root / "m10_dir_closed.png"
+    dir_open_png = root / "m10_dir_open.png"
+    gloss_closed_png = root / "m10_glossy_closed.png"
+    gloss_open_png = root / "m10_glossy_open.png"
+    diff_open_png = root / "m10_diffuse_open.png"
+    common_m10 = [
+        "--headless", "--width", "320", "--height", "180", "--scale", "1",
+        "--scene", "gilab", "--lab-calibrate", "--lab-solver", "n3_gnn",
+        "--lab-gnn-weights", str(weights_path), "--lab-case", "door", "--frames", "1",
+    ]
+    run_cli(exe, [*common_m10, "--lab-frame", "0", "--lab-inspect", "dir", "--screenshot", str(dir_closed_png)], cwd=root)
+    run_cli(exe, [*common_m10, "--lab-frame", "60", "--lab-inspect", "dir", "--screenshot", str(dir_open_png)], cwd=root)
+    run_cli(exe, [*common_m10, "--lab-frame", "0", "--lab-glossy", "--lab-roughness", "0.2", "--screenshot", str(gloss_closed_png)], cwd=root)
+    run_cli(exe, [*common_m10, "--lab-frame", "60", "--lab-glossy", "--lab-roughness", "0.2", "--screenshot", str(gloss_open_png)], cwd=root)
+    run_cli(exe, [*common_m10, "--lab-frame", "60", "--screenshot", str(diff_open_png)], cwd=root)
+    img_dc = np.asarray(Image.open(dir_closed_png).convert("RGB"), dtype=np.float32) / 255.0
+    img_do = np.asarray(Image.open(dir_open_png).convert("RGB"), dtype=np.float32) / 255.0
+    img_gc = np.asarray(Image.open(gloss_closed_png).convert("RGB"), dtype=np.float32) / 255.0
+    img_go = np.asarray(Image.open(gloss_open_png).convert("RGB"), dtype=np.float32) / 255.0
+    img_df = np.asarray(Image.open(diff_open_png).convert("RGB"), dtype=np.float32) / 255.0
+    gloss_delta = float(np.mean(np.abs(img_go - img_df)))
+    print(
+        f"  [n3_gnn | m10_dir_gloss ] dir_closed_max={float(img_dc.max()):.4f} dir_open_mean={float(img_do.mean()):.4f} "
+        f"| glossy_closed_max={float(img_gc.max()):.4f} glossy_vs_diff_L1={gloss_delta:.4f}",
+        flush=True,
+    )
+    if float(img_dc.max()) > 0.0 or float(img_gc.max()) > 0.0:
+        raise RuntimeError(f"M10-B sealed-room zero-leak violated: dir_max={img_dc.max()} glossy_max={img_gc.max()}")
+    if float(img_do.mean()) < 0.05 or gloss_delta < 0.002:
+        raise RuntimeError(f"M10-B directional/glossy response inactive: dir_mean={img_do.mean()} gloss_delta={gloss_delta}")
 
     # -------------------------------------------------------------------------
     # 3. Dynamic Convergence (door-step t90 <= 2 frames) & Static Flicker (0%)

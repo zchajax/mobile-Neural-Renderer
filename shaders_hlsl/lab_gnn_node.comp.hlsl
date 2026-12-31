@@ -59,12 +59,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
     labGnn[fcBase + 2] = float4(fCap[8],  fCap[9],  fCap[10], fCap[11]);
     labGnn[fcBase + 3] = float4(fCap[12], fCap[13], fCap[14], fCap[15]);
 
-    // Store node_geom[0..9] as 3 float4 words:
+    // Store node_geom[0..9] as 3 float4 words; ng2.z caches encl_cap = sum(f_cap) in [0, 0.96]:
     // [0..3]: rNrm.y, enclRaw, visFrac, rAlb.x
     // [4..7]: rAlb.y, rAlb.z, envAlbW.x, envAlbW.y
-    // [8..9]: envAlbW.z, log1p(meanDist)
+    // [8..10]: envAlbW.z, log1p(meanDist), enclCap
     uint ngBase = GnnNodeGeomBase(r);
     labGnn[ngBase + 0] = float4(rNrm.y, enclRaw, visFrac, rAlb.x);
     labGnn[ngBase + 1] = float4(rAlb.y, rAlb.z, envAlbW.x, envAlbW.y);
-    labGnn[ngBase + 2] = float4(envAlbW.z, log(1.0 + max(meanDist, 0.0)), 0.0, 0.0);
+    labGnn[ngBase + 2] = float4(envAlbW.z, log(1.0 + max(meanDist, 0.0)), fSum, 0.0);
 }

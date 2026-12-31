@@ -247,6 +247,7 @@ const char* LabInspectName(LabInspectMode mode) {
         case LabInspectMode::Depth:         return "depth";
         case LabInspectMode::Albedo:        return "albedo";
         case LabInspectMode::SplitDirectGi: return "split";
+        case LabInspectMode::IndirectDir:   return "dir";
         case LabInspectMode::LitFinal:
         default:
             return "final";
@@ -262,6 +263,7 @@ bool ParseLabInspectName(const std::string& name, LabInspectMode& outMode) {
     if (name == "depth")    { outMode = LabInspectMode::Depth; return true; }
     if (name == "albedo")   { outMode = LabInspectMode::Albedo; return true; }
     if (name == "split")    { outMode = LabInspectMode::SplitDirectGi; return true; }
+    if (name == "dir")      { outMode = LabInspectMode::IndirectDir; return true; }
     return false;
 }
 
@@ -1090,9 +1092,10 @@ bool RunDynamicGiLabCpuSelfTest(std::string* outReport) {
         ParseLabSolverName("n3_gnn", sm) && sm == LabSolverMode::N3Gnn &&
         !ParseLabSolverName("invalid_solver", sm) &&
         ParseLabInspectName("split", im) && im == LabInspectMode::SplitDirectGi &&
+        ParseLabInspectName("dir", im) && im == LabInspectMode::IndirectDir &&
         ParseLabInspectName("indirect", im) && im == LabInspectMode::IndirectG &&
         !ParseLabInspectName("bad_mode", im);
-    check("Lab solver/inspect name parsers", parseOk, "none|b3|n3_gnn and final..split");
+    check("Lab solver/inspect name parsers", parseOk, "none|b3|n3_gnn and final..dir");
 
     std::vector<LabAnchor> ancA, ancB;
     LabState s60Perm = s60;

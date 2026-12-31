@@ -131,22 +131,40 @@ class TestZeroConservingAnchorGNN(unittest.TestCase):
         g["h0_E4"][:] = 0.0
 
         cpu = torch.device("cpu")
-        for hops in (2, 3):
-            model = n3_gnn.ZeroConservingAnchorGNN(hops=hops, lat_ch=12, edge_h=16, node_h=24, read_h=32).to(cpu)
-            with torch.no_grad():
-                for name, p in model.named_parameters():
-                    if "bias" in name:
-                        p.fill_(2.5)
-                    else:
-                        p.normal_(0.0, 0.5)
-            pack = n3_gnn.pack_gnn_graphs(d, g, cpu, include_targets=False)
-            out = n3_gnn.eval_gnn_pack(model, pack)
-            self.assertEqual(float(np.abs(out).max()), 0.0, f"Zero conservation violated for hops={hops}")
+        for arch_ver in ("v1", "v2_neumann"):
+            for hops in (2, 3):
+                model = n3_gnn.ZeroConservingAnchorGNN(
+                    hops=hops, lat_ch=12, edge_h=16, node_h=24, read_h=32, arch_version=arch_ver,
+                ).to(cpu)
+                with torch.no_grad():
+                    for name, p in model.named_parameters():
+                        if "bias" in name:
+                            p.fill_(2.5)
+                        else:
+                            p.normal_(0.0, 0.5)
+                pack = n3_gnn.pack_gnn_graphs(d, g, cpu, include_targets=False)
+                out = n3_gnn.eval_gnn_pack(model, pack)
+                self.assertEqual(float(np.abs(out).max()), 0.0, f"Zero conservation violated for {arch_ver}/hops={hops}")
 
-            g_sub = dict(g, h0_E4=np.full_like(g["h0_E4"], 4e-33))
-            pack_sub = n3_gnn.pack_gnn_graphs(d, g_sub, cpu, include_targets=False)
-            out_sub = n3_gnn.eval_gnn_pack(model, pack_sub)
-            self.assertLess(float(np.abs(out_sub).max()), 1e-25, "Subnormal leak amplified!")
+                g_sub = dict(g, h0_E4=np.full_like(g["h0_E4"], 4e-33))
+                pack_sub = n3_gnn.pack_gnn_graphs(d, g_sub, cpu, include_targets=False)
+                out_sub = n3_gnn.eval_gnn_pack(model, pack_sub)
+                self.assertLess(float(np.abs(out_sub).max()), 1e-25, "Subnormal leak amplified!")
+
+            # Open-sky physical boundary for v2_neumann: encl_cap==0 & H0==0 & D>0 -> strictly 0.0!
+            if arch_ver == "v2_neumann":
+                d_sky = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in d.items()}
+                g_sky = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in g.items()}
+                d_sky["l_D_unit"][:] = 2.5
+                g_sky["vis_proxy"][:] = False
+                m_sky = n3_gnn.ZeroConservingAnchorGNN(
+                    hops=2, lat_ch=12, edge_h=16, node_h=24, read_h=32, arch_version="v2_neumann",
+                ).to(cpu)
+                with torch.no_grad():
+                    for name, p in m_sky.named_parameters():
+                        p.fill_(2.0) if "bias" in name else p.normal_(0.0, 0.5)
+                out_sky = n3_gnn.eval_gnn_pack(m_sky, n3_gnn.pack_gnn_graphs(d_sky, g_sky, cpu, include_targets=False))
+                self.assertEqual(float(np.abs(out_sky).max()), 0.0, "Open-sky zero-enclosure conservation violated!")
 
     def test_zero_dead_parameters_via_gradient_flow(self):
         """Every single model parameter must participate in backward gradient flow (hops=2 & hops=3)."""
@@ -333,6 +351,40 @@ class TestZeroConservingAnchorGNN(unittest.TestCase):
             ort_out = sess.run(None, feeds)[0]
             ref_out = np.fromfile(b_dir / manifest["golden"]["outputs_f64"][0], dtype=np.float64).reshape(ort_out.shape)
             self.assertLess(float(np.abs(ort_out.astype(np.float64) - ref_out).max()), 1e-5)
+
+    def test_export_mnrw_rejects_legacy_v1_by_default(self):
+        """GPU shaders execute v2_neumann; export_gnn_2h_mnrw must reject v1 checkpoints unless explicitly opted in."""
+        from . import export_lab_gnn_weights
+
+        cpu = torch.device("cpu")
+        with tempfile.TemporaryDirectory(prefix="mnr_gnn_exp_") as tmp:
+            m_v1 = n3_gnn.ZeroConservingAnchorGNN(
+                hops=2, lat_ch=16, edge_h=32, node_h=64, read_h=96,
+                use_maxpool=True, use_direct=True, arch_version="v1",
+            ).to(cpu)
+            ck_v1_path = Path(tmp) / "v1.npz"
+            n3_gnn.save_gnn_checkpoint({
+                "arch": "ZeroConservingAnchorGNN",
+                "config": m_v1.config_dict(),
+                "state_dict": {k: v.detach().cpu().clone() for k, v in m_v1.state_dict().items()},
+                "seed": 11,
+            }, ck_v1_path)
+            with self.assertRaises(ValueError):
+                export_lab_gnn_weights.export_gnn_2h_mnrw(ck_v1_path, Path(tmp) / "bad.mnrw")
+
+            m_v2 = n3_gnn.ZeroConservingAnchorGNN(
+                hops=2, lat_ch=16, edge_h=32, node_h=64, read_h=96,
+                use_maxpool=True, use_direct=True, arch_version="v2_neumann",
+            ).to(cpu)
+            ck_v2_path = Path(tmp) / "v2.npz"
+            n3_gnn.save_gnn_checkpoint({
+                "arch": "ZeroConservingAnchorGNN",
+                "config": m_v2.config_dict(),
+                "state_dict": {k: v.detach().cpu().clone() for k, v in m_v2.state_dict().items()},
+                "seed": 11,
+            }, ck_v2_path)
+            n = export_lab_gnn_weights.export_gnn_2h_mnrw(ck_v2_path, Path(tmp) / "ok.mnrw")
+            self.assertEqual(n, export_lab_gnn_weights.TOTAL_GNN_2H_FLOATS)
 
 
 if __name__ == "__main__":

@@ -34,8 +34,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         float3 h0j = GnnFiniteNonNeg3(asfloat(labWork[FeatureBase(l, j)].xyz));
         float3 albj = max(asfloat(labIn[RowBase(j) + 2].xyz), 0.0);
         float3 refl = h0j * albj;
-        b3Sum += fc * refl;
-        b3Max = max(b3Max, refl);
+        float3 contrib = fc * refl;
+        b3Sum += contrib;
+        b3Max = max(b3Max, contrib);
     }
 
     uint mDst = GnnMsg1Base(l, r);

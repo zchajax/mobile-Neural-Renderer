@@ -30,6 +30,8 @@ constexpr uint32_t kLabD = 16;
 constexpr uint32_t kLabRsmRes = 32;
 constexpr uint32_t kMaxEdgeRecoverItems = 131072u; // Covers >5% of native 2322x1080 (512 KB per slot)
 constexpr uint64_t kEdgeQueueBytes = 16ull + static_cast<uint64_t>(kMaxEdgeRecoverItems) * sizeof(uint32_t);
+constexpr uint32_t kMaxAnchorDirRows = 768u; // Up to 512 anchors + 256 snapshot queries
+constexpr uint64_t kAnchorDirBytes = static_cast<uint64_t>(kMaxAnchorDirRows) * 16ull; // 12 KB per slot
 constexpr double kMaxTransportSpanMeters = 32.0;
 
 inline uint32_t ComputeReconDiv(uint32_t rw, uint32_t rh) {
@@ -167,7 +169,7 @@ bool LabGiSolverPass::IsEnabled(const FrameContext& fc) const {
 
 bool LabGiSolverPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& /*targets*/, rhi::Format /*outputFormat*/) {
     static_assert(sizeof(ReconstructUboGpu) == 96, "std140 ReconstructUboGpu size mismatch");
-    static_assert(sizeof(CompositeUboGpu) == 112, "std140 CompositeUboGpu size mismatch");
+    static_assert(sizeof(CompositeUboGpu) == 128, "std140 CompositeUboGpu size mismatch");
     static_assert(kGnn2hSpec[27].offset + kGnn2hSpec[27].count == kGnn2hParamCount, "GNN 2h weight layout mismatch");
 
     // 1. Shared transport layout (matches LabTransportPass & lab_*.comp.hlsl)
@@ -251,12 +253,13 @@ bool LabGiSolverPass::Initialize(rhi::IRhiDevice& device, const RenderTargets& /
         }
     }
 
-    // Reflected screen-space reconstruction, composite & indirect sparse edge-recovery pipelines
+    // Reflected directional L1-SH resolve, screen-space reconstruction, composite & indirect edge-recovery pipelines
+    mDirResolvePipe  = rhi::CreateComputePipelineReflected(device, "lab_gi_dir_resolve.comp",  mDirResolveLayout,  "LabGiDirResolve");
     mReconPipe       = rhi::CreateComputePipelineReflected(device, "lab_gi_reconstruct.comp",  mReconLayout,       "LabGiReconstruct");
     mCompPipe        = rhi::CreateComputePipelineReflected(device, "lab_gi_composite.comp",    mCompLayout,        "LabGiComposite");
     mEdgeRecoverPipe = rhi::CreateComputePipelineReflected(device, "lab_gi_edge_recover.comp", mEdgeRecoverLayout, "LabGiEdgeRecover");
-    if (!mReconPipe.IsValid() || !mCompPipe.IsValid() || !mEdgeRecoverPipe.IsValid()) {
-        MNR_LOG_ERROR("LabGiSolverPass: failed to create reconstruction/composite/edge-recovery pipelines");
+    if (!mDirResolvePipe.IsValid() || !mReconPipe.IsValid() || !mCompPipe.IsValid() || !mEdgeRecoverPipe.IsValid()) {
+        MNR_LOG_ERROR("LabGiSolverPass: failed to create dir-resolve/reconstruction/composite/edge-recovery pipelines");
         Destroy(device);
         return false;
     }
@@ -340,7 +343,8 @@ void LabGiSolverPass::ReleaseGnnOnlyResources(rhi::IRhiDevice& device) {
 bool LabGiSolverPass::EnsureSlotBuffers(rhi::IRhiDevice& device, uint32_t needInWords, uint32_t needWorkWords,
                                         uint32_t needGnnWords, bool needGnn, bool readback) {
     const bool needAllocInWork =
-        !mSlots[0].input.IsValid() || !mSlots[0].work.IsValid() || !mSlots[0].edgeQueue.IsValid() ||
+        !mSlots[0].input.IsValid() || !mSlots[0].work.IsValid() ||
+        !mSlots[0].anchorDir.IsValid() || !mSlots[0].edgeQueue.IsValid() ||
         needInWords > mCapInWords || needWorkWords > mCapWorkWords ||
         (mAllocatedReadback != readback);
     const bool needAllocGnn =
@@ -381,6 +385,7 @@ bool LabGiSolverPass::EnsureSlotBuffers(rhi::IRhiDevice& device, uint32_t needIn
             device.DestroyBindGroup(mSlots[i].gnnGroup);
             device.DestroyBuffer(mSlots[i].input);
             device.DestroyBuffer(mSlots[i].work);
+            device.DestroyBuffer(mSlots[i].anchorDir);
             device.DestroyBuffer(mSlots[i].edgeQueue);
             mSlots[i].validUpload = false;
 
@@ -390,15 +395,20 @@ bool LabGiSolverPass::EnsureSlotBuffers(rhi::IRhiDevice& device, uint32_t needIn
             mSlots[i].work = device.CreateBuffer({
                 workBytes, workUsage, workMem, readback, "LabGiWork"
             });
+            mSlots[i].anchorDir = device.CreateBuffer({
+                kAnchorDirBytes, rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst,
+                rhi::MemoryUsage::GpuOnly, false, "LabGiAnchorDir"
+            });
             mSlots[i].edgeQueue = device.CreateBuffer({
                 kEdgeQueueBytes,
                 rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect | rhi::BufferUsage::TransferDst,
                 rhi::MemoryUsage::GpuOnly, false, "LabGiEdgeQueue"
             });
-            if (!mSlots[i].input.IsValid() || !mSlots[i].work.IsValid() || !mSlots[i].edgeQueue.IsValid() ||
+            if (!mSlots[i].input.IsValid() || !mSlots[i].work.IsValid() ||
+                !mSlots[i].anchorDir.IsValid() || !mSlots[i].edgeQueue.IsValid() ||
                 !GetMappedPassBuffer<uint32_t>(device, mSlots[i].input, static_cast<uint64_t>(newCapIn) * 4ull) ||
                 (readback && !GetMappedPassBuffer<uint32_t>(device, mSlots[i].work, static_cast<uint64_t>(newCapWork) * 4ull))) {
-                mLastError = "LabGiSolverPass: failed to allocate labIn/labWork/edgeQueue buffers";
+                mLastError = "LabGiSolverPass: failed to allocate labIn/labWork/anchorDir/edgeQueue buffers";
                 ReleaseDynamicResources(device);
                 return false;
             }
@@ -466,6 +476,10 @@ bool LabGiSolverPass::EnsureSlotBuffers(rhi::IRhiDevice& device, uint32_t needIn
                 if (needAllocInWork && mSlots[i].work.IsValid()) {
                     cmd.FillBuffer(mSlots[i].work, 0, static_cast<uint64_t>(mCapWorkWords) * 16ull, 0u);
                     cmd.BufferBarrier(mSlots[i].work, rhi::BufferBarrierKind::TransferWriteToComputeRead);
+                }
+                if (needAllocInWork && mSlots[i].anchorDir.IsValid()) {
+                    cmd.FillBuffer(mSlots[i].anchorDir, 0, kAnchorDirBytes, 0u);
+                    cmd.BufferBarrier(mSlots[i].anchorDir, rhi::BufferBarrierKind::TransferWriteToComputeRead);
                 }
                 if (needAllocInWork && mSlots[i].edgeQueue.IsValid()) {
                     cmd.FillBuffer(mSlots[i].edgeQueue, 0, kEdgeQueueBytes, 0u);
@@ -664,12 +678,16 @@ bool LabGiSolverPass::PrepareForFrame(rhi::IRhiDevice& device,
                                       bool detailTimings,
                                       const std::string& gnnWeightsPath,
                                       bool enableParityReadback,
-                                      bool useExactAlbedo) {
+                                      bool useExactAlbedo,
+                                      bool glossyIndirect,
+                                      float glossyRoughness) {
     mLastError.clear();
     mInspectMode = inspectMode;
     mDetailTimings = detailTimings;
     mReadback = enableParityReadback;
     mUseExactAlbedo = useExactAlbedo;
+    mGlossyIndirect = glossyIndirect;
+    mGlossyRoughness = glossyRoughness;
 
     if (!isDynamicGiLab || state.solver == LabSolverMode::None) {
         mState = nullptr;
@@ -769,6 +787,10 @@ void LabGiSolverPass::Setup(RenderGraphBuilder& b, const FrameContext& fc) {
                       {lw, lh, 1, 1, rhi::TextureType::Tex2D,
                        rhi::Format::R32G32B32A32_Float, halfUsage, "RG_LabIndirectHalf"},
                       rhi::ResourceState::StorageReadWrite);
+    b.CreateTransient("Lab.IndirectDirHalf",
+                      {lw, lh, 1, 1, rhi::TextureType::Tex2D,
+                       rhi::Format::R16G16B16A16_Float, halfUsage, "RG_LabIndirectDirHalf"},
+                      rhi::ResourceState::StorageReadWrite);
 }
 
 void LabGiSolverPass::Execute(FrameContext& fc) {
@@ -785,7 +807,7 @@ void LabGiSolverPass::Execute(FrameContext& fc) {
     auto& slot = mSlots[fi];
     const bool useGnn = (mState->solver == LabSolverMode::N3Gnn);
 
-    if (!slot.input.IsValid() || !slot.work.IsValid() || !slot.edgeQueue.IsValid() ||
+    if (!slot.input.IsValid() || !slot.work.IsValid() || !slot.anchorDir.IsValid() || !slot.edgeQueue.IsValid() ||
         !slot.trGroup.IsValid() ||
         (useGnn && (!slot.gnn.IsValid() || !slot.gnnGroup.IsValid() || !mGnnWeightsBuf.IsValid()))) {
         return fc.Fail("LabGiSolverPass: uninitialized GPU frame slot");
@@ -796,9 +818,11 @@ void LabGiSolverPass::Execute(FrameContext& fc) {
     const rhi::TextureHandle indirTex   = fc.blackboard->GetTexture("Lab.Indirect");
     const rhi::TextureHandle litTex     = fc.blackboard->GetTexture("Lab.LitLinear");
     const rhi::TextureHandle halfIndTex = fc.blackboard->GetTexture("Lab.IndirectHalf");
+    const rhi::TextureHandle halfDirTex = fc.blackboard->GetTexture("Lab.IndirectDirHalf");
     if (!objIdTex.IsValid() || !directTex.IsValid() || !indirTex.IsValid() ||
-        !litTex.IsValid() || !halfIndTex.IsValid() || !targets.depth.IsValid() ||
-        !targets.normalRoughness.IsValid() || !targets.albedo.IsValid() || !targets.sceneColor.IsValid()) {
+        !litTex.IsValid() || !halfIndTex.IsValid() || !halfDirTex.IsValid() ||
+        !targets.depth.IsValid() || !targets.normalRoughness.IsValid() ||
+        !targets.albedo.IsValid() || !targets.sceneColor.IsValid()) {
         return fc.Fail("LabGiSolverPass: missing Lab blackboard or G-Buffer textures");
     }
 
@@ -859,9 +883,14 @@ void LabGiSolverPass::Execute(FrameContext& fc) {
     const uint32_t rows = mActiveRowCount;
     const uint32_t rowGroups = PassHelpers::DivUp(rows, 64u);
 
+    if (rows > kMaxAnchorDirRows) {
+        return fc.Fail("LabGiSolverPass: active row count exceeds anchorDir buffer capacity");
+    }
     if (mReadback) {
         cmd.FillBuffer(slot.work, 0, static_cast<uint64_t>(mActiveWorkWords) * 16ull, 0u);
         cmd.BufferBarrier(slot.work, rhi::BufferBarrierKind::TransferWriteToComputeRead);
+        cmd.FillBuffer(slot.anchorDir, 0, kAnchorDirBytes, 0u);
+        cmd.BufferBarrier(slot.anchorDir, rhi::BufferBarrierKind::TransferWriteToComputeRead);
         if (useGnn && mActiveGnnWords > 0u) {
             cmd.FillBuffer(slot.gnn, 0, static_cast<uint64_t>(mActiveGnnWords) * 16ull, 0u);
             cmd.BufferBarrier(slot.gnn, rhi::BufferBarrierKind::TransferWriteToComputeRead);
@@ -953,6 +982,32 @@ void LabGiSolverPass::Execute(FrameContext& fc) {
     }
 
     // -------------------------------------------------------------------------
+    // Phase 2b: All-Bounce L1-SH Directional Indirect Resolver (192 threads, ~0.015 ms)
+    // -------------------------------------------------------------------------
+    {
+        uint32_t scope = UINT32_MAX;
+        if (mDetailTimings) {
+            cmd.BeginDebugLabel("LabGi/DirResolve", {0.45f, 0.85f, 0.45f, 1.0f});
+            scope = cmd.BeginTimestampScope(fi, "LabGi/DirResolve");
+        }
+        using E = rhi::BindGroupEntry;
+        const bool ok = PassHelpers::DispatchCompute(
+            fc, mDirResolvePipe, mDirResolveLayout,
+            {
+                E::StorageBuf(0, slot.input,     static_cast<uint64_t>(mCapInWords) * 16ull),
+                E::StorageBuf(1, slot.work,      static_cast<uint64_t>(mCapWorkWords) * 16ull),
+                E::StorageBuf(2, slot.anchorDir, kAnchorDirBytes),
+            },
+            rowGroups, 1u, 1u);
+        cmd.BufferBarrier(slot.anchorDir, rhi::BufferBarrierKind::ComputeWriteToComputeRead);
+        if (mDetailTimings) {
+            cmd.EndTimestampScope(fi, scope);
+            cmd.EndDebugLabel();
+        }
+        if (!ok || fc.Failed()) return;
+    }
+
+    // -------------------------------------------------------------------------
     // Phase 3: Adaptive Quarter/Half-Res Zero-Seam Global Anchor -> Screen Indirect GI
     // -------------------------------------------------------------------------
     const uint32_t rw = targets.renderExtent.width;
@@ -984,13 +1039,15 @@ void LabGiSolverPass::Execute(FrameContext& fc) {
         const bool ok = PassHelpers::DispatchCompute(
             fc, mReconPipe, mReconLayout,
             {
-                E::StorageBuf(0, slot.input, static_cast<uint64_t>(mCapInWords) * 16ull),
-                E::StorageBuf(1, slot.work,  static_cast<uint64_t>(mCapWorkWords) * 16ull),
-                E::Texture(2, targets.depth),
-                E::Texture(3, targets.normalRoughness),
-                E::Texture(4, objIdTex),
-                E::Uniform(5, slice.buffer, slice.size, slice.offset),
-                E::StorageTex(6, halfIndTex),
+                E::StorageBuf(0, slot.input,     static_cast<uint64_t>(mCapInWords) * 16ull),
+                E::StorageBuf(1, slot.work,      static_cast<uint64_t>(mCapWorkWords) * 16ull),
+                E::StorageBuf(2, slot.anchorDir, kAnchorDirBytes),
+                E::Texture(3, targets.depth),
+                E::Texture(4, targets.normalRoughness),
+                E::Texture(5, objIdTex),
+                E::Uniform(6, slice.buffer, slice.size, slice.offset),
+                E::StorageTex(7, halfIndTex),
+                E::StorageTex(8, halfDirTex),
             },
             PassHelpers::DivUp(lw, 8u), PassHelpers::DivUp(lh, 8u), 1u);
         if (mDetailTimings) {
@@ -1008,13 +1065,14 @@ void LabGiSolverPass::Execute(FrameContext& fc) {
         cmd.UpdateBufferInline(slot.edgeQueue, 0, sizeof(initHeader), initHeader);
         cmd.BufferBarrier(slot.edgeQueue, rhi::BufferBarrierKind::TransferWriteToComputeAndIndirect);
 
-        const rhi::TextureBarrierDesc preComp[4] = {
+        const rhi::TextureBarrierDesc preComp[5] = {
             {halfIndTex,         rhi::ResourceState::ShaderRead},
+            {halfDirTex,         rhi::ResourceState::ShaderRead},
             {indirTex,           rhi::ResourceState::StorageReadWrite},
             {litTex,             rhi::ResourceState::StorageReadWrite},
             {targets.sceneColor, rhi::ResourceState::StorageReadWrite},
         };
-        cmd.TransitionBatch(preComp, 4);
+        cmd.TransitionBatch(preComp, 5);
 
         CompositeUboGpu ubo{};
         ubo.invViewProj = invViewProj;
@@ -1027,6 +1085,11 @@ void LabGiSolverPass::Execute(FrameContext& fc) {
         const float splitPos = fc.settings ? std::clamp(fc.settings->splitPosition, 0.0f, 1.0f) : 0.5f;
         ubo.splitAndParams = glm::vec4(splitPos, static_cast<float>(reconDiv), static_cast<float>(repOff),
                                        static_cast<float>(kMaxEdgeRecoverItems));
+        const glm::vec3 camPos = fc.camera->GetPosition();
+        const float glossyW = (mGlossyIndirect && !mReadback && !mSnapshot)
+            ? std::clamp(mGlossyRoughness, 0.06f, 0.95f)
+            : 0.0f;
+        ubo.camPosAndGlossy = glm::vec4(camPos, glossyW);
         const auto slice = fc.uniforms->Push(fc, ubo);
         if (!slice.IsValid()) {
             return fc.Fail("LabGiSolverPass: failed to allocate CompositeUbo slice");
@@ -1054,6 +1117,7 @@ void LabGiSolverPass::Execute(FrameContext& fc) {
                 E::StorageTex(9, litTex),
                 E::StorageTex(10, targets.sceneColor),
                 E::StorageBuf(11, slot.edgeQueue, kEdgeQueueBytes),
+                E::Texture(12, halfDirTex),
             },
             PassHelpers::DivUp(rw, 8u), PassHelpers::DivUp(rh, 8u), 1u);
         if (mDetailTimings) {
@@ -1077,19 +1141,21 @@ void LabGiSolverPass::Execute(FrameContext& fc) {
         const rhi::BindGroupHandle recoverBg = fc.bindGroupCache->Acquire(
             device, fi, mEdgeRecoverLayout,
             {
-                E::StorageBuf(0, slot.input, static_cast<uint64_t>(mCapInWords) * 16ull),
-                E::StorageBuf(1, slot.work,  static_cast<uint64_t>(mCapWorkWords) * 16ull),
-                E::StorageBuf(2, slot.edgeQueue, kEdgeQueueBytes),
-                E::Texture(3, targets.depth),
-                E::Texture(4, targets.normalRoughness),
-                E::Texture(5, targets.albedo),
-                E::Texture(6, objIdTex),
-                E::Texture(7, directTex),
-                E::Texture(8, halfIndTex),
-                E::Uniform(9, slice.buffer, slice.size, slice.offset),
-                E::StorageTex(10, indirTex),
-                E::StorageTex(11, litTex),
-                E::StorageTex(12, targets.sceneColor),
+                E::StorageBuf(0, slot.input,     static_cast<uint64_t>(mCapInWords) * 16ull),
+                E::StorageBuf(1, slot.work,      static_cast<uint64_t>(mCapWorkWords) * 16ull),
+                E::StorageBuf(2, slot.anchorDir, kAnchorDirBytes),
+                E::StorageBuf(3, slot.edgeQueue, kEdgeQueueBytes),
+                E::Texture(4, targets.depth),
+                E::Texture(5, targets.normalRoughness),
+                E::Texture(6, targets.albedo),
+                E::Texture(7, objIdTex),
+                E::Texture(8, directTex),
+                E::Texture(9, halfIndTex),
+                E::Texture(10, halfDirTex),
+                E::Uniform(11, slice.buffer, slice.size, slice.offset),
+                E::StorageTex(12, indirTex),
+                E::StorageTex(13, litTex),
+                E::StorageTex(14, targets.sceneColor),
             });
         if (!recoverBg.IsValid()) {
             return fc.Fail("LabGiSolverPass: failed to acquire EdgeRecover BindGroup");
@@ -1205,6 +1271,9 @@ uint64_t LabGiSolverPass::BufferBytes() const {
     total += static_cast<uint64_t>(mCapWorkWords) * 16ull * static_cast<uint64_t>(kMaxFramesInFlight);
     total += static_cast<uint64_t>(mCapGnnWords) * 16ull * static_cast<uint64_t>(kMaxFramesInFlight);
     for (const auto& s : mSlots) {
+        if (s.anchorDir.IsValid()) {
+            total += kAnchorDirBytes;
+        }
         if (s.edgeQueue.IsValid()) {
             total += kEdgeQueueBytes;
         }
@@ -1222,6 +1291,7 @@ void LabGiSolverPass::ReleaseDynamicResources(rhi::IRhiDevice& device) {
         device.DestroyBuffer(s.input);
         device.DestroyBuffer(s.work);
         device.DestroyBuffer(s.gnn);
+        device.DestroyBuffer(s.anchorDir);
         device.DestroyBuffer(s.edgeQueue);
         s.validUpload = false;
     }
@@ -1253,11 +1323,13 @@ void LabGiSolverPass::Destroy(rhi::IRhiDevice& device) {
     for (auto& p : mGnnPipes) device.DestroyPipeline(p);
     for (auto& p : mGnnPipesFp16) device.DestroyPipeline(p);
     mUseFp16Gnn = false;
+    device.DestroyPipeline(mDirResolvePipe);
     device.DestroyPipeline(mReconPipe);
     device.DestroyPipeline(mCompPipe);
     device.DestroyPipeline(mEdgeRecoverPipe);
     device.DestroyBindGroupLayout(mTrLayout);
     device.DestroyBindGroupLayout(mGnnLayout);
+    device.DestroyBindGroupLayout(mDirResolveLayout);
     device.DestroyBindGroupLayout(mReconLayout);
     device.DestroyBindGroupLayout(mCompLayout);
     device.DestroyBindGroupLayout(mEdgeRecoverLayout);

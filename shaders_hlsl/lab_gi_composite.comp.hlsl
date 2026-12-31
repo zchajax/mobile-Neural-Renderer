@@ -19,12 +19,14 @@ MNR_BIND(7, 0) cbuffer LabGiCompositeUbo {
     float4   renderSizeInvSize; // xy = fullSize, zw = 1 / fullSize
     uint4    halfSizeAndMode;   // x = lowW, y = lowH, z = inspectMode, w = useExactAlbedoById
     float4   splitAndParams;    // x = splitPosition [0..1], y = reconDiv (2 or 4), z = repOff, w = maxEdgeItems
+    float4   camPosAndGlossy;   // xyz = cameraWorldPos, w = glossyRoughness (<= 0 disables glossy indirect)
 };
 
 MNR_BIND(8, 0)  [[vk::image_format("rgba32f")]] RWTexture2D<float4> uOutIndirect;
 MNR_BIND(9, 0)  [[vk::image_format("rgba32f")]] RWTexture2D<float4> uOutLitLinear;
 MNR_BIND(10, 0) [[vk::image_format("rgba16f")]] RWTexture2D<float4> uOutSceneColor;
 MNR_BIND(11, 0) RWByteAddressBuffer uEdgeQueue;
+MNR_BIND(12, 0) Texture2D<float4> uDirHalf;
 
 groupshared uint sWgCount;
 groupshared uint sWgBase;
@@ -36,6 +38,60 @@ inline float SanitizeNonNeg(float v) {
 
 inline float3 SanitizeNonNeg3(float3 v) {
     return float3(SanitizeNonNeg(v.x), SanitizeNonNeg(v.y), SanitizeNonNeg(v.z));
+}
+
+inline float3 SanitizeFinite3(float3 v) {
+    return float3(
+        (isnan(v.x) || isinf(v.x)) ? 0.0 : v.x,
+        (isnan(v.y) || isinf(v.y)) ? 0.0 : v.y,
+        (isnan(v.z) || isinf(v.z)) ? 0.0 : v.z);
+}
+
+inline float3 ApplySgGlossyIndirect(float3 diffuseLo, float3 G, float3 vDir, float3 N, float3 P,
+                                    float3 camPos, float roughness) {
+    float3 toEye = camPos - P;
+    float e2 = dot(toEye, toEye);
+    if (e2 <= 1e-10) return SanitizeNonNeg3(diffuseLo);
+    float3 V = toEye * rsqrt(e2);
+    float NdotV = clamp(dot(N, V), 1e-3, 1.0);
+
+    float rough = clamp(roughness, 0.06, 0.95);
+    float f0 = 0.08;
+    float om = saturate(1.0 - NdotV);
+    float om2 = om * om;
+    float fresPow = om2 * om2 * om;
+    float F = f0 + (max(1.0 - rough, f0) - f0) * fresPow;
+
+    float gLuma = dot(G, float3(0.2126, 0.7152, 0.0722));
+    if (gLuma <= 1e-9) return SanitizeNonNeg3((1.0 - F) * diffuseLo);
+
+    float3 cleanDir = SanitizeFinite3(vDir);
+    float rawR = length(cleanDir);
+    float3 dL1 = (rawR > 1e-4) ? (cleanDir / rawR) : N;
+    float r = clamp(rawR, 0.0, 0.95);
+    float3 R = reflect(-V, N);
+    float cosR = clamp(dot(R, dL1), -1.0, 1.0);
+
+    float r2 = r * r;
+    float lambdaEnv = clamp((r * (3.0 - r2)) / max(1.0 - r2, 0.06), 0.05, 16.0);
+    float alpha = max(rough * rough, 0.015);
+    float lambdaSpec = min(2.0 / (alpha * alpha), 128.0);
+    float lambdaM = (lambdaEnv * lambdaSpec) / (lambdaEnv + lambdaSpec);
+
+    float denom = max(1.0 - exp(-lambdaM), 1e-5);
+    float gain = (lambdaM > 1e-3) ? ((lambdaM / denom) * exp(lambdaM * (cosR - 1.0))) : 1.0;
+    float3 specGi = F * G * clamp(gain, 0.0, 12.0);
+    return SanitizeNonNeg3((1.0 - F) * diffuseLo + specGi);
+}
+
+inline float3 VisualizeIndirectDir(float3 G, float3 vDir) {
+    float gLuma = dot(G, float3(0.2126, 0.7152, 0.0722));
+    if (gLuma <= 1e-8) return float3(0.0, 0.0, 0.0);
+    float3 cleanDir = SanitizeFinite3(vDir);
+    float r = length(cleanDir);
+    if (r <= 1e-4) return float3(0.15, 0.15, 0.15);
+    float3 unitD = cleanDir / r;
+    return (unitD * 0.5 + 0.5) * clamp(0.25 + 0.85 * r, 0.0, 1.0);
 }
 
 inline float3 ReconstructWorldPos(int2 px, float depth) {
@@ -107,6 +163,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_
 
             float3 sumG = float3(0.0, 0.0, 0.0);
             float sumW = 0.0;
+            bool needDir = (camPosAndGlossy.w > 0.0) || (halfSizeAndMode.z == 8u);
+            float3 sumDir = float3(0.0, 0.0, 0.0);
+            float sumDirW = 0.0;
+            float3 lumaW = float3(0.2126, 0.7152, 0.0722);
 
             [unroll]
             for (int dy = 0; dy <= 1; ++dy) {
@@ -153,14 +213,29 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_
                     float c4 = c2 * c2;
                     float wNrm = c4 * c4;
                     float w = wSpat * wPlane * wNrm;
-                    sumG += w * SanitizeNonNeg3(gSample.rgb);
+                    float3 cleanSampleG = SanitizeNonNeg3(gSample.rgb);
+                    sumG += w * cleanSampleG;
                     sumW += w;
+                    if (needDir) {
+                        float sLuma = dot(cleanSampleG, lumaW);
+                        if (sLuma > 1e-8) {
+                            float dw = w * sLuma;
+                            sumDir  += dw * SanitizeFinite3(uDirHalf.Load(int3(hpx, 0)).xyz);
+                            sumDirW += dw;
+                        }
+                    }
                 }
             }
 
             float3 G = float3(0.0, 0.0, 0.0);
+            float3 vDir = float3(0.0, 0.0, 0.0);
             if (sumW > 1e-6) {
                 G = SanitizeNonNeg3(sumG / sumW);
+                if (needDir && sumDirW > 1e-9) {
+                    vDir = SanitizeFinite3(sumDir / sumDirW);
+                    float dLen = length(vDir);
+                    if (dLen > 0.96) vDir *= (0.96 / dLen);
+                }
             } else if (labIn[0].y > 0u && labIn[0].z > 0u) {
                 // Enqueue edge/jamb pixel for exact zero-leak recovery by lab_gi_edge_recover.comp
                 uint slot;
@@ -172,8 +247,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_
             uOutIndirect[px]  = float4(G, 1.0);
             uOutLitLinear[px] = float4(Lo, 1.0);
 
+            float3 shadedLo = (camPosAndGlossy.w > 0.0)
+                ? ApplySgGlossyIndirect(Lo, G, vDir, N, P, camPosAndGlossy.xyz, camPosAndGlossy.w)
+                : Lo;
+
             uint inspectMode = halfSizeAndMode.z;
-            float3 disp = Lo;
+            float3 disp = shadedLo;
             if (inspectMode == 1u) {
                 disp = D;
             } else if (inspectMode == 2u) {
@@ -193,8 +272,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_
                 if (abs(u - splitX) < renderSizeInvSize.z * 1.5) {
                     disp = float3(1.0, 0.85, 0.25);
                 } else {
-                    disp = (u < splitX) ? (rho * D) : Lo;
+                    disp = (u < splitX) ? (rho * D) : shadedLo;
                 }
+            } else if (inspectMode == 8u) {
+                disp = VisualizeIndirectDir(G, vDir);
             }
             uOutSceneColor[px] = float4(disp, 1.0);
         }

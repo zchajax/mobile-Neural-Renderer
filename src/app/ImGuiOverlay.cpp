@@ -978,6 +978,13 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
                     if (ImGui::Checkbox("Free Cam", &freeCam)) {
                         labControls->lockCamera = !freeCam;
                     }
+                    if (labControls->solver != LabSolverMode::None) {
+                        ImGui::SameLine();
+                        ImGui::Checkbox("Glossy GI", &labControls->glossyIndirect);
+                        if (labControls->glossyIndirect) {
+                            ImGui::SliderFloat("Roughness", &labControls->glossyRoughness, 0.06f, 0.95f, "%.2f");
+                        }
+                    }
 
                     float doorVal = labControls->manualOverride
                         ? labControls->manualDoorOpen
@@ -1035,11 +1042,12 @@ void ImGuiOverlay::BuildResearchPanel(const rhi::IRhiDevice& device, RenderSetti
 
                         const char* allInspNames[] = {
                             "Final rho*(D+G)", "Direct D", "Indirect G",
-                            "Object ID", "World Normal", "Depth", "Albedo", "A/B Split"
+                            "Object ID", "World Normal", "Depth", "Albedo", "A/B Split",
+                            "Indirect Dir (L1-SH)"
                         };
                         int im = static_cast<int>(labControls->inspectMode);
-                        if (ImGui::Combo("Debug View", &im, allInspNames, 8)) {
-                            labControls->inspectMode = static_cast<LabInspectMode>(std::clamp(im, 0, 7));
+                        if (ImGui::Combo("Debug View", &im, allInspNames, 9)) {
+                            labControls->inspectMode = static_cast<LabInspectMode>(std::clamp(im, 0, 8));
                         }
                         ImGui::Checkbox("Calibrate (Pure D)", &labControls->calibrateMode);
                         ImGui::SameLine();

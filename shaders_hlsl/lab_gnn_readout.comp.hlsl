@@ -10,6 +10,7 @@ groupshared float  sH0[96];
 groupshared float  sH1[96];
 groupshared float  sW[48];
 groupshared float3 sCarriers[16];
+groupshared float3 sH0Base;
 groupshared float  sRed[64];
 
 inline float3 ProjectLatToRgb(uint wOff, float m[16]) {
@@ -161,8 +162,9 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
             float3 b3j = GnnFiniteNonNeg3(labGnn[GnnB3Hop1Base(light, j)].xyz);
             float3 albj = max(asfloat(labIn[RowBase(j) + 2].xyz), 0.0);
             float3 refl = b3j * albj;
-            sEdgeB3[lane] = float4(fc * refl, 0.0);
-            sEdgeMax[lane] = float4(refl, 0.0);
+            float3 contrib = fc * refl;
+            sEdgeB3[lane] = float4(contrib, 0.0);
+            sEdgeMax[lane] = float4(contrib, 0.0);
         } else {
             sEdgeMsg[lane][0] = float4(0.0, 0.0, 0.0, 0.0);
             sEdgeMsg[lane][1] = float4(0.0, 0.0, 0.0, 0.0);
@@ -277,29 +279,38 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
         sCtx[91] = log(1.0 + ((b3_2.x + b3_2.y + b3_2.z) * (1.0 / 3.0)) * 100.0);
         sCtx[92] = GnnLhdr(mx_2.x); sCtx[93] = GnnLhdr(mx_2.y); sCtx[94] = GnnLhdr(mx_2.z);
 
-        // Direct carrier terms (use_direct=True)
+        // M10 Neumann-series + Omega^2 enclosure-bounded carriers (zero unoccluded H1/H5 leakage!)
+        sH0Base = H0;
+        float enclCap = GnnFiniteNonNeg(ng2.z); // sum(f_cap) in [0, 0.96], strictly 0 in open sky
+        float e2 = enclCap * enclCap;
+        float3 cH0 = H0 * enclCap;
+        float3 cH2 = H2 * e2;
+        float3 cH3 = H3 * e2;
+        float3 cH4 = H4 * e2;
+        float3 cH6 = H6;
+
         float dPos = GnnFiniteNonNeg(labGnn[GnnDUnitBase(light, row)].x);
         float3 envAlbQ = max(float3(ng1.z, ng1.w, ng2.x), 0.0);
         float3 rAlb = max(float3(ng0.w, ng1.x, ng1.y), 0.0);
-        float3 dEnv = dPos * envAlbQ;
+        float3 dEnv = dPos * envAlbQ * enclCap;
         float dGate = dPos / (dPos + 1e-4);
-        float3 dH1 = dGate * H1;
-        float3 dH5 = dGate * H5;
-        float3 dAlb = dPos * rAlb;
+        float3 dH0E = dGate * cH0 * enclCap;
+        float3 dSelf2 = dEnv * rAlb;
+        float3 dAlbE = dPos * rAlb * e2;
 
         sCtx[95]  = GnnLhdr(dPos);
         sCtx[96]  = GnnLhdr(dEnv.x); sCtx[97]  = GnnLhdr(dEnv.y); sCtx[98]  = GnnLhdr(dEnv.z);
-        sCtx[99]  = GnnLhdr(dH1.x);  sCtx[100] = GnnLhdr(dH1.y);  sCtx[101] = GnnLhdr(dH1.z);
+        sCtx[99]  = GnnLhdr(dH0E.x); sCtx[100] = GnnLhdr(dH0E.y); sCtx[101] = GnnLhdr(dH0E.z);
         sCtx[102] = dGate;
 
         float3 lumaW = float3(0.2126, 0.7152, 0.0722);
-        float eEnv = dot(H0 + 0.2 * H4 + b3_1 + b3_2 + dEnv + dH1, lumaW);
+        float eEnv = dot(cH0 + 0.2 * cH4 + b3_1 + b3_2 + dEnv + dSelf2, lumaW);
 
-        sCarriers[0]  = H0;
-        sCarriers[1]  = H2;
-        sCarriers[2]  = H3;
-        sCarriers[3]  = H4;
-        sCarriers[4]  = H6;
+        sCarriers[0]  = cH0;
+        sCarriers[1]  = cH2;
+        sCarriers[2]  = cH3;
+        sCarriers[3]  = cH4;
+        sCarriers[4]  = cH6;
         sCarriers[5]  = ProjectLatToRgb(GNN_OFF_MSG_RGB0_W, m1);
         sCarriers[6]  = ProjectLatToRgb(GNN_OFF_MSG_RGB1_W, m2);
         sCarriers[7]  = b3_1;
@@ -307,9 +318,9 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
         sCarriers[9]  = mx_1;
         sCarriers[10] = mx_2;
         sCarriers[11] = dEnv;
-        sCarriers[12] = dH1;
-        sCarriers[13] = dH5;
-        sCarriers[14] = dAlb;
+        sCarriers[12] = dH0E;
+        sCarriers[13] = dSelf2;
+        sCarriers[14] = dAlbE;
         sCarriers[15] = float3(eEnv, eEnv, eEnv);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -356,7 +367,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     ParallelLayerNormH1SiLU(lane, GNN_OFF_READ_LN2_W, GNN_OFF_READ_LN2_B);
 
-    // Step 5: Parallel Linear(96->48) + 20 * tanh(y / 20) (4-wide mhalf4 FMA)
+    // Step 5: Parallel Linear(96->48) + 4 * tanh(y / 4) (4-wide mhalf4 FMA)
     if (lane < 48u) {
         mhalf acc = mhalf(labGnnWeights[GNN_OFF_READ_L3_B + lane]);
         uint wOff = GNN_OFF_READ_L3_W + lane * 96u;
@@ -370,13 +381,13 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
                 mhalf(sH1[i + 2u]), mhalf(sH1[i + 3u]));
             acc += dot(w4, x4);
         }
-        sW[lane] = 20.0 * GnnSafeTanh(float(acc) * 0.05);
+        sW[lane] = 4.0 * GnnSafeTanh(float(acc) * 0.25);
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Step 6: Homogeneous weighted carrier sum -> ReLU -> T_l
+    // Step 6: Neumann-series skip + homogeneous weighted carrier sum -> ReLU -> T_l
     if (lane == 0u) {
-        float3 sum = float3(0.0, 0.0, 0.0);
+        float3 sum = sH0Base;
         [unroll]
         for (uint c = 0; c < 16; ++c) {
             float3 wc = float3(sW[c * 3u + 0u], sW[c * 3u + 1u], sW[c * 3u + 2u]);

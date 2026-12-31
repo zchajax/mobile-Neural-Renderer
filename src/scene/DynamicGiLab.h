@@ -27,7 +27,8 @@ enum class LabInspectMode : int {
     WorldNormal   = 4,
     Depth         = 5,
     Albedo        = 6,
-    SplitDirectGi = 7  // A/B wipe: Left = Direct Only (rho*D), Right = Direct + Dynamic GI
+    SplitDirectGi = 7, // A/B wipe: Left = Direct Only (rho*D), Right = Direct + Dynamic GI
+    IndirectDir   = 8  // L1-SH dominant indirect light direction field (zero in sealed rooms)
 };
 
 struct LabAnchor {
@@ -109,6 +110,8 @@ struct LabControls {
     LabInspectMode inspectMode = LabInspectMode::LitFinal;
     uint32_t giAnchorCount = 192; // Dynamic live anchor budget [16..256] (snapshot mode uses snapshot's anchors)
     bool giDetailTimings = false;
+    bool glossyIndirect = false;  // Real-time SG glossy specular from Neural L1-SH (off in calibrated PT captures)
+    float glossyRoughness = 0.25f;
 
     uint32_t logicalFrame = 0;
     static constexpr uint32_t kSequenceLength = 210; // f = 0..209 @ 60 logical fps (3.5s)

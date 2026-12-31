@@ -9,6 +9,8 @@
 
 #include "lab_visibility.hlsli"
 
+MNR_BIND(2, 0) StructuredBuffer<float4> labAnchorDir;
+
 static const uint RECON_TILE            = 128u;
 static const uint RECON_TOP_K_SURF      = 6u;
 static const uint RECON_VIS_SURF_TARGET = 4u;
@@ -24,6 +26,68 @@ inline float SanitizeNonNeg(float v) {
 
 inline float3 SanitizeNonNeg3(float3 v) {
     return float3(SanitizeNonNeg(v.x), SanitizeNonNeg(v.y), SanitizeNonNeg(v.z));
+}
+
+inline float3 SanitizeFinite3(float3 v) {
+    return float3(
+        (isnan(v.x) || isinf(v.x)) ? 0.0 : v.x,
+        (isnan(v.y) || isinf(v.y)) ? 0.0 : v.y,
+        (isnan(v.z) || isinf(v.z)) ? 0.0 : v.z);
+}
+
+// Energy-conserving Spherical Gaussian (SG) glossy indirect evaluation from Neural L1-SH (G, vDir).
+// Strictly 0 whenever G == 0 (0.0000 sealed-room leak). Returns (1 - F) * diffuse + F * specGI.
+inline float3 ApplySgGlossyIndirect(float3 diffuseLo, float3 G, float3 vDir, float3 N, float3 P,
+                                    float3 camPos, float roughness) {
+    float3 toEye = camPos - P;
+    float e2 = dot(toEye, toEye);
+    if (e2 <= 1e-10) return SanitizeNonNeg3(diffuseLo);
+    float3 V = toEye * rsqrt(e2);
+    float NdotV = clamp(dot(N, V), 1e-3, 1.0);
+
+    float rough = clamp(roughness, 0.06, 0.95);
+    float f0 = 0.08;
+    float om = saturate(1.0 - NdotV);
+    float om2 = om * om;
+    float fresPow = om2 * om2 * om;
+    float F = f0 + (max(1.0 - rough, f0) - f0) * fresPow;
+
+    // Diffuse part attenuated by (1 - F) for strict energy conservation; zero-leak if G == 0
+    float gLuma = dot(G, float3(0.2126, 0.7152, 0.0722));
+    if (gLuma <= 1e-9) {
+        return SanitizeNonNeg3((1.0 - F) * diffuseLo);
+    }
+
+    float3 cleanDir = SanitizeFinite3(vDir);
+    float rawR = length(cleanDir);
+    float3 dL1 = (rawR > 1e-4) ? (cleanDir / rawR) : N;
+    float r = clamp(rawR, 0.0, 0.95);
+    float3 R = reflect(-V, N);
+    float cosR = clamp(dot(R, dL1), -1.0, 1.0);
+
+    // Closed-form SG convolution of L1-SH env lobe (lambdaEnv) and GGX specular lobe (lambdaSpec)
+    float r2 = r * r;
+    float lambdaEnv = clamp((r * (3.0 - r2)) / max(1.0 - r2, 0.06), 0.05, 16.0);
+    float alpha = max(rough * rough, 0.015);
+    float lambdaSpec = min(2.0 / (alpha * alpha), 128.0);
+    float lambdaM = (lambdaEnv * lambdaSpec) / (lambdaEnv + lambdaSpec);
+
+    // Hemispherically normalized directional gain (integral over cos in [0,1] == 1.0; -> 1.0 as lambdaM -> 0)
+    float denom = max(1.0 - exp(-lambdaM), 1e-5);
+    float gain = (lambdaM > 1e-3) ? ((lambdaM / denom) * exp(lambdaM * (cosR - 1.0))) : 1.0;
+    float3 specGi = F * G * clamp(gain, 0.0, 12.0);
+    return SanitizeNonNeg3((1.0 - F) * diffuseLo + specGi);
+}
+
+inline float3 VisualizeIndirectDir(float3 G, float3 vDir) {
+    float gLuma = dot(G, float3(0.2126, 0.7152, 0.0722));
+    if (gLuma <= 1e-8) return float3(0.0, 0.0, 0.0);
+    float3 cleanDir = SanitizeFinite3(vDir);
+    float r = length(cleanDir);
+    if (r <= 1e-4) return float3(0.15, 0.15, 0.15);
+    float3 unitD = cleanDir / r;
+    float visMag = clamp(0.25 + 0.85 * r, 0.0, 1.0);
+    return (unitD * 0.5 + 0.5) * visMag;
 }
 
 // Exact OBB segment intersection using exact half-sizes (labIn[base+1].xyz) inflated by 0.1 mm
@@ -82,7 +146,9 @@ inline bool SegmentVisibleExact(float3 p0, float3 n0, uint id0, float3 p1, float
 // Uniformly callable across all 64 lanes in a workgroup (GroupMemoryBarrierWithGroupSync safe!).
 // Returns float4(G, validVis) where validVis = 1.0 iff visible anchor(s) found or zero-energy baseline
 // (nLights == 0 || aCnt == 0), and validVis = 0.0 iff a lit pixel found zero visible anchors.
-inline float4 ReconstructPixelGlobal(uint lane, bool validPx, float3 P, float3 N, uint objId) {
+// Also writes outDir4 = float4(vDir, validVis) with luminance-weighted L1-SH directional vector.
+inline float4 ReconstructPixelGlobal(uint lane, bool validPx, float3 P, float3 N, uint objId, out float4 outDir4) {
+    outDir4 = float4(0.0, 0.0, 0.0, 0.0);
     uint nLights = LightCount();
     uint aCnt = AnchorCount();
     bool activeSearch = validPx && (nLights > 0u) && (aCnt > 0u);
@@ -174,10 +240,16 @@ inline float4 ReconstructPixelGlobal(uint lane, bool validPx, float3 P, float3 N
     }
 
     if (!validPx) return float4(0.0, 0.0, 0.0, 0.0);
-    if (nLights == 0u || aCnt == 0u) return float4(0.0, 0.0, 0.0, 1.0);
+    if (nLights == 0u || aCnt == 0u) {
+        outDir4 = float4(0.0, 0.0, 0.0, 1.0);
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
 
     float3 sumG = float3(0.0, 0.0, 0.0);
     float sumW = 0.0;
+    float3 sumDir = float3(0.0, 0.0, 0.0);
+    float sumDirW = 0.0;
+    float3 lumaW = float3(0.2126, 0.7152, 0.0722);
     uint visCount = 0u;
 
     [loop]
@@ -193,6 +265,12 @@ inline float4 ReconstructPixelGlobal(uint lane, bool validPx, float3 P, float3 N
             float3 aG = SanitizeNonNeg3(asfloat(labWork[FinalBase(a) + 1].xyz));
             sumG += w * aG;
             sumW += w;
+            float aLuma = dot(aG, lumaW);
+            if (aLuma > 1e-8) {
+                float dw = w * aLuma;
+                sumDir  += dw * SanitizeFinite3(labAnchorDir[a].xyz);
+                sumDirW += dw;
+            }
             visCount += 1u;
             if (visCount >= RECON_VIS_SURF_TARGET) break;
         }
@@ -213,6 +291,12 @@ inline float4 ReconstructPixelGlobal(uint lane, bool validPx, float3 P, float3 N
                 float3 aG = SanitizeNonNeg3(asfloat(labWork[FinalBase(a) + 1].xyz));
                 sumG += w * aG;
                 sumW += w;
+                float aLuma = dot(aG, lumaW);
+                if (aLuma > 1e-8) {
+                    float dw = w * aLuma;
+                    sumDir  += dw * SanitizeFinite3(labAnchorDir[a].xyz);
+                    sumDirW += dw;
+                }
                 visCount += 1u;
                 if (visCount >= RECON_VIS_HEMI_TARGET) break;
             }
@@ -220,6 +304,10 @@ inline float4 ReconstructPixelGlobal(uint lane, bool validPx, float3 P, float3 N
     }
 
     if (sumW > 1e-8) {
+        float3 vDir = (sumDirW > 1e-9) ? SanitizeFinite3(sumDir / sumDirW) : float3(0.0, 0.0, 0.0);
+        float dLen = length(vDir);
+        if (dLen > 0.96) vDir *= (0.96 / dLen);
+        outDir4 = float4(vDir, 1.0);
         return float4(SanitizeNonNeg3(sumG / sumW), 1.0);
     }
     return float4(0.0, 0.0, 0.0, 0.0);
