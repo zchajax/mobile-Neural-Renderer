@@ -167,6 +167,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_
             float3 sumDir = float3(0.0, 0.0, 0.0);
             float sumDirW = 0.0;
             float3 lumaW = float3(0.2126, 0.7152, 0.0722);
+            float3 minTapC = float3(1e20, 1e20, 1e20);
+            float3 maxTapC = float3(0.0, 0.0, 0.0);
+            uint validTaps = 0u;
+            int2 lastRepPx = int2(-1, -1);
 
             [unroll]
             for (int dy = 0; dy <= 1; ++dy) {
@@ -214,6 +218,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_
                     float wNrm = c4 * c4;
                     float w = wSpat * wPlane * wNrm;
                     float3 cleanSampleG = SanitizeNonNeg3(gSample.rgb);
+                    minTapC = min(minTapC, cleanSampleG);
+                    maxTapC = max(maxTapC, cleanSampleG);
+                    validTaps += 1u;
+                    lastRepPx = repPx;
                     sumG += w * cleanSampleG;
                     sumW += w;
                     if (needDir) {
@@ -229,6 +237,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_
 
             float3 G = float3(0.0, 0.0, 0.0);
             float3 vDir = float3(0.0, 0.0, 0.0);
+            bool needEdgeRecover = false;
             if (sumW > 1e-6) {
                 G = SanitizeNonNeg3(sumG / sumW);
                 if (needDir && sumDirW > 1e-9) {
@@ -236,8 +245,24 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_
                     float dLen = length(vDir);
                     if (dLen > 0.96) vDir *= (0.96 / dLen);
                 }
-            } else if (labIn[0].y > 0u && labIn[0].z > 0u) {
-                // Enqueue edge/jamb pixel for exact zero-leak recovery by lab_gi_edge_recover.comp
+                // Enqueue single-tap edge pixels (narrow openings / moving occluder edges) AND sharp
+                // per-channel RGB indirect transitions for full-res recovery so upsampling never
+                // stamps flat dark blocks or stair-steps across high-contrast portals/color-bleed edges.
+                if (validTaps == 1u && any(px != lastRepPx)) {
+                    needEdgeRecover = true;
+                } else if (validTaps >= 2u) {
+                    float3 spanC = maxTapC - minTapC;
+                    float maxSpan = max(spanC.r, max(spanC.g, spanC.b));
+                    float maxAvg = max(G.r, max(G.g, G.b));
+                    if (maxSpan > max(0.022, 0.25 * maxAvg)) {
+                        needEdgeRecover = true;
+                    }
+                }
+            } else {
+                needEdgeRecover = true;
+            }
+            if (needEdgeRecover && labIn[0].y > 0u && labIn[0].z > 0u) {
+                // Enqueue edge/jamb/portal pixel for exact full-res zero-leak recovery by lab_gi_edge_recover.comp
                 uint slot;
                 InterlockedAdd(sWgCount, 1u, slot);
                 sWgPx[slot] = (uint(px.x) & 0xFFFFu) | (uint(px.y) << 16u);

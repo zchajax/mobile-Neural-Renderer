@@ -1,7 +1,7 @@
 // Shared zero-seam, zero-leak global world-anchor -> screen-space indirect GI reconstructor.
 // Streams all world anchors (up to 512) through 128-anchor groupshared tiles (4 KB shared memory)
-// so every pixel selects the globally optimal Top-6 surface anchors (+ Top-4 hemisphere fallback)
-// with ZERO spatial-grid cell-boundary seams, verified by airtight exact OBB visibility (0.00% leak).
+// so every pixel selects the globally optimal Top-8 surface anchors with C0-continuous wCut windowing
+// (+ Top-4 hemisphere fallback), ZERO cell-boundary seams, and airtight exact OBB visibility (0.00% leak).
 // Shared by lab_gi_reconstruct.comp.hlsl (adaptive 1/4-res interior) and
 // lab_gi_edge_recover.comp.hlsl (GPU-driven indirect sparse edge/jamb recovery).
 #ifndef MNR_LAB_RECON_COMMON_HLSLI
@@ -12,8 +12,7 @@
 MNR_BIND(2, 0) StructuredBuffer<float4> labAnchorDir;
 
 static const uint RECON_TILE            = 128u;
-static const uint RECON_TOP_K_SURF      = 6u;
-static const uint RECON_VIS_SURF_TARGET = 4u;
+static const uint RECON_TOP_K_SURF      = 8u;
 static const uint RECON_TOP_K_HEMI      = 4u;
 static const uint RECON_VIS_HEMI_TARGET = 2u;
 
@@ -90,57 +89,120 @@ inline float3 VisualizeIndirectDir(float3 G, float3 vDir) {
     return (unitD * 0.5 + 0.5) * visMag;
 }
 
-// Exact OBB segment intersection using exact half-sizes (labIn[base+1].xyz) inflated by 0.1 mm
-// with zero origin offset and zero overlap slack: closes diagonal checkerboard corners
-// (e.g. door/pocket seams) 100% hermetically while avoiding 2 cm quantized-proxy contact bands.
-inline bool IntersectsExactObbAirtight(uint base, float3 relativeOrigin, float3 delta) {
-    float4 halfCos = asfloat(labIn[base + 1]);
-    float sinY = asfloat(labIn[base + 2].w);
-    float3 p = ToLocal(relativeOrigin, halfCos.w, sinY);
-    float3 v = ToLocal(delta, halfCos.w, sinY);
-    float3 h = halfCos.xyz + float3(1e-4, 1e-4, 1e-4);
+// Exact airtight OBB visibility with continuous portal-edge clearance attenuation.
+// - Lifts endpoints +1.5 mm along outward normals so flush coplanar wall boxes (e.g. lintel/pocket/front)
+//   never self-occlude across coplanar seams while staying 23x smaller than thinnest walls (35..80 mm).
+// - Strict 0.0 whenever the +0.1 mm airtight OBB test hits any non-owner box (0.0000% sealed-room leak).
+// - Direct uniform OBB scan (<= 64 boxes, L1-cached) avoids voxel-cell pop-in on soft portal clearance.
+// - Smoothly attenuates rays crossing from one side of an intervening wall/jamb/partition to the other
+//   within `softRadius`, eliminating hard binary visibility cliffs across open doorways.
+inline float SegmentVisibilitySoft(float3 p0, float3 n0, uint id0, float3 p1, float3 n1, uint id1, float softRadius) {
+    float3 q0 = p0 + n0 * 1.5e-3;
+    float3 q1 = p1 + n1 * 1.5e-3;
+    float3 delta = q1 - q0;
+    float segLen2 = dot(delta, delta);
+    if (segLen2 <= 1e-8) return 1.0;
 
-    bool3 parallel = abs(v) < 1e-12;
-    if (any(and(parallel, abs(p) > h))) return false;
-
-    float3 inv = rcp(select(parallel, (float3)1.0, v));
-    float3 a = (-h - p) * inv;
-    float3 b = ( h - p) * inv;
-    float3 lo = select(parallel, (float3)-1e20, min(a, b));
-    float3 hi = select(parallel, (float3) 1e20, max(a, b));
-    float enter = max(lo.x, max(lo.y, lo.z));
-    float leave = min(hi.x, min(hi.y, hi.z));
-    return leave > 0.0 && enter < 1.0 && enter < (leave - 1e-7);
-}
-
-inline bool SegmentVisibleExact(float3 p0, float3 n0, uint id0, float3 p1, float3 n1, uint id1) {
-    float3 delta = p1 - p0;
-    float segLen = length(delta);
-    if (segLen <= 1e-4) return true;
-
-    uint2 mask = SegmentCandidates(p0, p1);
-    float3 scale = max(abs(p0), abs(p1));
-    float tangentEps = max(1e-5, 2.4e-6 * max(scale.x, max(scale.y, scale.z)));
+    float3 scale = max(abs(q0), abs(q1));
+    float tangentEps = max(1e-4, 2e-5 * max(scale.x, max(scale.y, scale.z)));
     bool outward0 = dot(n0, delta) >= -tangentEps;
     bool outward1 = dot(n1, -delta) >= -tangentEps;
 
     uint boxCount = BoxCount();
-    [loop]
-    while ((mask.x | mask.y) != 0u) {
-        uint part = (mask.x != 0u) ? 0u : 1u;
-        uint bits = mask[part];
-        uint box = 32u * part + firstbitlow(bits);
-        if (box >= boxCount) break;
-        mask[part] = bits & (bits - 1u);
+    float visAtten = 1.0;
 
+    [loop]
+    for (uint box = 0u; box < boxCount; ++box) {
         uint base = BoxBase(box);
         uint4 centerId = labIn[base];
         if ((outward0 && centerId.w == id0) || (outward1 && centerId.w == id1))
             continue;
-        if (IntersectsExactObbAirtight(base, p0 - asfloat(centerId.xyz), delta))
-            return false;
+
+        float4 halfCos = asfloat(labIn[base + 1]);
+        float sinY = asfloat(labIn[base + 2].w);
+        float3 p = ToLocal(q0 - asfloat(centerId.xyz), halfCos.w, sinY);
+        float3 v = ToLocal(delta, halfCos.w, sinY);
+        float3 h = halfCos.xyz + float3(1e-4, 1e-4, 1e-4);
+        float3 pEnd = p + v;
+
+        // Exact Separating Axis Theorem (SAT) cull along outward surface normal n0:
+        // if the entire inflated OBB lies behind BOTH q0 and q1 along n0, it cannot intersect
+        // [q0, q1] and does not protrude into q0's open hemisphere (prevents flush coplanar
+        // neighbor boxes such as lintel/front_wall/pocket from self-shadowing or flickering).
+        float3 n0Loc = ToLocal(n0, halfCos.w, sinY);
+        float boxTop0 = dot(abs(n0Loc), h);
+        float dN0 = dot(p, n0Loc);
+        float dN1 = dot(pEnd, n0Loc);
+        if (dN0 >= boxTop0 && dN1 >= boxTop0)
+            continue;
+
+        bool3 parallel = abs(v) < 1e-12;
+        float3 inv = rcp(select(parallel, (float3)1.0, v));
+        float3 a = (-h - p) * inv;
+        float3 b = ( h - p) * inv;
+        float3 lo = select(parallel, (float3)-1e20, min(a, b));
+        float3 hi = select(parallel, (float3) 1e20, max(a, b));
+        float enter = max(lo.x, max(lo.y, lo.z));
+        float leave = min(hi.x, min(hi.y, hi.z));
+        if (!any(and(parallel, abs(p) > h)) && leave > 0.0 && enter < 1.0 && enter < (leave - 1e-7))
+            return 0.0;
+
+        // Singularity-free exact 1D convex segment-to-OBB clearance attenuation.
+        // Minimizes convex f(t) = 0.5 * ||(p+t*v) - clamp(p+t*v, -h, h)||^2 on t in [0, 1]
+        // without dividing by v.x/v.y/v.z (immune to +/-1e-6 depth-jitter sign flips on parallel rays).
+        if (softRadius > 0.0) {
+            float3 e0 = p - clamp(p, -h, h);
+            if (dot(e0, v) >= 0.0) continue; // minimum at t=0 -> dC == d0 >= effR
+            float3 e1 = pEnd - clamp(pEnd, -h, h);
+            if (dot(e1, v) <= 0.0) continue; // minimum at t=1 -> dC == d1 >= effR
+
+            float effR2 = min(softRadius * softRadius, min(dot(e0, e0), dot(e1, e1)));
+            if (effR2 <= 1e-10) continue;
+            float effR = sqrt(effR2);
+
+            // Conservative segment-AABB vs inflated-box reject (dC > effR guaranteed).
+            float3 hPad = h + float3(effR, effR, effR);
+            if (any(min(p, pEnd) > hPad) || any(max(p, pEnd) < -hPad)) continue;
+
+            // Guaranteed interior minimum t* in (0, 1) since g(0) < 0 < g(1).
+            float bLo = 0.0;
+            float bHi = 1.0;
+            [unroll]
+            for (uint it = 0u; it < 6u; ++it) {
+                float mid = 0.5 * (bLo + bHi);
+                float3 qm = p + v * mid;
+                float3 em = qm - clamp(qm, -h, h);
+                if (dot(em, v) < 0.0) bLo = mid;
+                else                  bHi = mid;
+            }
+            float tC = 0.5 * (bLo + bHi);
+            float3 qc = p + v * tC;
+            float3 ec = qc - clamp(qc, -h, h);
+            float dC2 = dot(ec, ec);
+
+            // Safeguarded Newton polish inside [bLo, bHi] with strict min(dC2, dPol2) guarantee.
+            float3 vAct = select(abs(qc) > h, v, float3(0.0, 0.0, 0.0));
+            float hess = dot(vAct, vAct);
+            if (hess > 1e-12) {
+                float tPol = clamp(tC - dot(ec, v) / hess, bLo, bHi);
+                float3 qp = p + v * tPol;
+                float3 ep = qp - clamp(qp, -h, h);
+                dC2 = min(dC2, dot(ep, ep));
+            }
+            if (dC2 < effR2) {
+                float u = saturate(sqrt(max(dC2, 0.0)) / effR);
+                float softVis = u * u * (3.0 - 2.0 * u);
+                // C0-continuous ramp across the SAT plane boundary (0 at boxTop0, 1 at >= 1 cm protrusion).
+                float satBlend = saturate((boxTop0 - min(dN0, dN1)) * 100.0);
+                visAtten = min(visAtten, lerp(1.0, softVis, satBlend));
+            }
+        }
     }
-    return true;
+    return visAtten;
+}
+
+inline bool SegmentVisibleExact(float3 p0, float3 n0, uint id0, float3 p1, float3 n1, uint id1) {
+    return SegmentVisibilitySoft(p0, n0, id0, p1, n1, id1, 0.0) > 0.5;
 }
 
 // Uniformly callable across all 64 lanes in a workgroup (GroupMemoryBarrierWithGroupSync safe!).
@@ -249,11 +311,17 @@ inline float4 ReconstructPixelGlobal(uint lane, bool validPx, float3 P, float3 N
     float sumW = 0.0;
     float3 sumDir = float3(0.0, 0.0, 0.0);
     float sumDirW = 0.0;
+    float3 fbG = float3(0.0, 0.0, 0.0);
+    float fbW = 0.0;
+    float3 fbDir = float3(0.0, 0.0, 0.0);
+    float fbDirW = 0.0;
     float3 lumaW = float3(0.2126, 0.7152, 0.0722);
-    uint visCount = 0u;
 
+    // C0-continuous compactly-supported Top-K: subtract the K-th candidate weight so every
+    // unoccluded Voronoi boundary transition reaches exact 0.0 weight (zero planar facet cliffs).
+    float wCut = sW[RECON_TOP_K_SURF - 1u];
     [loop]
-    for (uint c = 0u; c < RECON_TOP_K_SURF; ++c) {
+    for (uint c = 0u; c < RECON_TOP_K_SURF - 1u; ++c) {
         float w = sW[c];
         if (w <= 0.0) break;
         uint a = sIdx[c];
@@ -261,23 +329,40 @@ inline float4 ReconstructPixelGlobal(uint lane, bool validPx, float3 P, float3 N
         uint4 posId = labIn[rb];
         float3 aPos = asfloat(posId.xyz);
         float3 aNrm = asfloat(labIn[rb + 1].xyz);
-        if (SegmentVisibleExact(P, N, objId, aPos, aNrm, posId.w)) {
+        float vis = SegmentVisibilitySoft(P, N, objId, aPos, aNrm, posId.w, 0.65);
+        if (vis > 0.0) {
             float3 aG = SanitizeNonNeg3(asfloat(labWork[FinalBase(a) + 1].xyz));
-            sumG += w * aG;
-            sumW += w;
             float aLuma = dot(aG, lumaW);
-            if (aLuma > 1e-8) {
-                float dw = w * aLuma;
-                sumDir  += dw * SanitizeFinite3(labAnchorDir[a].xyz);
-                sumDirW += dw;
+            float3 aDir = (aLuma > 1e-8) ? SanitizeFinite3(labAnchorDir[a].xyz) : float3(0.0, 0.0, 0.0);
+            float wEff = max(w - wCut, 0.0) * vis;
+            if (wEff > 0.0) {
+                sumG += wEff * aG;
+                sumW += wEff;
+                if (aLuma > 1e-8) {
+                    float dw = wEff * aLuma;
+                    sumDir  += dw * aDir;
+                    sumDirW += dw;
+                }
             }
-            visCount += 1u;
-            if (visCount >= RECON_VIS_SURF_TARGET) break;
+            float wRaw = w * vis;
+            fbG += wRaw * aG;
+            fbW += wRaw;
+            if (aLuma > 1e-8) {
+                float dw = wRaw * aLuma;
+                fbDir  += dw * aDir;
+                fbDirW += dw;
+            }
         }
+    }
+    if (sumW <= 1e-8 && fbW > 1e-8) {
+        sumG = fbG;
+        sumW = fbW;
+        sumDir = fbDir;
+        sumDirW = fbDirW;
     }
 
     if (sumW <= 1e-8) {
-        visCount = 0u;
+        uint visCount = 0u;
         [loop]
         for (uint c = 0u; c < RECON_TOP_K_HEMI; ++c) {
             float w = hW[c];

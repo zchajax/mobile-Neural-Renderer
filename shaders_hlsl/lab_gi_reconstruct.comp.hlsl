@@ -1,6 +1,6 @@
 // Adaptive quarter/half-resolution zero-seam, zero-leak anchor -> screen indirect GI reconstruction.
-// Streams all world anchors through groupshared tiles (0 cell-boundary seams, globally optimal Top-6)
-// and verifies candidates with airtight exact OBB visibility (early-out after 4 visible, 0.00% leak).
+// Streams all world anchors through groupshared tiles (0 cell-boundary seams, globally optimal Top-8
+// with C0-continuous wCut windowing) and verifies candidates with airtight exact OBB visibility (0.00% leak).
 #include "common/lab_recon_common.hlsli"
 
 MNR_BIND(3, 0) Texture2D<float4> uDepth;
